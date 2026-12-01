@@ -12,7 +12,7 @@
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
-#include "contrib/gpu/src/decompress/gpu_decompress.h"
+#include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/openzl.hpp"
@@ -20,8 +20,24 @@
 namespace openzl::gpu {
 namespace {
 
+/// @c ZL_GPU_DCtx_decompress with @p dctx, or @c ZL_CUDA_decompress if
+/// @p dctx is null.
+ZL_Report decompressFrame(
+        ZL_GPU_DCtx* dctx,
+        void* dst_d,
+        size_t dstCapacity,
+        const void* src_d,
+        size_t srcSize)
+{
+    if (dctx == nullptr) {
+        return ZL_CUDA_decompress(dst_d, dstCapacity, src_d, srcSize, nullptr);
+    }
+    return ZL_GPU_DCtx_decompress(
+            dctx, dst_d, dstCapacity, src_d, srcSize, nullptr);
+}
+
 /**
- * Decompresses @p frame with @c ZL_GPU_decompress from device memory.
+ * Decompresses @p frame from device memory with @c decompressFrame.
  *
  * @returns The decompressed bytes, resized to the reported size, or empty on
  * error, with the error code in @p code.
@@ -29,7 +45,8 @@ namespace {
 std::vector<std::byte> decompressOnGpu(
         const std::string& frame,
         size_t dstCapacity,
-        ZL_ErrorCode& code)
+        ZL_ErrorCode& code,
+        ZL_GPU_DCtx* dctx = nullptr)
 {
     const DevicePtr<std::byte> src_d = deviceAlloc<std::byte>(frame.size());
     ZL_CUDA_CHECK(cudaMemcpy(
@@ -37,8 +54,8 @@ std::vector<std::byte> decompressOnGpu(
     const DevicePtr<std::byte> dst_d =
             deviceAlloc<std::byte>(dstCapacity == 0 ? 1 : dstCapacity);
 
-    ZL_Report const result = ZL_GPU_decompress(
-            dst_d.get(), dstCapacity, src_d.get(), frame.size(), nullptr);
+    ZL_Report const result = decompressFrame(
+            dctx, dst_d.get(), dstCapacity, src_d.get(), frame.size());
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
 
     code = ZL_errorCode(result);
@@ -153,6 +170,47 @@ TEST(GpuDecompressEndToEndTest, ReportsACodecWithoutAGpuKernel)
     (void)decompressOnGpu(frame, values.size() * sizeof(float), code);
 
     EXPECT_EQ(code, ZL_ErrorCode_temporaryLibraryLimitation);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
+{
+    // One context decodes two frames on a device from
+    // ZL_GPU_Device_createCuda. This fails if the first decode leaves state in
+    // the context that breaks the second.
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const auto pattern = [](size_t size, size_t multiplier) {
+        std::string bytes(size, '\0');
+        for (size_t i = 0; i < size; ++i) {
+            bytes[i] = static_cast<char>(i * multiplier);
+        }
+        return bytes;
+    };
+    const std::vector<std::string> inputs{ pattern(70000, 7),
+                                           pattern(30000, 5) };
+    ZL_GPU_Device* const device = ZL_GPU_Device_createCuda();
+    ASSERT_NE(device, nullptr);
+    ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_DCtx_refDevice(dctx, device);
+
+    for (const std::string& input : inputs) {
+        const std::string frame = testkit::makeFrameWithGraph(
+                compressor,
+                graphs::Store{}(),
+                Input::refSerial(input.data(), input.size()));
+        ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+        const std::vector<std::byte> decoded =
+                decompressOnGpu(frame, input.size(), code, dctx);
+
+        ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        const auto* const begin =
+                reinterpret_cast<const std::byte*>(input.data());
+        EXPECT_EQ(decoded, std::vector<std::byte>(begin, begin + input.size()));
+    }
+    ZL_GPU_DCtx_free(dctx);
+    ZL_GPU_Device_free(device);
 }
 
 } // namespace

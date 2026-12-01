@@ -171,6 +171,10 @@ class Stream {
  * protected @c do* methods and passes its kernel table to the constructor, so
  * supporting another runtime does not change the host code. Host code enqueues
  * work through a @c Stream of the device.
+ *
+ * A device must be thread-safe: several GPU decompression contexts on
+ * different threads can use one device at the same time. A runtime must not
+ * keep mutable state, or must synchronize it.
  */
 class Device {
    public:

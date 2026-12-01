@@ -33,7 +33,7 @@ option(OPENZL_BUILD_TOOLS "Builds the tools subdirectory" ON)
 option(OPENZL_BUILD_CLI "Build the cli subdirectory" ON)
 option(OPENZL_BUILD_EXAMPLES "Build the examples subdirectory" ON)
 option(OPENZL_BUILD_WASM "Builds WASM binding (requires Emscripten)" OFF)
-option(OPENZL_BUILD_GPU "Builds the CUDA GPU decoder in contrib/gpu (requires the CUDA Toolkit)" OFF)
+option(OPENZL_BUILD_GPU "Builds the GPU decoder in contrib/gpu (its CUDA backend, OPENZL_GPU_CUDA, requires the CUDA Toolkit)" OFF)
 
 set(OPENZL_SUPPORT_SHARED_LIBRARY "${OPENZL_BUILD_SHARED_LIBS}")
 
