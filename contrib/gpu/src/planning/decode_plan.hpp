@@ -109,6 +109,10 @@ struct PlannedStream {
     std::optional<PlannedStreamIndex> aliasStream;
     /// Byte offset in the backing stream.
     size_t aliasOffset = 0;
+    /// Byte offset of a @c Stored stream's data from the start of its chunk.
+    /// The plan holds no address, so binding adds the chunk's address. An
+    /// empty stream has no data, so its offset is 0 and it gets no address.
+    size_t storedOffset = 0;
 
     bool operator==(const PlannedStream&) const = delete;
 };
