@@ -87,7 +87,9 @@ typedef struct {
  * is not valid fails before an upload starts.
  *
  * The frames decode with one plan, so they share the host work and the
- * kernel launches of one decode.
+ * kernel launches of one decode. The frames without a device copy go to one
+ * device allocation, and frames that are back to back in host memory share one
+ * copy.
  *
  * It decodes only frames with one serial output. Any other frame returns
  * `temporaryLibraryLimitation`.
@@ -101,10 +103,10 @@ typedef struct {
  * @returns The decompressed size of every frame together, or the first error.
  * It returns `parameter_invalid` if the context has no device, if
  * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, or
- * if a frame has no copy. A frame without a device copy needs @c srcSize bytes
- * of device memory in the order of @p stream. If the runtime cannot allocate
- * them, the result is `allocation`, or `temporaryLibraryLimitation` if the
- * runtime cannot allocate at all.
+ * if a frame has no copy. The frames without a device copy need the sum of
+ * their @c srcSize in device memory, in one allocation in the order of
+ * @p stream. If the runtime cannot allocate it, the result is `allocation`, or
+ * `temporaryLibraryLimitation` if the runtime cannot allocate at all.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,

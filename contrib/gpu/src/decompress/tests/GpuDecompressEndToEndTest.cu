@@ -4,10 +4,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <unistd.h>
 
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
@@ -380,6 +385,95 @@ TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
 
     EXPECT_EQ(ZL_errorCode(noFrames), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(nullDsts), ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesSeveralHostFramesInOneCall)
+{
+    // Each frame is in its own host string, so each one needs its own copy.
+    const MixedFrames mixed = makeMixedFrames();
+    const std::vector<std::string_view> frames(
+            mixed.frames.begin(), mixed.frames.end());
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded = testkit::decompressHostFramesOnGpu(
+            frames, sizesOf(mixed.expected), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_TRUE(decoded == mixed.expected);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesHostFramesThatShareOneBuffer)
+{
+    // The frames are back to back in one host buffer, so one copy moves them
+    // all. This fails if a frame lands at the wrong device offset.
+    const MixedFrames mixed = makeMixedFrames();
+    std::string buffer;
+    for (const std::string& frame : mixed.frames) {
+        buffer += frame;
+    }
+    std::vector<std::string_view> frames;
+    size_t offset = 0;
+    for (const std::string& frame : mixed.frames) {
+        frames.push_back(std::string_view(buffer).substr(offset, frame.size()));
+        offset += frame.size();
+    }
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded = testkit::decompressHostFramesOnGpu(
+            frames, sizesOf(mixed.expected), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_TRUE(decoded == mixed.expected);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesHostFramesThatArePartlyPinned)
+{
+    // The first frame ends at a page boundary, and only its page is pinned.
+    // CUDA rejects one copy of both frames, so each frame needs its own copy.
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string bytes = patternBytes(1000, 31);
+    const std::string frame = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(bytes.data(), bytes.size()));
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ASSERT_LT(frame.size(), page);
+    const std::unique_ptr<char, decltype(&std::free)> buffer{
+        static_cast<char*>(std::aligned_alloc(page, 2 * page)), &std::free
+    };
+    ASSERT_NE(buffer, nullptr);
+    char* const first = buffer.get() + page - frame.size();
+    std::memcpy(first, frame.data(), frame.size());
+    std::memcpy(buffer.get() + page, frame.data(), frame.size());
+    ZL_CUDA_CHECK(
+            cudaHostRegister(buffer.get(), page, cudaHostRegisterDefault));
+    // Unregisters the page before `buffer` frees it, also when a check throws.
+    const auto unregister = [](char* page_h) {
+        (void)cudaHostUnregister(page_h);
+    };
+    std::unique_ptr<char, decltype(unregister)> registered{ buffer.get(),
+                                                            unregister };
+    const DevicePtr<char> probe_d = deviceAlloc<char>(2 * frame.size());
+    const cudaError_t merged      = cudaMemcpy(
+            probe_d.get(), first, 2 * frame.size(), cudaMemcpyHostToDevice);
+    (void)cudaGetLastError();
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded = testkit::decompressHostFramesOnGpu(
+            { std::string_view(first, frame.size()),
+              std::string_view(buffer.get() + page, frame.size()) },
+            { bytes.size(), bytes.size() },
+            code);
+
+    const cudaError_t lastError = cudaGetLastError();
+    ZL_CUDA_CHECK(cudaHostUnregister(registered.release()));
+    EXPECT_NE(merged, cudaSuccess);
+    // The shared copy of both frames fails, and the per-frame copies succeed.
+    // The decode must leave no CUDA error pending.
+    EXPECT_EQ(lastError, cudaSuccess);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, (std::vector<std::string>{ bytes, bytes }));
 }
 
 } // namespace

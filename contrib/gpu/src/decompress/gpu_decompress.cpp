@@ -488,8 +488,9 @@ Result<DecompressPlan> planDecompress(
 }
 
 /**
- * Gives each frame of @p frames a device address: its device copy, or an
- * upload of its host copy into @p uploads.
+ * Gives each frame of @p frames a device address: its device copy, or its
+ * upload. The frames without a device copy go back to back into one allocation
+ * from @p uploads, on @p stream. It returns without waiting for the copies.
  */
 ZL_Report placeFramesOnDevice(
         const Stream& stream,
@@ -498,10 +499,9 @@ ZL_Report placeFramesOnDevice(
         std::vector<const std::byte*>& frames_d)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    frames_d.reserve(frames.frames.size());
+    size_t totalSize = 0;
     for (const ParsedFrame& frame : frames.frames) {
         if (frame.src_d != nullptr) {
-            frames_d.push_back(frame.src_d);
             continue;
         }
         ZL_ERR_IF(
@@ -510,17 +510,49 @@ ZL_Report placeFramesOnDevice(
                 parameter_invalid,
                 "A frame without a device copy needs a host copy of the whole "
                 "frame");
-        const poly::span<const std::byte> frame_h = frame.ranges_h[0].bytes_h;
-        void* upload_d                            = nullptr;
-        ZL_ERR_IF_ERR(uploads.allocate(frame_h.size(), upload_d));
-        const HostToDeviceCopy copy{
-            .dst_d = static_cast<std::byte*>(upload_d),
-            .src_h = frame_h,
-        };
-        ZL_ERR_IF_ERR(stream.copyHostToDevice({ &copy, 1 }));
-        frames_d.push_back(copy.dst_d);
+        ZL_ERR_IF(
+                ZL_overflowAddST(totalSize, frame.frameSize, &totalSize),
+                srcSize_tooLarge);
     }
-    return ZL_returnSuccess();
+    std::byte* upload_d = nullptr;
+    if (totalSize != 0) {
+        void* allocated_d = nullptr;
+        ZL_ERR_IF_ERR(uploads.allocate(totalSize, allocated_d));
+        upload_d = static_cast<std::byte*>(allocated_d);
+    }
+    std::vector<HostToDeviceCopy> frameCopies;
+    std::vector<HostToDeviceCopy> sharedCopies;
+    frames_d.reserve(frames.frames.size());
+    for (const ParsedFrame& frame : frames.frames) {
+        if (frame.src_d != nullptr) {
+            frames_d.push_back(frame.src_d);
+            continue;
+        }
+        // The first loop checked that the frame's one host range is all of it.
+        const poly::span<const std::byte> frame_h = frame.ranges_h[0].bytes_h;
+        frameCopies.push_back({ .dst_d = upload_d, .src_h = frame_h });
+        frames_d.push_back(upload_d);
+        upload_d += frame_h.size();
+        // The uploads are back to back on the device, so frames that are back
+        // to back in host memory share one copy.
+        if (!sharedCopies.empty()) {
+            HostToDeviceCopy& last = sharedCopies.back();
+            if (last.src_h.data() + last.src_h.size() == frame_h.data()) {
+                last.src_h = { last.src_h.data(),
+                               last.src_h.size() + frame_h.size() };
+                continue;
+            }
+        }
+        sharedCopies.push_back(frameCopies.back());
+    }
+    // CUDA rejects one copy from a host range that is partly pinned and partly
+    // pageable. So after any failure of a shared copy, each frame takes its
+    // own copy, and the error of that attempt is the result.
+    if (sharedCopies.size() < frameCopies.size()
+        && !ZL_isError(stream.copyHostToDevice(sharedCopies))) {
+        return ZL_returnSuccess();
+    }
+    return stream.copyHostToDevice(frameCopies);
 }
 
 /**
