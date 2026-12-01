@@ -14,6 +14,7 @@
 #include "openzl/common/wire_format.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
+#include "openzl/dict/dict_constants.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
@@ -298,15 +299,19 @@ class ChunkPlanner {
         // Step 1: Validate the node index.
         ZL_ERR_IF_GE(nodeIndex, VECTOR_SIZE(header.nodes), corruption);
 
-        // Step 2: Find the planner for the node's transform.
+        // Step 2: Find the codec planner for the node's transform.
         const DFH_NodeInfo* const nodes = VECTOR_DATA(header.nodes);
         if (nodes == nullptr) {
             ZL_ERR(corruption);
         }
         const DFH_NodeInfo& node = *(nodes + nodeIndex);
-        CodecDecodePlanningFn* const planner =
-                findCodecDecodePlanner(node.trpid, header.formatVersion);
-        if (planner == nullptr) {
+        if (node.dictIdx != ZL_DICT_INDEX_NONE) {
+            ZL_ERR(temporaryLibraryLimitation,
+                   "GPU decoding does not support dictionaries yet");
+        }
+        const DecodeCodecPlanner* const codecPlanner =
+                findDecodeCodecPlanner(node.trpid, header.formatVersion);
+        if (codecPlanner == nullptr) {
             ZL_ERR(temporaryLibraryLimitation);
         }
 
@@ -330,7 +335,10 @@ class ChunkPlanner {
 
         // Step 7: Ask the codec planner for each output's properties.
         ZL_ERR_IF_ERR(planCodecOutputs(
-                node, header.formatVersion, *planner, codecHeader));
+                node,
+                header.formatVersion,
+                *codecPlanner->planOutputs,
+                codecHeader));
 
         // Step 8: Validate and record the output streams.
         ZL_TRY_LET_CONST(
@@ -364,6 +372,15 @@ class ChunkPlanner {
                 "Graph inconsistency: Output stream depends on another output "
                 "stream");
         return ZL_returnValue(inputBase + numInputs);
+    }
+
+    /// The planning bytes of the stream in @p streamSlot, if any.
+    StreamPlanningBytes planningBytesOf(ZL_IDType streamSlot) const
+    {
+        if (streamSlot >= chunk_.streamPlanningBytes_h.size()) {
+            return {};
+        }
+        return chunk_.streamPlanningBytes_h[streamSlot];
     }
 
     /**
@@ -401,10 +418,14 @@ class ChunkPlanner {
             ZL_ERR_IF(planned.consumerCodecRun.has_value(), corruption);
             planned.consumerCodecRun = consumingCodecRun;
             plan_.streamIndices.push_back(index);
+            const StreamPlanningBytes planningBytes =
+                    planningBytesOf(streamSlot);
             planningInputs_.push_back(
                     {
                             .shape            = planned.shape,
                             .availableStorage = planned.storageSize,
+                            .planningPrefix_h = planningBytes.prefix_h,
+                            .planningSuffix_h = planningBytes.suffix_h,
                     });
         }
         return ZL_WRAP_VALUE(inputs);
@@ -760,6 +781,62 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
+}
+
+std::vector<StoredPlanningBytes> findStoredPlanningBytes(const ZL_DCtx& dctx)
+{
+    std::vector<StoredPlanningBytes> found;
+    const DFH_Struct* const header = DCtx_getFrameHeader(&dctx);
+    if (header == nullptr) {
+        return found;
+    }
+    const DFH_NodeInfo* const nodes = VECTOR_DATA(header->nodes);
+    if (nodes == nullptr) {
+        return found;
+    }
+    const size_t numStreams = ZL_DCtx_getNumStreams(&dctx);
+    for (size_t n = 0; n < VECTOR_SIZE(header->nodes); ++n) {
+        const DFH_NodeInfo& node = *(nodes + n);
+        const DecodeCodecPlanner* const planner =
+                findDecodeCodecPlanner(node.trpid, header->formatVersion);
+        if (planner == nullptr
+            || (planner->planningPrefixBytes == 0
+                && planner->planningSuffixBytes == 0)) {
+            continue;
+        }
+        const size_t begin = node.inputStreamBaseIdx;
+        const size_t end   = begin + node.numInputStreams;
+        for (size_t slot = begin; slot < end && slot < numStreams; ++slot) {
+            const auto id = static_cast<ZL_IDType>(slot);
+            if (DCTX_getStreamProducerNodeIdx(&dctx, id) != ZL_PRODUCER_STORE) {
+                continue;
+            }
+            const ZL_Data* const data = ZL_DCtx_getConstStream(&dctx, id);
+            if (data == nullptr) {
+                continue;
+            }
+            const size_t size = ZL_Data_contentSize(data);
+            if (size == 0) {
+                continue;
+            }
+            const poly::span<const std::byte> stream_d{
+                static_cast<const std::byte*>(ZL_Data_rPtr(data)), size
+            };
+            found.push_back(
+                    {
+                            .slot     = id,
+                            .prefix_d = stream_d.first(
+                                    std::min(
+                                            planner->planningPrefixBytes,
+                                            size)),
+                            .suffix_d = stream_d.last(
+                                    std::min(
+                                            planner->planningSuffixBytes,
+                                            size)),
+                    });
+        }
+    }
+    return found;
 }
 
 } // namespace openzl::gpu
