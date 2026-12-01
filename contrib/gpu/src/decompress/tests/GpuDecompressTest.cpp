@@ -9,7 +9,9 @@
 #include <string>
 #include <vector>
 
+#include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
+#include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/host_memory_device.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
@@ -200,13 +202,19 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
 
-TEST(GPUDecompressTest, CApiRejectsImpossibleSourceSize)
+TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
 {
     // This test verifies that a source size no host allocation can represent
     // produces an error report; it fails if the input is accepted or terminates
     // the process.
-    ZL_Report const result = ZL_GPU_decompress(
-            nullptr, 0, nullptr, std::numeric_limits<size_t>::max(), nullptr);
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result = dctx.decompressSerial(
+            {},
+            { static_cast<const std::byte*>(nullptr),
+              std::numeric_limits<size_t>::max() },
+            nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
 }
@@ -227,6 +235,48 @@ TEST(GPUDecompressTest, PlansFrameOnHostDevice)
             hostStream(), nullptr, 0, frameHeaders, chunks);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
+}
+
+TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
+{
+    // No codec runs, so the host device decodes the whole frame. This fails if
+    // the context does not decode on the device that the caller attached.
+    std::string values(70000, '\0');
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<char>(i * 7);
+    }
+    Compressor compressor;
+    const std::string frame = gpu::testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(values.data(), values.size()));
+    std::string decoded(values.size(), '\0');
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result = dctx.decompressSerial(
+            { reinterpret_cast<std::byte*>(decoded.data()), decoded.size() },
+            bytes(frame),
+            nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(ZL_validResult(result), values.size());
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GPUDecompressTest, DCtxWithoutADeviceRejectsTheFrame)
+{
+    // This fails if a context decodes before the caller attaches a device.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
+    ASSERT_NE(dctx, nullptr);
+
+    ZL_Report const result = ZL_GPU_DCtx_decompress(
+            dctx, nullptr, 0, frame.data(), frame.size(), nullptr);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+    ZL_GPU_DCtx_free(dctx);
 }
 
 TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsLegacyFormat)

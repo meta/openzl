@@ -13,6 +13,7 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
+#include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
@@ -234,8 +235,8 @@ TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
 
     ZL_Report const result = gpu::decompressChunks(
             defaultCudaStream(), nullptr, 0, frameHeaders, chunks);
-    ZL_Report const cResult =
-            ZL_GPU_decompress(nullptr, 0, frame_d.get(), frame.size(), nullptr);
+    ZL_Report const cResult = ZL_CUDA_decompress(
+            nullptr, 0, frame_d.get(), frame.size(), nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);

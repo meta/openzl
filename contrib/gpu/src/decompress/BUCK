@@ -21,10 +21,12 @@ cpp_library(
         "gpu_decompress.h",
         "gpu_decompress.hpp",
     ])
-    | {"gpu_decompress.h": "gpu_decompress.h", "gpu_decompress.hpp": "gpu_decompress.hpp"},
+    | {
+        "gpu_decompress.h": "gpu_decompress.h",
+        "gpu_decompress.hpp": "gpu_decompress.hpp",
+    },
     header_namespace = "",
     deps = [
-        "../device:cuda_device",
         "../execution:decode_executor",
     ],
     exported_deps = [
@@ -34,6 +36,24 @@ cpp_library(
         "../device:device",
         "../planning:decode_planner",
     ],
+)
+
+# The C entry point, which decodes on the current CUDA device.
+cpp_library(
+    # @autodeps-skip
+    name = "decompress_cuda",
+    srcs = ["gpu_decompress_cuda.cpp"],
+    headers = relative_headers(["gpu_decompress_cuda.h"])
+    | {
+        "gpu_decompress_cuda.h": "gpu_decompress_cuda.h",
+    },
+    header_namespace = "",
+    deps = [
+        "../../../..:zstronglib",
+        "../device:cuda_device",
+    ],
+    exported_deps = [":decompress"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
@@ -106,12 +126,12 @@ cpp_unittest(
         "../common:cuda_raii_relative_headers",
         "../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
-        ":decompress",
+        ":decompress_cuda",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
-# Full decodes through ZL_GPU_decompress on a GPU.
+# Full decodes through ZL_CUDA_decompress on a GPU.
 cpp_unittest(
     # @autodeps-skip
     name = "gpu_decompress_end_to_end_test",
@@ -138,7 +158,7 @@ cpp_unittest(
         "../common:cuda_error",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
-        ":decompress",
+        ":decompress_cuda",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
