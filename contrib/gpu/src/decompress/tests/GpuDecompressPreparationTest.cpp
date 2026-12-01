@@ -16,6 +16,7 @@
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/cpp/poly/Span.hpp"
@@ -77,8 +78,8 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
     std::string frame_h = frame;
 
     gpu::ParsedFrames parsed;
-    ZL_Report const directoryResult =
-            gpu::parseHostFrame(bytes(frame_h), parsed);
+    ZL_Report const directoryResult = gpu::testkit::appendHostFrame(
+            defaultCudaStream(), bytes(frame_h), parsed);
     ASSERT_FALSE(ZL_isError(directoryResult));
     ASSERT_EQ(parsed.chunks.size(), codecsPerChunk.size());
     ASSERT_FALSE(parsed.chunks.empty());
@@ -216,13 +217,24 @@ TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
     const std::string frame                 = makeTwoChunkFrame();
     const gpu::DevicePtr<std::byte> frame_d = copyToDevice(frame);
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
-    parsed.frames[0].src_d = frame_d.get();
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(
+                    defaultCudaStream(), bytes(frame), parsed)));
 
-    ZL_Report const result =
-            gpu::decompressChunks(defaultCudaStream(), nullptr, 0, parsed);
+    const poly::span<std::byte> output;
+    size_t size = 0;
+    const ZL_GPU_Frame source{
+        .src_d   = frame_d.get(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    void* const dst_d        = nullptr;
+    const size_t dstCapacity = 0;
+
+    ZL_Report const result = gpu::decompressChunks(
+            defaultCudaStream(), { &output, 1 }, { &size, 1 }, parsed);
     ZL_Report const cResult = ZL_CUDA_decompress(
-            nullptr, 0, frame_d.get(), frame.size(), nullptr);
+            &dst_d, &dstCapacity, nullptr, &source, 1, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);

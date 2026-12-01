@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/openzl.hpp"
@@ -54,8 +55,8 @@ poly::span<const std::byte> bytes(const std::string& frame)
 
 TEST(GPUDecompressFullCopyTest, MatchesDirectHostEnumeration)
 {
-    // This test verifies the temporary provider copies a complete device frame
-    // to host before parsing it; it fails if D2H staging changes chunk count,
+    // This test verifies that parseFrames copies a complete device frame to
+    // host before parsing it; it fails if D2H staging changes chunk count,
     // sizes, frame associations, or chunk offsets, or drops the device copy.
     const std::string frame = makeTwoChunkFrame();
     gpu::DevicePtr<std::byte> deviceFrame_d =
@@ -66,20 +67,21 @@ TEST(GPUDecompressFullCopyTest, MatchesDirectHostEnumeration)
             frame.size(),
             cudaMemcpyHostToDevice));
 
-    gpu::ParsedFrames expected;
-    ZL_Report const expectedResult =
-            gpu::parseHostFrame(bytes(frame), expected);
-    ASSERT_FALSE(ZL_isError(expectedResult));
-
-    gpu::ParsedFrames actual;
     const std::unique_ptr<gpu::Device> device = gpu::makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
-    ZL_Report const actualResult = gpu::parseDeviceFrame(
-            device->defaultStream(),
-            { deviceFrame_d.get(), frame.size() },
-            actual);
-    ASSERT_FALSE(ZL_isError(actualResult));
-    EXPECT_EQ(ZL_validResult(actualResult), ZL_validResult(expectedResult));
+    gpu::ParsedFrames expected;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(
+                    device->defaultStream(), bytes(frame), expected)));
+
+    gpu::ParsedFrames actual;
+    const ZL_GPU_Frame source{
+        .src_d   = deviceFrame_d.get(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    ASSERT_FALSE(ZL_isError(
+            gpu::parseFrames(device->defaultStream(), { &source, 1 }, actual)));
     ASSERT_EQ(actual.frames.size(), 1);
     ASSERT_EQ(expected.frames.size(), 1);
     EXPECT_EQ(actual.frames[0].src_d, deviceFrame_d.get());

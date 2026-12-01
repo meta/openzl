@@ -215,6 +215,10 @@ TEST(DecodeBindingTest, RejectsAStringStreamBeforeAnyAllocation)
             });
     plan.chunks.push_back(
             { .streams = { .begin = 0, .count = 1 }, .numOutputs = 1 });
+    plan.frames.push_back(
+            { .chunks           = { .begin = 0, .count = 1 },
+              .firstFinalOutput = 0,
+              .frameIndex       = 0 });
 
     EXPECT_EQ(
             ZL_errorCode(buildDecodeInfo(plan, {}).report()),
@@ -249,6 +253,10 @@ TEST(DecodeBindingTest, AddsTheOffsetOfEveryAliasInAChain)
     addSerial(StorageClass::StreamRef, 16, view, 4);
     plan.chunks.push_back(
             { .streams = { .begin = 0, .count = 3 }, .numOutputs = 1 });
+    plan.frames.push_back(
+            { .chunks           = { .begin = 0, .count = 1 },
+              .firstFinalOutput = 0,
+              .frameIndex       = 0 });
     const ExecutionRequirements requirements =
             valueOf(buildDecodeStorageRequirements(plan));
     const AllocationLayout layout =

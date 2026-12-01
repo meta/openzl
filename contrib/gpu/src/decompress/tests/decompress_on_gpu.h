@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "openzl/zl_errors.h"
@@ -28,10 +29,21 @@ std::string decompressOnGpuWithDCtx(
         ZL_ErrorCode& code);
 
 /// As decompressOnGpu, but decodes @p frame from pageable host memory with
-/// ZL_CUDA_decompressFrames and one frame that has only a host copy.
+/// ZL_CUDA_decompress and one frame that has only a host copy.
 std::string decompressHostFrameOnGpu(
         const std::string& frame,
         size_t dstCapacity,
+        ZL_ErrorCode& code);
+
+/**
+ * Copies each of @p frames and its jump table to device memory, decodes them
+ * all with one ZL_CUDA_decompress call, frame i into a device buffer of
+ * @p dstCapacities[i] bytes, and returns the decoded bytes of each frame.
+ * Sets @p code to the error code, and returns nothing on an error.
+ */
+std::vector<std::string> decompressFramesOnGpu(
+        const std::vector<std::string>& frames,
+        const std::vector<size_t>& dstCapacities,
         ZL_ErrorCode& code);
 
 } // namespace openzl::gpu::testkit

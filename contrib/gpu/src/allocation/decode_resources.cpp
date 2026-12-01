@@ -2,38 +2,36 @@
 
 #include "contrib/gpu/src/allocation/decode_resources.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "openzl/common/errors_internal.h"
 
 namespace openzl::gpu {
 namespace {
 
-/// Whether @p arena is the caller's output buffer: the data of the frame's
-/// first output.
+/// Whether @p arena is a caller buffer: the data of one final output.
 bool isOutputArena(const AllocationArena& arena)
 {
-    return arena.arenaClass == ArenaClass::Destination && arena.finalOutput == 0
+    return arena.arenaClass == ArenaClass::Destination
+            && arena.finalOutput.has_value()
             && arena.region == StreamRegion::Data;
-}
-
-/// The caller's output arena of @p layout, or nullptr if it has none. The
-/// layout has at most one.
-const AllocationArena* findOutputArena(const AllocationLayout& layout)
-{
-    const auto found = std::find_if(
-            layout.arenas.begin(), layout.arenas.end(), isOutputArena);
-    return found == layout.arenas.end() ? nullptr : &*found;
 }
 
 } // namespace
 
-size_t outputSizeOf(const AllocationLayout& layout)
+std::vector<size_t> outputSizesOf(
+        const AllocationLayout& layout,
+        size_t numFinalOutputs)
 {
-    const AllocationArena* const output = findOutputArena(layout);
-    return output == nullptr ? 0 : output->size;
+    std::vector<size_t> sizes(numFinalOutputs, 0);
+    for (const AllocationArena& arena : layout.arenas) {
+        if (isOutputArena(arena) && *arena.finalOutput < numFinalOutputs) {
+            sizes[*arena.finalOutput] = arena.size;
+        }
+    }
+    return sizes;
 }
 
 Result<DecodeResources> DecodeResources::create(
@@ -43,26 +41,34 @@ Result<DecodeResources> DecodeResources::create(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     for (const AllocationArena& arena : layout.arenas) {
+        if (arena.arenaClass != ArenaClass::Destination) {
+            continue;
+        }
         ZL_ERR_IF(
-                arena.arenaClass == ArenaClass::Destination
-                        && !isOutputArena(arena),
+                !isOutputArena(arena),
                 temporaryLibraryLimitation,
-                "Only the data of the frame's first output can use a caller buffer");
-    }
-    if (const AllocationArena* const output = findOutputArena(layout)) {
-        ZL_ERR_IF_GT(
-                output->size, buffers.outputCapacity, dstCapacity_tooSmall);
-        ZL_ERR_IF_NULL(
-                buffers.output_d,
+                "Only the data of a final output can use a caller buffer");
+        const size_t output = *arena.finalOutput;
+        ZL_ERR_IF_GE(
+                output,
+                buffers.outputs.size(),
                 parameter_invalid,
-                "The output buffer must not be null");
+                "No buffer for final output %zu",
+                output);
+        const poly::span<std::byte> buffer = buffers.outputs[output];
+        ZL_ERR_IF_GT(arena.size, buffer.size(), dstCapacity_tooSmall);
+        ZL_ERR_IF_NULL(
+                buffer.data(),
+                parameter_invalid,
+                "The buffer of final output %zu must not be null",
+                output);
         ZL_ERR_IF_NE(
-                reinterpret_cast<uintptr_t>(buffers.output_d)
-                        % output->alignment,
+                reinterpret_cast<uintptr_t>(buffer.data()) % arena.alignment,
                 0,
                 parameter_invalid,
-                "The output buffer must be aligned to %zu bytes",
-                output->alignment);
+                "The buffer of final output %zu must be aligned to %zu bytes",
+                output,
+                arena.alignment);
     }
     // On an error below, the destructor frees what was allocated.
     DecodeResources resources{ stream, layout };
@@ -107,8 +113,8 @@ ZL_Report DecodeResources::addArenaAddress(
         owned_d_.push_back(allocated_d);
         addresses_d_.push_back(static_cast<std::byte*>(allocated_d));
     } else {
-        // create rejects every destination arena but the output arena.
-        addresses_d_.push_back(static_cast<std::byte*>(buffers.output_d));
+        // create checked that every destination arena has a caller buffer.
+        addresses_d_.push_back(buffers.outputs[*arena.finalOutput].data());
     }
     return ZL_returnSuccess();
 }

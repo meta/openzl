@@ -180,8 +180,8 @@ TEST(GpuDecompressEndToEndTest, FramesRejectAFrameWithoutACopy)
                               .src_h   = nullptr,
                               .srcSize = 16 };
 
-    const ZL_Report result = ZL_CUDA_decompressFrames(
-            dsts_d, &capacity, nullptr, &frame, 1, nullptr);
+    const ZL_Report result =
+            ZL_CUDA_decompress(dsts_d, &capacity, nullptr, &frame, 1, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -223,6 +223,163 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
     }
     ZL_GPU_DCtx_free(dctx);
     ZL_GPU_Device_free(device);
+}
+
+/// @p size bytes in a pattern that varies with @p seed and the byte offset.
+std::string patternBytes(size_t size, size_t seed)
+{
+    std::string bytes(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+        bytes[i] = static_cast<char>((i * 7 + seed) % 251);
+    }
+    return bytes;
+}
+
+/// Frames of three kinds, with different codecs and output sizes, and the
+/// bytes that each one decodes to.
+struct MixedFrames {
+    std::vector<std::string> frames;
+    std::vector<std::string> expected;
+};
+
+MixedFrames makeMixedFrames()
+{
+    MixedFrames mixed;
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    // bf16 float_deconstruct in two chunks, behind a conversion from serial.
+    const std::vector<uint16_t> bf16 = test::makeBf16Values(150000, 11);
+    const GraphID deconstruct        = nodes::ConvertSerialToNumLE16{}(
+            compressor,
+            compressor.buildStaticGraph(
+                    nodes::BFloat16Deconstruct::node,
+                    { graphs::Store{}(), graphs::Store{}() }));
+    mixed.frames.push_back(
+            testkit::makeMultiChunkFrame(
+                    compressor,
+                    {
+                            testkit::ChunkSpec{ 50000 * sizeof(uint16_t),
+                                                deconstruct },
+                            testkit::ChunkSpec{ 100000 * sizeof(uint16_t),
+                                                deconstruct },
+                    },
+                    Input::refSerial(
+                            bf16.data(), bf16.size() * sizeof(uint16_t))));
+    mixed.expected.emplace_back(
+            reinterpret_cast<const char*>(bf16.data()),
+            bf16.size() * sizeof(uint16_t));
+    // Stored 32-bit values in two chunks, which the executor copies.
+    std::vector<uint32_t> ints(60000);
+    for (size_t i = 0; i < ints.size(); ++i) {
+        ints[i] = static_cast<uint32_t>(i * 2654435761u);
+    }
+    const GraphID storedInts =
+            nodes::ConvertSerialToNumLE32{}(compressor, graphs::Store{}());
+    mixed.frames.push_back(
+            testkit::makeMultiChunkFrame(
+                    compressor,
+                    {
+                            testkit::ChunkSpec{ 20000 * sizeof(uint32_t),
+                                                storedInts },
+                            testkit::ChunkSpec{ 40000 * sizeof(uint32_t),
+                                                storedInts },
+                    },
+                    Input::refSerial(
+                            ints.data(), ints.size() * sizeof(uint32_t))));
+    mixed.expected.emplace_back(
+            reinterpret_cast<const char*>(ints.data()),
+            ints.size() * sizeof(uint32_t));
+    // Stored bytes, which the executor copies.
+    const std::string stored = patternBytes(70000, 29);
+    mixed.frames.push_back(
+            testkit::makeFrameWithGraph(
+                    compressor,
+                    graphs::Store{}(),
+                    Input::refSerial(stored.data(), stored.size())));
+    mixed.expected.push_back(stored);
+    return mixed;
+}
+
+std::vector<size_t> sizesOf(const std::vector<std::string>& values)
+{
+    std::vector<size_t> sizes;
+    for (const std::string& value : values) {
+        sizes.push_back(value.size());
+    }
+    return sizes;
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesSeveralFramesInOneCall)
+{
+    // The frames share one plan and one decode. This fails if a frame decodes
+    // into another frame's buffer, or if the chunks of two frames mix.
+    const MixedFrames mixed = makeMixedFrames();
+    ZL_ErrorCode code       = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded = testkit::decompressFramesOnGpu(
+            mixed.frames, sizesOf(mixed.expected), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_TRUE(decoded == mixed.expected);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesOneFrameManyTimesInOneCall)
+{
+    // Twelve copies of one frame make one batch of 24 float_deconstruct runs.
+    const MixedFrames mixed = makeMixedFrames();
+    const std::vector<std::string> frames(12, mixed.frames.front());
+    const std::vector<std::string> expected(12, mixed.expected.front());
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded =
+            testkit::decompressFramesOnGpu(frames, sizesOf(expected), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_TRUE(decoded == expected);
+}
+
+TEST(GpuDecompressEndToEndTest, FramesRejectAnOutputThatIsTooSmall)
+{
+    const MixedFrames mixed      = makeMixedFrames();
+    std::vector<size_t> capacity = sizesOf(mixed.expected);
+    capacity.back() -= 1;
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    testkit::decompressFramesOnGpu(mixed.frames, capacity, code);
+
+    EXPECT_EQ(code, ZL_ErrorCode_dstCapacity_tooSmall);
+}
+
+TEST(GpuDecompressEndToEndTest, FramesReportACorruptFrame)
+{
+    // The last frame loses its last byte, the end of its chunk list.
+    MixedFrames mixed = makeMixedFrames();
+    mixed.frames.back().pop_back();
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    testkit::decompressFramesOnGpu(mixed.frames, sizesOf(mixed.expected), code);
+
+    EXPECT_NE(code, ZL_ErrorCode_no_error);
+}
+
+TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
+{
+    const DevicePtr<std::byte> buffer_d = deviceAlloc<std::byte>(16);
+    void* const dst_d                   = buffer_d.get();
+    const size_t size                   = 16;
+    const ZL_GPU_Frame frame{
+        .src_d   = buffer_d.get(),
+        .src_h   = nullptr,
+        .srcSize = size,
+    };
+
+    const ZL_Report noFrames =
+            ZL_CUDA_decompress(&dst_d, &size, nullptr, &frame, 0, nullptr);
+    const ZL_Report nullDsts =
+            ZL_CUDA_decompress(nullptr, &size, nullptr, &frame, 1, nullptr);
+
+    EXPECT_EQ(ZL_errorCode(noFrames), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(ZL_errorCode(nullDsts), ZL_ErrorCode_parameter_invalid);
 }
 
 } // namespace

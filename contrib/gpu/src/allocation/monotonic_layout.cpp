@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <new>
 #include <stdexcept>
+#include <vector>
 
 #include "openzl/shared/overflow.h"
 #include "openzl/shared/utils.h"
@@ -38,29 +39,52 @@ bool isInArena(
 }
 
 /**
- * Finds the arena of @p layout that holds @p requirement, and adds that arena
- * if it does not exist yet.
- *
- * @returns The index of the arena in @c layout.arenas.
+ * Finds the arena that holds a requirement, and adds that arena if it does
+ * not exist yet. It looks only at the arenas of the requirement's final
+ * output, so a batch of many frames plans in linear time.
  */
-size_t findOrAddArena(
-        AllocationLayout& layout,
-        const StorageRequirement& requirement)
-{
-    for (size_t i = 0; i < layout.arenas.size(); ++i) {
-        if (isInArena(layout.arenas.at(i), requirement)) {
-            return i;
+class ArenaFinder {
+   public:
+    /// @returns The index of the arena of @p requirement in @c layout.arenas.
+    size_t findOrAdd(
+            AllocationLayout& layout,
+            const StorageRequirement& requirement)
+    {
+        std::vector<size_t>& candidates = candidatesFor(requirement);
+        for (const size_t i : candidates) {
+            if (isInArena(layout.arenas.at(i), requirement)) {
+                return i;
+            }
         }
+        layout.arenas.push_back(
+                { .arenaClass  = requirement.arena,
+                  .finalOutput = requirement.finalOutput,
+                  .region      = requirement.arena == ArenaClass::Destination
+                               ? requirement.region
+                               : StreamRegion{} });
+        candidates.push_back(layout.arenas.size() - 1);
+        return candidates.back();
     }
-    AllocationArena newArena{ .arenaClass  = requirement.arena,
-                              .finalOutput = requirement.finalOutput,
-                              .region      = requirement.arena
-                                              == ArenaClass::Destination
-                                           ? requirement.region
-                                           : StreamRegion{} };
-    layout.arenas.push_back(newArena);
-    return layout.arenas.size() - 1;
-}
+
+   private:
+    /// The indexes of the arenas that can hold @p requirement.
+    std::vector<size_t>& candidatesFor(const StorageRequirement& requirement)
+    {
+        if (requirement.arena != ArenaClass::Destination
+            || !requirement.finalOutput.has_value()) {
+            return otherArenas_;
+        }
+        const size_t finalOutput = *requirement.finalOutput;
+        if (finalOutput >= destinationArenas_.size()) {
+            destinationArenas_.resize(finalOutput + 1);
+        }
+        return destinationArenas_.at(finalOutput);
+    }
+
+    /// Destination arenas, indexed by final output.
+    std::vector<std::vector<size_t>> destinationArenas_;
+    std::vector<size_t> otherArenas_;
+};
 
 /**
  * The alignment at which to place @p requirement. A workspace region starts at
@@ -81,11 +105,12 @@ Result<AllocationLayout> buildLayout(const ExecutionRequirements& requirements)
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     AllocationLayout layout;
     layout.placements.reserve(requirements.requirements.size());
+    ArenaFinder arenas;
 
     for (const StorageRequirement& requirement : requirements.requirements) {
         ZL_ASSERT(
                 requirement.alignment != 0 && ZL_isPow2(requirement.alignment));
-        const size_t arenaIndex = findOrAddArena(layout, requirement);
+        const size_t arenaIndex = arenas.findOrAdd(layout, requirement);
         AllocationArena& arena  = layout.arenas.at(arenaIndex);
 
         const size_t alignment = placementAlignment(requirement);

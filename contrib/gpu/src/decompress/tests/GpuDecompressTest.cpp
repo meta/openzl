@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/host_memory_device.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/common/errors_internal.h"
@@ -163,7 +164,7 @@ TEST(GPUDecompressTest, StagesNoPlanningBytesWithoutACodecThatReadsThem)
     const std::string frame = cctx.compressOne(Input::refSerial(input));
     gpu::ParsedFrames parsed;
     ASSERT_FALSE(ZL_isError(
-            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
 
     gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
             gpu::prepareChunksForPlanning(parsed);
@@ -174,7 +175,7 @@ TEST(GPUDecompressTest, StagesNoPlanningBytesWithoutACodecThatReadsThem)
     EXPECT_TRUE(prepared.value()[0].streamPlanningBytes_h.empty());
 }
 
-TEST(GPUDecompressTest, ParseHostFrameEnumeratesEveryChunk)
+TEST(GPUDecompressTest, ParseFramesEnumeratesEveryChunk)
 {
     // This test verifies that one frame produces an ordered descriptor for
     // every chunk; it fails if enumeration skips a chunk or miscomputes a
@@ -189,9 +190,8 @@ TEST(GPUDecompressTest, ParseHostFrameEnumeratesEveryChunk)
     EXPECT_EQ(codecsPerChunk[1].size(), 2);
     gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
-    ASSERT_FALSE(ZL_isError(result));
-    EXPECT_EQ(ZL_validResult(result), frame.size());
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
     ASSERT_EQ(parsed.chunks.size(), 2);
     ASSERT_EQ(parsed.frames.size(), 1);
 
@@ -213,7 +213,7 @@ TEST(GPUDecompressTest, ParseHostFrameEnumeratesEveryChunk)
     EXPECT_EQ(frame[chunkOffset], '\0');
 }
 
-TEST(GPUDecompressTest, ParseHostFrameAppendsToExistingBatch)
+TEST(GPUDecompressTest, ParseFramesAppendsToExistingBatch)
 {
     // This test verifies that frames can be parsed into one batch across
     // repeated calls; it fails if a later frame replaces earlier descriptors
@@ -221,9 +221,11 @@ TEST(GPUDecompressTest, ParseHostFrameAppendsToExistingBatch)
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     gpu::ParsedFrames parsed;
 
-    ZL_Report const firstResult = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const firstResult =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
     ASSERT_FALSE(ZL_isError(firstResult));
-    ZL_Report const secondResult = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const secondResult =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
     ASSERT_FALSE(ZL_isError(secondResult));
 
     ASSERT_EQ(parsed.frames.size(), 2);
@@ -240,14 +242,15 @@ TEST(GPUDecompressTest, ParseHostFrameAppendsToExistingBatch)
     EXPECT_EQ(parsed.chunks[2].chunkOffset, frameHeaderSize);
 }
 
-TEST(GPUDecompressTest, ParseHostFrameRecordsTheCallersBytes)
+TEST(GPUDecompressTest, ParseFramesRecordsTheCallersBytes)
 {
     // A host frame needs no second copy. This fails if the frame's host range
     // is not all of the caller's bytes, or if the frame gets a device copy.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     gpu::ParsedFrames parsed;
 
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
 
     ASSERT_EQ(parsed.frames.size(), 1);
     const gpu::ParsedFrame& parsedFrame = parsed.frames[0];
@@ -259,17 +262,21 @@ TEST(GPUDecompressTest, ParseHostFrameRecordsTheCallersBytes)
     EXPECT_TRUE(parsed.owned_h.empty());
 }
 
-TEST(GPUDecompressTest, ParseDeviceFrameKeepsItsHostCopy)
+TEST(GPUDecompressTest, ParseFramesKeepsTheHostCopyOfADeviceFrame)
 {
-    // Planning reads the host copy instead of copying the headers again, and
-    // the decode reads the device copy. This fails if the copy is dropped, if
-    // it does not hold the frame's bytes, or if the frame loses its device
-    // copy.
+    // Planning reads only host copies, and the decode reads the device copy.
+    // This fails if the copy is dropped, if it does not hold the frame's
+    // bytes, or if the frame loses its device copy.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const ZL_GPU_Frame source{
+        .src_d   = frame.data(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
     gpu::ParsedFrames parsed;
 
-    ASSERT_FALSE(ZL_isError(
-            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
+    ASSERT_FALSE(
+            ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
     gpu::ParsedFrames moved = std::move(parsed);
 
     ASSERT_EQ(moved.frames.size(), 1);
@@ -293,7 +300,7 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
     frames.frames.push_back(
             { .frameHeaderSize = 1,
               .frameSize       = 1,
-              .src_d           = &sentinel,
+              .src_d           = nullptr,
               .ranges_h = { { .offset = 0, .bytes_h = { &sentinel, 1 } } } });
     frames.chunks.push_back(
             {
@@ -302,9 +309,11 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
                     .chunkSize       = 1,
                     .chunkHeaderSize = 1,
             });
+    const std::vector<poly::span<std::byte>> outputs(1);
+    std::vector<size_t> sizes(1);
 
     ZL_Report const result =
-            gpu::decompressChunks(hostStream(), nullptr, 0, frames);
+            gpu::decompressChunks(hostStream(), outputs, sizes, frames);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -318,8 +327,14 @@ TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
     dctx.refDevice(hostDevice());
 
     const std::byte sentinel{};
-    ZL_Report const result = dctx.decompressSerial(
-            {}, { &sentinel, std::numeric_limits<size_t>::max() }, nullptr);
+    const ZL_GPU_Frame source{
+        .src_d   = &sentinel,
+        .src_h   = nullptr,
+        .srcSize = std::numeric_limits<size_t>::max(),
+    };
+    poly::span<std::byte> dst_d;
+    ZL_Report const result =
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
 }
@@ -333,7 +348,8 @@ TEST(GPUDecompressTest, PreparesFromTheHostCopyOfEachFrame)
     const poly::span<const std::byte> frame_h = bytes(frame);
     const std::vector<std::byte> zeros(frame.size());
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), frame_h, parsed)));
     parsed.frames[0].src_d = zeros.data();
 
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
@@ -355,7 +371,8 @@ TEST(GPUDecompressTest, PrepareChunksRejectsOverlappingHostRanges)
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     const poly::span<const std::byte> frame_h = bytes(frame);
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), frame_h, parsed)));
     parsed.frames[0].ranges_h.push_back(
             { .offset = 1, .bytes_h = frame_h.subspan(1, 1) });
 
@@ -374,7 +391,8 @@ TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     const poly::span<const std::byte> frame_h = bytes(frame);
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), frame_h, parsed)));
     parsed.frames[0].ranges_h = {
         { .offset = 1, .bytes_h = frame_h.subspan(1) },
     };
@@ -392,12 +410,19 @@ TEST(GPUDecompressTest, PlansFrameOnHostDevice)
     // planning. This test runs without a GPU, so it fails if any step before
     // planning calls the CUDA runtime instead of the device it receives.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const ZL_GPU_Frame source{
+        .src_d   = frame.data(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(
-            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
+    ASSERT_FALSE(
+            ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
+    const poly::span<std::byte> output;
+    size_t size = 0;
 
-    ZL_Report const result =
-            gpu::decompressChunks(hostStream(), nullptr, 0, parsed);
+    ZL_Report const result = gpu::decompressChunks(
+            hostStream(), { &output, 1 }, { &size, 1 }, parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
 }
@@ -419,10 +444,16 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompressSerial(
-            { reinterpret_cast<std::byte*>(decoded.data()), decoded.size() },
-            bytes(frame),
-            nullptr);
+    const ZL_GPU_Frame source{
+        .src_d   = frame.data(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    poly::span<std::byte> dst_d{ reinterpret_cast<std::byte*>(decoded.data()),
+                                 decoded.size() };
+
+    ZL_Report const result =
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -468,7 +499,7 @@ TEST(GPUDecompressTest, DCtxDecodesAFrameThatHasOnlyAHostCopy)
     dctx.refDevice(hostDevice());
     size_t dstSize = 0;
 
-    ZL_Report const result = dctx.decompressFrames(
+    ZL_Report const result = dctx.decompress(
             { &dst_d, 1 }, { &dstSize, 1 }, { &source, 1 }, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
@@ -501,7 +532,7 @@ TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
     dctx.refDevice(hostDevice());
 
     ZL_Report const result =
-            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -524,7 +555,7 @@ TEST(GPUDecompressTest, DCtxRejectsACorruptHostFrameBeforeAnyUpload)
     dctx.refDevice(device);
 
     ZL_Report const result =
-            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
 
     EXPECT_TRUE(ZL_isError(result));
     EXPECT_EQ(device.allocations, 0u);
@@ -542,36 +573,132 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameWithoutACopy)
     dctx.refDevice(hostDevice());
 
     ZL_Report const result =
-            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
 
-TEST(GPUDecompressTest, DCtxRejectsSeveralFramesUntilThePlannerCombinesThem)
+TEST(GPUDecompressTest, DCtxDecodesEachFrameIntoItsOwnOutput)
 {
-    // This fails if two frames reach a planner that would mix their outputs.
-    const std::string frame = makeStoredFrame(patternOf(100, 3));
-    const ZL_GPU_Frame source{
-        .src_d   = frame.data(),
-        .src_h   = nullptr,
-        .srcSize = frame.size(),
+    // The two stored frames have different sizes. This fails if a frame decodes
+    // into another frame's output, or if a size goes to the wrong frame.
+    const std::vector<std::string> values{ std::string(70000, 'a'),
+                                           std::string(30000, 'b') };
+    const std::vector<std::string> frames{ makeStoredFrame(values[0]),
+                                           makeStoredFrame(values[1]) };
+    std::vector<std::string> decoded{ std::string(values[0].size(), '\0'),
+                                      std::string(values[1].size(), '\0') };
+    const poly::span<std::byte> dsts_d[] = {
+        { reinterpret_cast<std::byte*>(decoded[0].data()), decoded[0].size() },
+        { reinterpret_cast<std::byte*>(decoded[1].data()), decoded[1].size() },
     };
-    const ZL_GPU_Frame sources[] = { source, source };
-    std::string first(100, '\0');
-    std::string second(100, '\0');
-    void* const dsts_d[]         = { first.data(), second.data() };
-    const size_t dstCapacities[] = { first.size(), second.size() };
+    const ZL_GPU_Frame sources[] = {
+        { .src_d   = frames[0].data(),
+          .src_h   = nullptr,
+          .srcSize = frames[0].size() },
+        { .src_d   = frames[1].data(),
+          .src_h   = nullptr,
+          .srcSize = frames[1].size() },
+    };
+    std::vector<size_t> sizes(2);
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result = dctx.decompress(dsts_d, sizes, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(
+            sizes, (std::vector<size_t>{ values[0].size(), values[1].size() }));
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
+{
+    // The device frames and the host frames alternate, and each frame has its
+    // own size and bytes. The device frames come to the host in one copy. This
+    // fails if a frame reads another frame's part of that copy, or if a frame
+    // decodes into another frame's output.
+    const std::vector<std::string> values{
+        patternOf(70000, 3),
+        patternOf(30000, 5),
+        patternOf(50000, 7),
+        patternOf(10000, 11),
+    };
+    std::vector<std::string> frames;
+    std::vector<std::string> decoded;
+    std::vector<poly::span<std::byte>> dsts_d;
+    for (const std::string& frameValues : values) {
+        frames.push_back(makeStoredFrame(frameValues));
+        decoded.emplace_back(frameValues.size(), '\0');
+    }
+    dsts_d.reserve(decoded.size());
+    for (std::string& output : decoded) {
+        dsts_d.emplace_back(
+                reinterpret_cast<std::byte*>(output.data()), output.size());
+    }
+    const ZL_GPU_Frame sources[] = {
+        { .src_d   = frames[0].data(),
+          .src_h   = nullptr,
+          .srcSize = frames[0].size() },
+        gpu::testkit::hostFrame(bytes(frames[1])),
+        { .src_d   = frames[2].data(),
+          .src_h   = nullptr,
+          .srcSize = frames[2].size() },
+        gpu::testkit::hostFrame(bytes(frames[3])),
+    };
+    std::vector<size_t> sizes(values.size());
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result = dctx.decompress(dsts_d, sizes, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(
+            sizes,
+            (std::vector<size_t>{ values[0].size(),
+                                  values[1].size(),
+                                  values[2].size(),
+                                  values[3].size() }));
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
+{
+    // This fails if the C API rejects a batch, mixes up the frames' copies, or
+    // drops the size of a frame.
+    const std::string firstValues  = patternOf(100, 3);
+    const std::string secondValues = patternOf(300, 5);
+    const std::string first        = makeStoredFrame(firstValues);
+    const std::string second       = makeStoredFrame(secondValues);
+    const ZL_GPU_Frame sources[]   = {
+        { .src_d = first.data(), .src_h = nullptr, .srcSize = first.size() },
+        { .src_d = nullptr, .src_h = second.data(), .srcSize = second.size() },
+    };
+    std::string firstDecoded(firstValues.size(), '\0');
+    std::string secondDecoded(secondValues.size(), '\0');
+    void* const dsts_d[] = { firstDecoded.data(), secondDecoded.data() };
+    const size_t dstCapacities[] = { firstDecoded.size(),
+                                     secondDecoded.size() };
+    size_t dstSizes[2]           = {};
     ZL_GPU_DCtx* const dctx      = ZL_GPU_DCtx_create();
     ASSERT_NE(dctx, nullptr);
     ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
     ZL_GPU_DCtx_refDevice(dctx, &device);
 
-    ZL_Report const result = ZL_GPU_DCtx_decompressFrames(
-            dctx, dsts_d, dstCapacities, nullptr, sources, 2, nullptr);
-    ZL_Report const empty = ZL_GPU_DCtx_decompressFrames(
+    ZL_Report const result = ZL_GPU_DCtx_decompress(
+            dctx, dsts_d, dstCapacities, dstSizes, sources, 2, nullptr);
+    ZL_Report const empty = ZL_GPU_DCtx_decompress(
             dctx, dsts_d, dstCapacities, nullptr, sources, 0, nullptr);
 
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(ZL_validResult(result), firstValues.size() + secondValues.size());
+    EXPECT_EQ(dstSizes[0], firstValues.size());
+    EXPECT_EQ(dstSizes[1], secondValues.size());
+    EXPECT_EQ(firstDecoded, firstValues);
+    EXPECT_EQ(secondDecoded, secondValues);
     EXPECT_EQ(ZL_errorCode(empty), ZL_ErrorCode_parameter_invalid);
     ZL_GPU_DCtx_free(dctx);
 }
@@ -583,28 +710,81 @@ TEST(GPUDecompressTest, DCtxWithoutADeviceRejectsTheFrame)
     ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
     ASSERT_NE(dctx, nullptr);
 
+    const ZL_GPU_Frame source{
+        .src_d   = frame.data(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    void* const dst_d        = nullptr;
+    const size_t dstCapacity = 0;
+
     ZL_Report const result = ZL_GPU_DCtx_decompress(
-            dctx, nullptr, 0, frame.data(), frame.size(), nullptr);
+            dctx, &dst_d, &dstCapacity, nullptr, &source, 1, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     ZL_GPU_DCtx_free(dctx);
 }
 
-TEST(GPUDecompressTest, ParseHostFrameRejectsLegacyFormat)
+TEST(GPUDecompressTest, ParseFramesNumbersFramesInOrder)
+{
+    // The chunks of each frame name that frame's header, in frame order, and
+    // each frame's host copy holds that frame's bytes.
+    const std::string first     = makeTwoChunkFrameWithMultiCodecChunk();
+    const std::string second    = makeTwoChunkFrameWithMultiCodecChunk();
+    const ZL_GPU_Frame frames[] = {
+        gpu::testkit::hostFrame(bytes(first)),
+        gpu::testkit::hostFrame(bytes(second)),
+    };
+    gpu::ParsedFrames parsed;
+
+    ASSERT_FALSE(ZL_isError(gpu::parseFrames(hostStream(), frames, parsed)));
+    ASSERT_EQ(parsed.frames.size(), 2);
+    const auto textOf = [](const gpu::ParsedFrame& frame) {
+        const poly::span<const std::byte> bytes = frame.ranges_h.at(0).bytes_h;
+        return std::string(
+                reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    EXPECT_EQ(textOf(parsed.frames[0]), first);
+    EXPECT_EQ(textOf(parsed.frames[1]), second);
+    ASSERT_EQ(parsed.chunks.size(), 4);
+    const std::vector<size_t> frameOf{
+        parsed.chunks[0].frameIdx,
+        parsed.chunks[1].frameIdx,
+        parsed.chunks[2].frameIdx,
+        parsed.chunks[3].frameIdx,
+    };
+    EXPECT_EQ(frameOf, (std::vector<size_t>{ 0, 0, 1, 1 }));
+}
+
+TEST(GPUDecompressTest, DecompressChunksNeedsOneOutputPerFrame)
+{
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
+    const poly::span<std::byte> outputs[2] = {};
+    size_t sizes[2]                        = {};
+
+    const ZL_Report result =
+            gpu::decompressChunks(hostStream(), outputs, sizes, parsed);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(GPUDecompressTest, ParseFramesRejectsLegacyFormat)
 {
     // This test verifies the documented v21 format floor; it fails if a legacy
     // frame reaches chunk enumeration even though it has no separate chunks.
     const std::string frame = makeLegacyFrame();
     gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_formatVersion_unsupported);
-    EXPECT_TRUE(parsed.chunks.empty());
-    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, ParseHostFrameRejectsFrameWithoutChunks)
+TEST(GPUDecompressTest, ParseFramesRejectsFrameWithoutChunks)
 {
     // This test verifies that a frame with no chunks is rejected; it fails if
     // a frame whose header declares output becomes an empty batch that
@@ -617,45 +797,27 @@ TEST(GPUDecompressTest, ParseHostFrameRejectsFrameWithoutChunks)
     frame.push_back('\0');
     gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_corruption);
-    EXPECT_TRUE(parsed.chunks.empty());
-    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, ParseHostFrameRejectsTrailingBytes)
+TEST(GPUDecompressTest, ParseFramesRejectsTrailingBytes)
 {
-    // This test verifies that enumeration consumes exactly one frame and only
-    // appends to its outputs on success; it fails if trailing bytes are
-    // accepted or either output is partially modified on error.
+    // This test verifies that a frame's bytes hold exactly one frame; it fails
+    // if trailing bytes are accepted.
     std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     frame.push_back('\x7f');
-    const gpu::GPUChunk expectedChunk{
-        .frameIdx        = 7,
-        .chunkOffset     = 13,
-        .chunkSize       = 11,
-        .chunkHeaderSize = 3,
-    };
     gpu::ParsedFrames parsed;
-    parsed.chunks.push_back(expectedChunk);
-    parsed.frames.push_back(
-            { .frameHeaderSize = 5, .frameSize = 24, .src_d = nullptr });
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
-    ASSERT_EQ(parsed.chunks.size(), 1);
-    EXPECT_EQ(parsed.chunks[0].frameIdx, expectedChunk.frameIdx);
-    EXPECT_EQ(parsed.chunks[0].chunkOffset, expectedChunk.chunkOffset);
-    EXPECT_EQ(parsed.chunks[0].chunkSize, expectedChunk.chunkSize);
-    EXPECT_EQ(parsed.chunks[0].chunkHeaderSize, expectedChunk.chunkHeaderSize);
-    ASSERT_EQ(parsed.frames.size(), 1);
-    EXPECT_EQ(parsed.frames[0].frameHeaderSize, 5);
-    EXPECT_EQ(parsed.frames[0].frameSize, 24);
 }
 
-TEST(GPUDecompressTest, ParseHostFrameRejectsMissingEndMarker)
+TEST(GPUDecompressTest, ParseFramesRejectsMissingEndMarker)
 {
     // This test verifies that a frame must include its terminating marker; it
     // fails if a truncated frame is reported as successfully enumerated.
@@ -664,37 +826,38 @@ TEST(GPUDecompressTest, ParseHostFrameRejectsMissingEndMarker)
     frame.pop_back();
     gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooSmall);
-    EXPECT_TRUE(parsed.chunks.empty());
-    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, ParseHostFrameDropsChunkParserErrorInfo)
+TEST(GPUDecompressTest, ParseFramesDropsChunkParserErrorInfo)
 {
-    // The chunk parser keeps an error's info in its DCTX, which
-    // parseHostFrame frees before it returns. This fails if the
-    // returned error still points into that DCTX.
+    // The chunk parser keeps an error's info in its DCTX, which parseFrames
+    // frees before it returns. This fails if the returned error still points
+    // into that DCTX.
     std::string frame            = makeTwoChunkFrameWithMultiCodecChunk();
     ZL_Report const headerResult = ZL_getHeaderSize(frame.data(), frame.size());
     ASSERT_FALSE(ZL_isError(headerResult));
     frame.resize(ZL_validResult(headerResult) + 2);
     gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed);
 
     ASSERT_TRUE(ZL_isError(result));
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);
 }
 
-TEST(GPUDecompressTest, ParseHostFrameSkipsTheCompressedChecksum)
+TEST(GPUDecompressTest, ParseFramesSkipsTheCompressedChecksum)
 {
     // The GPU decoder leaves the compressed checksum to a check on the
     // device bytes (T297312590), so parsing accepts a wrong checksum.
     std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
     // The compressed checksum is the last 4 bytes of a chunk.
     const size_t checksumByte =
             parsed.chunks[0].chunkOffset + parsed.chunks[0].chunkSize - 1;
@@ -713,7 +876,8 @@ TEST(GPUDecompressTest, ParseHostFrameSkipsTheCompressedChecksum)
     ASSERT_EQ(ZL_errorCode(cpuResult), ZL_ErrorCode_compressedChecksumWrong);
     gpu::ParsedFrames reparsed;
 
-    ZL_Report const result = gpu::parseHostFrame(bytes(frame), reparsed);
+    ZL_Report const result =
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), reparsed);
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(reparsed.chunks.size(), 2);

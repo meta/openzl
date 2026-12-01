@@ -81,6 +81,18 @@ cpp_library(
     exported_deps = ["../src/device:device"],
 )
 
+# Parses a frame that has only a host copy, for the decompression tests.
+cpp_library(
+    # @autodeps-skip
+    name = "host_frame",
+    headers = relative_headers(["host_frame.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../src/decompress:decompress",
+        "../src/device:device",
+    ],
+)
+
 # A frame staged for planning on the host memory device, as decompressChunks
 # stages it, for the binding and executor tests.
 cpp_library(
@@ -89,7 +101,10 @@ cpp_library(
     srcs = ["staged_host_frame.cpp"],
     headers = relative_headers(["staged_host_frame.h"]),
     header_namespace = "",
-    deps = [":host_memory_device"],
+    deps = [
+        ":host_frame",
+        ":host_memory_device",
+    ],
     exported_deps = [
         "../src/decompress:decompress",
         "../src/device:device",
