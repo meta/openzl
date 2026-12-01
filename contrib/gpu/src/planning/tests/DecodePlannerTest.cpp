@@ -571,7 +571,8 @@ TEST(DecodePlannerTest, FindsNoPlanningBytesForCodecsThatReadNone)
     PreparedHostFrame prepared{ makeFloatFrame() };
 
     for (const PreparedGpuChunkView& chunk : prepared.views()) {
-        EXPECT_TRUE(findStoredPlanningBytes(*chunk.dctx).empty());
+        EXPECT_TRUE(
+                findStoredPlanningBytes(*chunk.dctx, chunk.chunkStart).empty());
     }
 }
 

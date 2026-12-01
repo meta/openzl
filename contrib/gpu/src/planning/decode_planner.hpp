@@ -78,23 +78,32 @@ struct PreparedGpuChunkView {
  */
 Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks);
 
-/// One stored stream whose first or last bytes a codec planner reads to size
-/// its outputs.
+/**
+ * One stored stream whose first or last bytes a codec planner reads to size
+ * its outputs. The ranges are offsets from the start of the stream's chunk, so
+ * they read the same bytes in every copy of the chunk.
+ */
 struct StoredPlanningBytes {
     ZL_IDType slot;
     /// The first bytes of the stream: the smaller of
     /// @c DecodeCodecPlanner::planningPrefixBytes and the stream's size.
-    poly::span<const std::byte> prefix_d;
+    ByteRange prefix;
     /// The last bytes of the stream: the smaller of
     /// @c DecodeCodecPlanner::planningSuffixBytes and the stream's size.
-    poly::span<const std::byte> suffix_d;
+    ByteRange suffix;
 };
 
 /**
  * Finds the stored streams of the chunk in @p dctx whose first or last bytes a
- * codec planner reads, as @c DecodeCodecPlanner declares. Skips empty streams
- * and node inputs that are out of range, which @c planDecode rejects.
+ * codec planner reads, as @c DecodeCodecPlanner declares. Skips empty streams.
+ * Also skips node inputs that are out of range and streams that start before
+ * @p chunkStart, which @c planDecode rejects.
+ *
+ * @param chunkStart The start of the chunk that @p dctx was prepared from,
+ * as @c PreparedGpuChunkView::chunkStart.
  */
-std::vector<StoredPlanningBytes> findStoredPlanningBytes(const ZL_DCtx& dctx);
+std::vector<StoredPlanningBytes> findStoredPlanningBytes(
+        const ZL_DCtx& dctx,
+        const void* chunkStart);
 
 } // namespace openzl::gpu

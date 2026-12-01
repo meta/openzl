@@ -803,7 +803,9 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
     }
 }
 
-std::vector<StoredPlanningBytes> findStoredPlanningBytes(const ZL_DCtx& dctx)
+std::vector<StoredPlanningBytes> findStoredPlanningBytes(
+        const ZL_DCtx& dctx,
+        const void* chunkStart)
 {
     std::vector<StoredPlanningBytes> found;
     const DFH_Struct* const header = DCtx_getFrameHeader(&dctx);
@@ -836,23 +838,20 @@ std::vector<StoredPlanningBytes> findStoredPlanningBytes(const ZL_DCtx& dctx)
                 continue;
             }
             const size_t size = ZL_Data_contentSize(data);
-            if (size == 0) {
+            const auto start  = reinterpret_cast<uintptr_t>(chunkStart);
+            const auto bytes  = reinterpret_cast<uintptr_t>(ZL_Data_rPtr(data));
+            if (size == 0 || bytes < start) {
                 continue;
             }
-            const poly::span<const std::byte> stream_d{
-                static_cast<const std::byte*>(ZL_Data_rPtr(data)), size
-            };
+            const size_t offset = bytes - start;
+            const size_t prefix = std::min(planner->planningPrefixBytes, size);
+            const size_t suffix = std::min(planner->planningSuffixBytes, size);
             found.push_back(
                     {
-                            .slot     = id,
-                            .prefix_d = stream_d.first(
-                                    std::min(
-                                            planner->planningPrefixBytes,
-                                            size)),
-                            .suffix_d = stream_d.last(
-                                    std::min(
-                                            planner->planningSuffixBytes,
-                                            size)),
+                            .slot   = id,
+                            .prefix = { .offset = offset, .size = prefix },
+                            .suffix = { .offset = offset + size - suffix,
+                                        .size   = suffix },
                     });
         }
     }

@@ -68,48 +68,42 @@ poly::span<const std::byte> bytes(const std::string& frame)
 
 TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
 {
-    // This fails if preparation reads payload/checksum bytes on the CPU, loses
-    // decoded graph metadata, stages the wrong transform-header bytes, or binds
-    // stored streams outside its device chunk.
+    // This fails if preparation reads payload/checksum bytes, loses decoded
+    // graph metadata, stages the wrong transform-header bytes, or binds stored
+    // streams outside their chunk.
     const std::string frame = makeTwoChunkFrame();
     const std::vector<std::vector<uint32_t>> codecsPerChunk =
             gpu::testkit::standardCodecsPerChunk(frame);
-    gpu::DevicePtr<std::byte> deviceFrame_d =
-            gpu::deviceAlloc<std::byte>(frame.size());
-    ZL_CUDA_CHECK(cudaMemcpy(
-            deviceFrame_d.get(),
-            frame.data(),
-            frame.size(),
-            cudaMemcpyHostToDevice));
+    std::string frame_h = frame;
 
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
-    ZL_Report const directoryResult = gpu::collectGPUChunksFromFrame(
-            deviceFrame_d.get(), bytes(frame), chunks, frameHeaders);
+    gpu::ParsedFrames parsed;
+    ZL_Report const directoryResult =
+            gpu::parseHostFrame(bytes(frame_h), parsed);
     ASSERT_FALSE(ZL_isError(directoryResult));
-    ASSERT_EQ(chunks.size(), codecsPerChunk.size());
-    ASSERT_FALSE(chunks.empty());
-    ASSERT_LT(chunks[0].chunkHeaderSize, chunks[0].chunkSize);
-
-    auto* const payloadOrChecksum_d =
-            static_cast<std::byte*>(const_cast<void*>(chunks[0].chunk_d))
-            + chunks[0].chunkSize - 1;
-    ZL_CUDA_CHECK(cudaMemset(payloadOrChecksum_d, 0xA5, 1));
+    ASSERT_EQ(parsed.chunks.size(), codecsPerChunk.size());
+    ASSERT_FALSE(parsed.chunks.empty());
+    ASSERT_LT(parsed.chunks[0].chunkHeaderSize, parsed.chunks[0].chunkSize);
+    frame_h[parsed.chunks[0].chunkOffset + parsed.chunks[0].chunkSize - 1] =
+            '\xa5';
 
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepareResult =
-            gpu::prepareChunksForPlanning(
-                    defaultCudaStream(), frameHeaders, chunks);
+            gpu::prepareChunksForPlanning(parsed);
     ASSERT_FALSE(prepareResult.isError());
     const std::vector<gpu::PreparedGPUChunk>& preparedChunks =
             prepareResult.value();
-    ASSERT_EQ(preparedChunks.size(), chunks.size());
+    ASSERT_EQ(preparedChunks.size(), parsed.chunks.size());
 
     for (size_t i = 0; i < preparedChunks.size(); ++i) {
         const gpu::PreparedGPUChunk& prepared = preparedChunks[i];
-        EXPECT_EQ(prepared.chunk.frameHeaderIdx, chunks[i].frameHeaderIdx);
-        EXPECT_EQ(prepared.chunk.chunk_d, chunks[i].chunk_d);
-        EXPECT_EQ(prepared.chunk.chunkSize, chunks[i].chunkSize);
-        EXPECT_EQ(prepared.chunk.chunkHeaderSize, chunks[i].chunkHeaderSize);
+        EXPECT_EQ(prepared.chunk.frameIdx, parsed.chunks[i].frameIdx);
+        EXPECT_EQ(prepared.chunk.chunkOffset, parsed.chunks[i].chunkOffset);
+        EXPECT_EQ(
+                prepared.chunkStart,
+                bytes(frame_h).data() + parsed.chunks[i].chunkOffset);
+        EXPECT_EQ(prepared.chunk.chunkSize, parsed.chunks[i].chunkSize);
+        EXPECT_EQ(
+                prepared.chunk.chunkHeaderSize,
+                parsed.chunks[i].chunkHeaderSize);
         EXPECT_EQ(
                 ZL_DCtx_getParameter(
                         prepared.dctx.get(), ZL_DParam_enableCodecFusion),
@@ -120,12 +114,9 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
         ASSERT_NE(frameHeader, nullptr);
         EXPECT_EQ(VECTOR_SIZE(frameHeader->nodes), codecsPerChunk[i].size());
 
-        const uintptr_t deviceFrameBegin_d =
-                reinterpret_cast<uintptr_t>(deviceFrame_d.get());
-        const uintptr_t chunkBegin_d =
-                reinterpret_cast<uintptr_t>(prepared.chunk.chunk_d);
-        ASSERT_GE(chunkBegin_d, deviceFrameBegin_d);
-        const size_t chunkOffset = chunkBegin_d - deviceFrameBegin_d;
+        const uintptr_t chunkBegin =
+                reinterpret_cast<uintptr_t>(prepared.chunkStart);
+        const size_t chunkOffset = prepared.chunk.chunkOffset;
         const size_t transformHeaderOffset =
                 chunkOffset + prepared.chunk.chunkHeaderSize;
         ASSERT_LE(transformHeaderOffset, frame.size());
@@ -139,10 +130,10 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
         };
         EXPECT_EQ(prepared.transformHeaders_h, expectedTransformHeaders);
 
-        const uintptr_t payloadBegin_d = chunkBegin_d
+        const uintptr_t payloadBegin = chunkBegin
                 + prepared.chunk.chunkHeaderSize + frameHeader->totalTHSize;
-        const uintptr_t chunkEnd_d = chunkBegin_d + prepared.chunk.chunkSize;
-        size_t boundStreamCount    = 0;
+        const uintptr_t chunkEnd = chunkBegin + prepared.chunk.chunkSize;
+        size_t boundStreamCount  = 0;
         for (size_t streamIdx = 0;
              streamIdx < ZL_DCtx_getNumStreams(prepared.dctx.get());
              ++streamIdx) {
@@ -152,40 +143,39 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
                 continue;
             }
 
-            const uintptr_t streamBegin_d =
+            const uintptr_t streamBegin =
                     reinterpret_cast<uintptr_t>(ZL_Data_rPtr(stream));
-            EXPECT_GE(streamBegin_d, payloadBegin_d);
-            ASSERT_LE(streamBegin_d, chunkEnd_d);
-            EXPECT_LE(ZL_Data_contentSize(stream), chunkEnd_d - streamBegin_d);
+            EXPECT_GE(streamBegin, payloadBegin);
+            ASSERT_LE(streamBegin, chunkEnd);
+            EXPECT_LE(ZL_Data_contentSize(stream), chunkEnd - streamBegin);
             ++boundStreamCount;
         }
         EXPECT_GT(boundStreamCount, 0);
     }
 }
 
-TEST(GPUDecompressPreparationTest, RejectsNullFrameHeader)
+TEST(GPUDecompressPreparationTest, RejectsNullHostRange)
 {
-    // The device-to-host copy also rejects a null source with the same code, so
-    // the message must show that the descriptor check fired first.
-    const gpu::GPUFrameHeaderForChunks invalidFrameHeader{
-        .frameHeader_d   = nullptr,
-        .frameHeaderSize = 1,
-    };
+    // Planning reads a host range with memcpy, so a null one must fail the
+    // descriptor check.
+    gpu::ParsedFrames frames;
+    frames.frames.push_back(
+            { .frameHeaderSize = 1,
+              .frameSize       = 1,
+              .src_d           = nullptr,
+              .ranges_h        = {
+                      { .offset  = 0,
+                               .bytes_h = { static_cast<const std::byte*>(nullptr),
+                                            1 } } } });
 
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
-            gpu::prepareChunksForPlanning(
-                    defaultCudaStream(),
-                    poly::span<const gpu::GPUFrameHeaderForChunks>{
-                            &invalidFrameHeader, 1 },
-                    poly::span<const gpu::GPUChunk>{});
+            gpu::prepareChunksForPlanning(frames);
 
     ASSERT_TRUE(result.isError());
     const ZL_Report report = result.report();
     EXPECT_EQ(ZL_errorCode(report), ZL_ErrorCode_parameter_invalid);
     const std::string message{ ZL_E_str(ZL_RES_error(report)) };
-    EXPECT_NE(
-            message.find("frameHeader.frameHeader_d == nullptr"),
-            std::string::npos)
+    EXPECT_NE(message.find("A host range has no address"), std::string::npos)
             << message;
 }
 
@@ -202,18 +192,16 @@ TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
 {
     // This fails if a frame-header descriptor that is too short to parse
     // throws instead of returning corruption.
-    const std::string frame                  = makeTwoChunkFrame();
-    const gpu::DevicePtr<std::byte> frame_d  = copyToDevice(frame);
-    const gpu::GPUFrameHeaderForChunks magic = {
-        .frameHeader_d   = frame_d.get(),
-        .frameHeaderSize = 4,
-    };
+    const std::string frame = makeTwoChunkFrame();
+    gpu::ParsedFrames frames;
+    frames.frames.push_back(
+            { .frameHeaderSize = 4,
+              .frameSize       = frame.size(),
+              .src_d           = nullptr,
+              .ranges_h = { { .offset = 0, .bytes_h = bytes(frame) } } });
 
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
-            gpu::prepareChunksForPlanning(
-                    defaultCudaStream(),
-                    poly::span<const gpu::GPUFrameHeaderForChunks>{ &magic, 1 },
-                    poly::span<const gpu::GPUChunk>{});
+            gpu::prepareChunksForPlanning(frames);
 
     ASSERT_TRUE(result.isError());
     EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_corruption);
@@ -227,14 +215,12 @@ TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
     // points into that DCTX.
     const std::string frame                 = makeTwoChunkFrame();
     const gpu::DevicePtr<std::byte> frame_d = copyToDevice(frame);
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
-    ASSERT_FALSE(ZL_isError(
-            gpu::collectGPUChunksFromFrame(
-                    frame_d.get(), bytes(frame), chunks, frameHeaders)));
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
+    parsed.frames[0].src_d = frame_d.get();
 
-    ZL_Report const result = gpu::decompressChunks(
-            defaultCudaStream(), nullptr, 0, frameHeaders, chunks);
+    ZL_Report const result =
+            gpu::decompressChunks(defaultCudaStream(), nullptr, 0, parsed);
     ZL_Report const cResult = ZL_CUDA_decompress(
             nullptr, 0, frame_d.get(), frame.size(), nullptr);
 
