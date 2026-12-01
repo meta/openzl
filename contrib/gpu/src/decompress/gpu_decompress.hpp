@@ -16,38 +16,81 @@
 
 namespace openzl::gpu {
 
-/** Non-owning metadata for one compressed frame header in device memory. */
-struct GPUFrameHeaderForChunks {
-    /// Beginning of the encoded frame header.
-    const void* frameHeader_d;
-    /// Number of bytes in the frame header.
-    size_t frameHeaderSize;
-};
-
 /**
- * Non-owning metadata for one compressed chunk in device memory.
+ * One compressed chunk, as a range of its frame.
  *
- * @p chunk_d refers into a device allocation owned by the caller. Its storage
- * must remain valid until work using this descriptor has completed on its
- * stream. @p frameHeaderIdx identifies the frame-header descriptor supplied
- * alongside this chunk.
+ * It holds no address, so it describes the chunk in every copy of the frame.
  */
 struct GPUChunk {
-    /// Index of this chunk's frame header in the accompanying descriptor list.
-    size_t frameHeaderIdx;
-    /// Beginning of the encoded chunk, including its formal header.
-    const void* chunk_d;
+    /// Index of this chunk's frame in @c ParsedFrames::frames.
+    size_t frameIdx;
+    /// Offset of the chunk's formal header from the start of the frame.
+    size_t chunkOffset;
     /// Total encoded chunk size, including headers and checksums.
     size_t chunkSize;
     /// Number of bytes in the formal chunk header.
     size_t chunkHeaderSize;
 };
 
-/** One device chunk prepared for GPU decode planning. */
+/** Bytes of a frame in host memory, at an offset into the frame. */
+struct HostRange {
+    /// Offset of @c bytes_h from the start of the frame.
+    size_t offset;
+    poly::span<const std::byte> bytes_h;
+};
+
+/**
+ * One frame of a batch. Planning reads only @c ranges_h, and the decode reads
+ * @c src_d.
+ */
+struct ParsedFrame {
+    /// Number of bytes in the frame header, which starts at offset 0.
+    size_t frameHeaderSize;
+    /// Number of bytes in the frame.
+    size_t frameSize;
+    /// The device copy of the frame, or null if the frame has none.
+    const std::byte* src_d;
+    /// The bytes of the frame in host memory that planning can read, sorted by
+    /// offset and disjoint. A host copy of the whole frame is one range at
+    /// offset 0: the caller's host frame, or the full copy that
+    /// @c parseDeviceFrame makes. Temporary: a device frame will hold only the
+    /// ranges that its jump table lists.
+    std::vector<HostRange> ranges_h;
+};
+
+/**
+ * The frames of a batch and their chunks. @c parseDeviceFrame and
+ * @c parseHostFrame each append one frame. Parsing finds each frame's header
+ * and chunks. It does not decode the chunks: planning does.
+ *
+ * The host ranges point into the caller's frames or into @c owned_h. A move
+ * keeps them valid. A copy would point into the original, so copying is
+ * deleted.
+ */
+struct ParsedFrames {
+    ParsedFrames()                               = default;
+    ParsedFrames(const ParsedFrames&)            = delete;
+    ParsedFrames& operator=(const ParsedFrames&) = delete;
+    ParsedFrames(ParsedFrames&&)                 = default;
+    ParsedFrames& operator=(ParsedFrames&&)      = default;
+    ~ParsedFrames()                              = default;
+
+    /// One entry per frame, in the order that @c GPUChunk::frameIdx indexes.
+    std::vector<ParsedFrame> frames;
+    std::vector<GPUChunk> chunks;
+    /// Host copies that parsing made, which @c ParsedFrame::ranges_h point
+    /// into.
+    std::vector<std::vector<std::byte>> owned_h;
+};
+
+/** One chunk prepared for GPU decode planning. */
 struct PreparedGPUChunk {
     GPUChunk chunk;
+    /// Start of the chunk in the host range of its frame that holds it. The
+    /// stored streams of @c dctx point into it.
+    const std::byte* chunkStart = nullptr;
     openzl::DCtx dctx;
-    /// Concatenated private transform headers copied from the device chunk.
+    /// Concatenated private transform headers of the chunk.
     std::vector<std::byte> transformHeaders_h;
     /// Planning bytes of the stored streams, for the codec planners that read
     /// them.
@@ -57,21 +100,23 @@ struct PreparedGPUChunk {
 };
 
 /**
- * Copies frame, formal chunk, and transform headers to host and prepares one
- * DCTX per chunk. Also copies the first and last bytes of each stored stream
- * that a codec planner reads, such as zstd's frame header, in the same batch.
- * Stored-stream references remain bound to the device addresses in @p chunks.
- * @param stream Stream of the device whose memory holds @p frameHeaders and
- * @p chunks. The copies run on it, and they are synchronized before this
- * function returns.
- * @returns One prepared chunk per entry of @p chunks, in the same order, or an
- * error.
+ * Reads the frame, formal chunk, and transform headers from the host ranges of
+ * @p frames, and prepares one DCTX per chunk. Also reads the first and last
+ * bytes of each stored stream that a codec planner reads, such as zstd's frame
+ * header. It reads no device memory.
+ *
+ * Each DCTX parses its chunk in the host range that holds it, so its stored
+ * streams point into that range. The plan records them as offsets.
+ *
+ * @returns One prepared chunk per entry of @c frames.chunks, in the same
+ * order, or an error. @c parameter_invalid if a frame has no host range, if a
+ * host range has no address or is out of order or outside its frame, if a
+ * header or chunk is outside its frame, or if no single host range holds a
+ * chunk. @c corruption if no host range holds bytes that planning reads.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
-        const Stream& stream,
-        poly::span<const GPUFrameHeaderForChunks> frameHeaders,
-        poly::span<const GPUChunk> chunks);
+        const ParsedFrames& frames);
 
 /// The planner's view of @p chunk, valid while @p chunk is alive and unchanged.
 PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
@@ -80,60 +125,55 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
  * Enumerates the chunks in one host-readable frame. A temporary solution until
  * we have a jump table supported by ZL frame format footer.
  *
- * @param src_d Beginning of the device frame. This function does not read the
- * device allocation; it uses the address as the base for each descriptor.
- * @param src_h Byte-identical host view of the complete frame at @p src_d.
- * @param chunks Output descriptors. Appended on success and unchanged on
- * error.
- * @param frameHeaders Output containing the frame-header descriptor referenced
- * by the appended chunks. Appended on success and unchanged on error.
+ * The frame gets the next frame index, @p src_h becomes its one host range,
+ * and it has no device copy.
+ *
+ * @param src_h The complete frame in host memory. It must stay valid while
+ * @p frames refers to it.
+ * @param frames Receives the frame. Appended
+ * on success and unchanged on error.
  * @returns The compressed frame size on success, or an error.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  *
  * @note Only frame format version 21 and newer is supported.
  */
-ZL_Report collectGPUChunksFromFrame(
-        const void* src_d,
+ZL_Report parseHostFrame(
         poly::span<const std::byte> src_h,
-        std::vector<GPUChunk>& chunks,
-        std::vector<GPUFrameHeaderForChunks>& frameHeaders);
+        ParsedFrames& frames);
 
 /**
- * Copies one device frame to host and enumerates its chunks.
+ * Copies one device frame to host and enumerates its chunks. @p frames keeps
+ * the copy as the frame's one host range, so planning does not copy the
+ * headers again, and @p src_d as its device copy.
  *
  * @param stream Stream of the device whose memory holds @p src_d. The
  * device-to-host copy runs on it and is synchronized before this function
  * returns.
  * @param src_d Device allocation containing one complete compressed frame.
- * @param chunks Output descriptors. Appended on success and unchanged on
- * error. Their pointers remain valid only while @p src_d remains valid.
- * @param frameHeaders Output containing the frame-header descriptor referenced
- * by the appended chunks. Appended on success and unchanged on error. Its
- * pointer remains valid only while @p src_d remains valid.
+ * @param frames Receives the frame. Appended
+ * on success and unchanged on error.
  * @returns The compressed frame size on success, or an error.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
-ZL_Report collectGPUChunks(
+ZL_Report parseDeviceFrame(
         const Stream& stream,
         poly::span<const std::byte> src_d,
-        std::vector<GPUChunk>& chunks,
-        std::vector<GPUFrameHeaderForChunks>& frameHeaders);
+        ParsedFrames& frames);
 
 /**
  * Decompresses independently prepared chunks on @p stream.
  *
- * @param stream Stream of the device whose memory holds @p dst_d and every
- * chunk. Decompression is enqueued on it.
+ * @param stream Stream of the device whose memory holds @p dst_d and
+ * @c ParsedFrame::src_d. Decompression is enqueued on it.
  * @param dst_d Device allocation that receives decompressed output.
  * @param dstCapacity Capacity of @p dst_d in bytes.
- * @param frameHeaders Non-owning frame-header descriptors referenced by
- * @p chunks.
- * @param chunks Non-owning descriptors for the chunks to decompress. All
- * frame-header indices must refer to @p frameHeaders, and all referenced device
- * storage must remain valid until the enqueued work has completed on @p stream.
- * @returns The decompressed size on success, or an error. An empty batch
- * returns @c parameter_invalid. The planner cannot yet combine frames, so a
- * batch with chunks of more than one frame returns
+ * @param frames The batch's frames. Planning reads their host ranges. Their
+ * device copies must remain valid until the enqueued work has completed on
+ * @p stream.
+ * @returns The decompressed size on success, or an error. An empty batch, or
+ * a frame without a device copy, returns @c parameter_invalid. The planner
+ * cannot yet combine frames, so a batch with chunks of more than one frame
+ * returns
  * @c temporaryLibraryLimitation. A frame with more than one output, or with
  * an output that is not serial, returns @c temporaryLibraryLimitation.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
@@ -142,8 +182,7 @@ ZL_Report decompressChunks(
         const Stream& stream,
         void* dst_d,
         size_t dstCapacity,
-        poly::span<const GPUFrameHeaderForChunks> frameHeaders,
-        poly::span<const GPUChunk> chunks);
+        const ParsedFrames& frames);
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.

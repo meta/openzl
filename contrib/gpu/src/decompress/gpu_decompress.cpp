@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <optional>
@@ -34,10 +36,117 @@ using FrameInfoPtr =
 
 namespace {
 
-struct StagedChunkHeader {
-    poly::span<const std::byte> bytes_h;
-    size_t frameHeaderIdx;
+/**
+ * Reads ranges of a batch's frames from their host ranges. It finds every range
+ * in the same way, whatever produced the frame's host ranges.
+ */
+class FrameReader {
+   public:
+    explicit FrameReader(const ParsedFrames& frames) : frames_(frames) {}
+
+    /// The host bytes at @p offset of frame @p frameIdx, of @p size bytes, or
+    /// an empty span if the frame does not exist or no single host range of
+    /// the frame holds all of them.
+    poly::span<const std::byte>
+    find(size_t frameIdx, size_t offset, size_t size) const
+    {
+        if (frameIdx >= frames_.frames.size()) {
+            return {};
+        }
+        const std::vector<HostRange>& ranges_h =
+                frames_.frames[frameIdx].ranges_h;
+        // The last range that starts at or before offset.
+        const auto after = std::upper_bound(
+                ranges_h.begin(),
+                ranges_h.end(),
+                offset,
+                [](size_t value, const HostRange& range) {
+                    return value < range.offset;
+                });
+        if (after == ranges_h.begin()) {
+            return {};
+        }
+        const HostRange& range = *(after - 1);
+        const size_t skip      = offset - range.offset;
+        if (skip > range.bytes_h.size() || size > range.bytes_h.size() - skip) {
+            return {};
+        }
+        return range.bytes_h.subspan(skip, size);
+    }
+
+    /**
+     * Reads the bytes at @p offset of frame @p frameIdx into @p dst_h.
+     *
+     * @returns Success, or @c corruption if no single host range of the frame
+     * holds the bytes.
+     */
+    ZL_Report read(poly::span<std::byte> dst_h, size_t frameIdx, size_t offset)
+            const
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        if (dst_h.empty()) {
+            return ZL_returnSuccess();
+        }
+        const poly::span<const std::byte> src_h =
+                find(frameIdx, offset, dst_h.size());
+        ZL_ERR_IF(
+                src_h.empty(),
+                corruption,
+                "No host range of the frame holds bytes that planning reads");
+        std::memcpy(dst_h.data(), src_h.data(), dst_h.size());
+        return ZL_returnSuccess();
+    }
+
+   private:
+    const ParsedFrames& frames_;
 };
+
+/**
+ * Checks that each frame has host ranges, that they have addresses, are sorted
+ * and disjoint, and are inside the frame, and that every header and chunk is
+ * inside its frame.
+ */
+ZL_Report checkBatch(const ParsedFrames& frames)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    for (const ParsedFrame& frame : frames.frames) {
+        ZL_ERR_IF(
+                frame.frameHeaderSize == 0
+                        || frame.frameHeaderSize > frame.frameSize,
+                parameter_invalid);
+        ZL_ERR_IF(
+                frame.ranges_h.empty(),
+                parameter_invalid,
+                "A frame has no host range");
+        size_t end = 0;
+        for (const HostRange& range : frame.ranges_h) {
+            ZL_ERR_IF(
+                    range.bytes_h.data() == nullptr,
+                    parameter_invalid,
+                    "A host range has no address");
+            ZL_ERR_IF(
+                    range.offset < end || range.bytes_h.size() > frame.frameSize
+                            || range.offset
+                                    > frame.frameSize - range.bytes_h.size(),
+                    parameter_invalid,
+                    "Host ranges must be sorted, disjoint, and inside their "
+                    "frame");
+            end = range.offset + range.bytes_h.size();
+        }
+    }
+    for (const GPUChunk& chunk : frames.chunks) {
+        ZL_ERR_IF_GE(chunk.frameIdx, frames.frames.size(), parameter_invalid);
+        const size_t frameSize = frames.frames[chunk.frameIdx].frameSize;
+        ZL_ERR_IF(
+                chunk.chunkHeaderSize == 0
+                        || chunk.chunkHeaderSize > chunk.chunkSize
+                        || chunk.chunkSize > frameSize
+                        || chunk.chunkOffset > frameSize - chunk.chunkSize,
+                parameter_invalid,
+                "A chunk is outside its frame");
+    }
+    return ZL_returnSuccess();
+}
 
 struct StagedHeaders {
     // frameHeaders_h and chunkHeaders_h point into storage_h. A move keeps the
@@ -55,34 +164,27 @@ struct StagedHeaders {
     // latency becomes worth amortizing.
     std::vector<std::byte> storage_h;
     std::vector<poly::span<const std::byte>> frameHeaders_h;
-    std::vector<StagedChunkHeader> chunkHeaders_h;
+    /// One formal chunk header per chunk, in chunk order.
+    std::vector<poly::span<const std::byte>> chunkHeaders_h;
 };
 
-Result<StagedHeaders> copyHeadersToHost(
-        const Stream& stream,
-        poly::span<const GPUFrameHeaderForChunks> frameHeaders,
+/// Reads every frame header and formal chunk header. @c checkBatch has
+/// checked that each one is inside its frame.
+Result<StagedHeaders> readHeaders(
+        const FrameReader& reader,
+        poly::span<const ParsedFrame> frames,
         poly::span<const GPUChunk> chunks)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
 
     size_t stagingSize = 0;
-    for (const GPUFrameHeaderForChunks& frameHeader : frameHeaders) {
-        ZL_ERR_IF(
-                frameHeader.frameHeader_d == nullptr
-                        || frameHeader.frameHeaderSize == 0,
-                parameter_invalid);
+    for (const ParsedFrame& frame : frames) {
         ZL_ERR_IF(
                 ZL_overflowAddST(
-                        stagingSize, frameHeader.frameHeaderSize, &stagingSize),
+                        stagingSize, frame.frameHeaderSize, &stagingSize),
                 allocation);
     }
     for (const GPUChunk& chunk : chunks) {
-        ZL_ERR_IF(
-                chunk.frameHeaderIdx >= frameHeaders.size()
-                        || chunk.chunk_d == nullptr
-                        || chunk.chunkHeaderSize == 0
-                        || chunk.chunkHeaderSize > chunk.chunkSize,
-                parameter_invalid);
         ZL_ERR_IF(
                 ZL_overflowAddST(
                         stagingSize, chunk.chunkHeaderSize, &stagingSize),
@@ -90,71 +192,36 @@ Result<StagedHeaders> copyHeadersToHost(
     }
 
     StagedHeaders stagedHeaders;
-    stagedHeaders.frameHeaders_h.reserve(frameHeaders.size());
+    stagedHeaders.frameHeaders_h.reserve(frames.size());
     stagedHeaders.chunkHeaders_h.reserve(chunks.size());
 
     // Allocate the host buffer before starting copies or creating views into
     // it, so its address cannot move.
     ZL_ERR_IF_GT(stagingSize, stagedHeaders.storage_h.max_size(), allocation);
     stagedHeaders.storage_h.resize(stagingSize);
+    const poly::span<std::byte> storage_h{ stagedHeaders.storage_h };
 
-    std::vector<DeviceToHostCopy> copies;
-    copies.reserve(frameHeaders.size() + chunks.size());
-    size_t dstOffset = 0;
-    for (const GPUFrameHeaderForChunks& frameHeader : frameHeaders) {
-        copies.push_back(
-                {
-                        .dst_h =
-                                poly::span<std::byte>{ stagedHeaders.storage_h }
-                                        .subspan(
-                                                dstOffset,
-                                                frameHeader.frameHeaderSize),
-                        .src_d = static_cast<const std::byte*>(
-                                frameHeader.frameHeader_d),
-                });
-        dstOffset += frameHeader.frameHeaderSize;
+    size_t offset = 0;
+    for (size_t f = 0; f < frames.size(); ++f) {
+        const poly::span<std::byte> header_h =
+                storage_h.subspan(offset, frames[f].frameHeaderSize);
+        ZL_ERR_IF_ERR(reader.read(header_h, f, 0));
+        stagedHeaders.frameHeaders_h.emplace_back(header_h);
+        offset += header_h.size();
     }
     for (const GPUChunk& chunk : chunks) {
-        copies.push_back(
-                {
-                        .dst_h =
-                                poly::span<std::byte>{ stagedHeaders.storage_h }
-                                        .subspan(
-                                                dstOffset,
-                                                chunk.chunkHeaderSize),
-                        .src_d = static_cast<const std::byte*>(chunk.chunk_d),
-                });
-        dstOffset += chunk.chunkHeaderSize;
+        const poly::span<std::byte> header_h =
+                storage_h.subspan(offset, chunk.chunkHeaderSize);
+        ZL_ERR_IF_ERR(reader.read(header_h, chunk.frameIdx, chunk.chunkOffset));
+        stagedHeaders.chunkHeaders_h.emplace_back(header_h);
+        offset += header_h.size();
     }
-    ZL_ERR_IF_ERR(stream.copyToHostAndSynchronize(copies));
-
-    // Preserve frame-header order so each chunk index also identifies the
-    // corresponding staged header.
-    size_t headerOffset = 0;
-    for (const GPUFrameHeaderForChunks& frameHeader : frameHeaders) {
-        stagedHeaders.frameHeaders_h.emplace_back(
-                stagedHeaders.storage_h.data() + headerOffset,
-                frameHeader.frameHeaderSize);
-        headerOffset += frameHeader.frameHeaderSize;
-    }
-    for (const GPUChunk& chunk : chunks) {
-        poly::span<const std::byte> const headerBytes_h{
-            stagedHeaders.storage_h.data() + headerOffset,
-            chunk.chunkHeaderSize,
-        };
-        stagedHeaders.chunkHeaders_h.push_back(
-                {
-                        .bytes_h        = headerBytes_h,
-                        .frameHeaderIdx = chunk.frameHeaderIdx,
-                });
-        headerOffset += chunk.chunkHeaderSize;
-    }
-
     return stagedHeaders;
 }
 
 Result<std::vector<PreparedGPUChunk>> createDctxsForChunks(
         const StagedHeaders& stagedHeaders,
+        const FrameReader& reader,
         poly::span<const GPUChunk> chunks)
 {
     // No shared DCTX exists until each per-chunk context is created.
@@ -175,79 +242,97 @@ Result<std::vector<PreparedGPUChunk>> createDctxsForChunks(
     ZL_ERR_IF_NE(stagedHeaders.chunkHeaders_h.size(), chunks.size(), GENERIC);
     std::vector<PreparedGPUChunk> result;
     result.reserve(chunks.size());
-    auto chunkHeaderIt = stagedHeaders.chunkHeaders_h.begin();
-    for (const GPUChunk& chunk : chunks) {
-        const StagedChunkHeader& chunkHeader = *chunkHeaderIt++;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const GPUChunk& chunk = chunks[i];
+        const poly::span<const std::byte> chunkHeader_h =
+                stagedHeaders.chunkHeaders_h.at(i);
         openzl::DCtx dctx;
 
         ZL_ERR_IF_ERR(ZL_DCtx_setParameter(
                 dctx.get(),
                 ZL_DParam_enableCodecFusion,
                 ZL_TernaryParam_disable));
-        ZL_ERR_IF_GE(
-                chunkHeader.frameHeaderIdx,
-                frameInfos.size(),
-                parameter_invalid);
+        // checkBatch has checked every frame index.
         ZL_ERR_IF_ERR(DCTX_initFromFrameInfo(
-                dctx.get(), frameInfos.at(chunkHeader.frameHeaderIdx).get()));
+                dctx.get(), frameInfos.at(chunk.frameIdx).get()));
+        const poly::span<const std::byte> chunk_h =
+                reader.find(chunk.frameIdx, chunk.chunkOffset, chunk.chunkSize);
+        ZL_ERR_IF(
+                chunk_h.empty(),
+                parameter_invalid,
+                "Planning needs each chunk in one host range");
+        const std::byte* const chunkStart = chunk_h.data();
         ZL_ERR_IF_ERR(DCTX_prepareFrameChunkFromHeader(
                 dctx.get(),
-                chunkHeader.bytes_h.data(),
-                chunkHeader.bytes_h.size(),
-                chunk.chunk_d,
+                chunkHeader_h.data(),
+                chunkHeader_h.size(),
+                chunkStart,
                 chunk.chunkSize));
 
         result.push_back(
                 {
-                        .chunk = chunk,
-                        .dctx  = std::move(dctx),
+                        .chunk      = chunk,
+                        .chunkStart = chunkStart,
+                        .dctx       = std::move(dctx),
                 });
     }
 
     return result;
 }
 
-/// Sizes @p prepared's planning-byte buffers and adds one copy for each
-/// prefix and suffix of a stored stream that a planner reads.
-void addPlanningBytesCopies(
+/// Sizes @p prepared's planning-byte buffers and reads each prefix and suffix
+/// of a stored stream that a planner reads.
+ZL_Report readPlanningBytes(
         PreparedGPUChunk& prepared,
-        std::vector<DeviceToHostCopy>& copies)
+        const FrameReader& reader)
 {
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const std::vector<StoredPlanningBytes> found =
-            findStoredPlanningBytes(*prepared.dctx.get());
+            findStoredPlanningBytes(*prepared.dctx.get(), prepared.chunkStart);
     if (found.empty()) {
-        return;
+        return ZL_returnSuccess();
     }
     size_t total = 0;
     for (const StoredPlanningBytes& stored : found) {
-        total += stored.prefix_d.size() + stored.suffix_d.size();
+        for (const ByteRange range : { stored.prefix, stored.suffix }) {
+            // Core points every stored stream into its chunk.
+            ZL_ERR_IF(
+                    range.offset > prepared.chunk.chunkSize
+                            || range.size
+                                    > prepared.chunk.chunkSize - range.offset,
+                    logicError);
+            total += range.size;
+        }
     }
     // The spans below point into this buffer, so it must not grow later.
     prepared.planningBytesStorage_h.resize(total);
     prepared.streamPlanningBytes_h.assign(
             ZL_DCtx_getNumStreams(prepared.dctx.get()), {});
     size_t offset   = 0;
-    const auto copy = [&](poly::span<const std::byte> src_d) {
+    const auto read = [&](ByteRange range,
+                          poly::span<const std::byte>& bytes_h) {
         const poly::span<std::byte> dst_h{
-            prepared.planningBytesStorage_h.data() + offset, src_d.size()
+            prepared.planningBytesStorage_h.data() + offset, range.size
         };
-        offset += src_d.size();
-        if (!dst_h.empty()) {
-            copies.push_back({ .dst_h = dst_h, .src_d = src_d.data() });
-        }
-        return dst_h;
+        offset += range.size;
+        bytes_h = dst_h;
+        return reader.read(
+                dst_h,
+                prepared.chunk.frameIdx,
+                prepared.chunk.chunkOffset + range.offset);
     };
     for (const StoredPlanningBytes& stored : found) {
         StreamPlanningBytes& bytes =
                 prepared.streamPlanningBytes_h.at(stored.slot);
-        bytes.prefix_h = copy(stored.prefix_d);
-        bytes.suffix_h = copy(stored.suffix_d);
+        ZL_ERR_IF_ERR(read(stored.prefix, bytes.prefix_h));
+        ZL_ERR_IF_ERR(read(stored.suffix, bytes.suffix_h));
     }
+    return ZL_returnSuccess();
 }
 
-/// Copies every chunk's transform headers and planning bytes in one batch.
-ZL_Report copyTransformHeadersAndPlanningBytesToHost(
-        const Stream& stream,
+/// Reads every chunk's transform headers and planning bytes.
+ZL_Report readTransformHeadersAndPlanningBytes(
+        const FrameReader& reader,
         poly::span<PreparedGPUChunk> preparedChunks)
 {
     ZL_DCtx* const dctx = preparedChunks.empty()
@@ -260,32 +345,19 @@ ZL_Report copyTransformHeadersAndPlanningBytesToHost(
                 DCtx_getFrameHeader(prepared.dctx.get());
         ZL_ERR_IF_NULL(frameHeader, logicError);
         ZL_ERR_IF_GT(
-                prepared.chunk.chunkHeaderSize,
-                prepared.chunk.chunkSize,
-                parameter_invalid);
-        ZL_ERR_IF_GT(
                 frameHeader->totalTHSize,
                 prepared.chunk.chunkSize - prepared.chunk.chunkHeaderSize,
                 srcSize_tooSmall);
         prepared.transformHeaders_h.resize(frameHeader->totalTHSize);
     }
 
-    std::vector<DeviceToHostCopy> copies;
-    copies.reserve(preparedChunks.size());
     for (PreparedGPUChunk& prepared : preparedChunks) {
-        if (!prepared.transformHeaders_h.empty()) {
-            const auto* const transformHeaders_d =
-                    static_cast<const std::byte*>(prepared.chunk.chunk_d)
-                    + prepared.chunk.chunkHeaderSize;
-            copies.push_back(
-                    {
-                            .dst_h = prepared.transformHeaders_h,
-                            .src_d = transformHeaders_d,
-                    });
-        }
-        addPlanningBytesCopies(prepared, copies);
+        ZL_ERR_IF_ERR(reader.read(
+                prepared.transformHeaders_h,
+                prepared.chunk.frameIdx,
+                prepared.chunk.chunkOffset + prepared.chunk.chunkHeaderSize));
+        ZL_ERR_IF_ERR(readPlanningBytes(prepared, reader));
     }
-    ZL_ERR_IF_ERR(stream.copyToHostAndSynchronize(copies));
     return ZL_returnSuccess();
 }
 
@@ -312,23 +384,22 @@ ZL_Report requireSerialOutputs(const DecodePlan& plan)
 } // namespace
 
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
-        const Stream& stream,
-        poly::span<const GPUFrameHeaderForChunks> frameHeaders,
-        poly::span<const GPUChunk> chunks)
+        const ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_ERR(checkBatch(frames));
+    FrameReader reader{ frames };
     Result<StagedHeaders> const stagedHeaders =
-            copyHeadersToHost(stream, frameHeaders, chunks);
+            readHeaders(reader, frames.frames, frames.chunks);
     if (stagedHeaders.isError()) {
         return stagedHeaders.report();
     }
     Result<std::vector<PreparedGPUChunk>> result =
-            createDctxsForChunks(stagedHeaders.value(), chunks);
+            createDctxsForChunks(stagedHeaders.value(), reader, frames.chunks);
     if (result.isError()) {
         return result.report();
     }
-    ZL_ERR_IF_ERR(
-            copyTransformHeadersAndPlanningBytesToHost(stream, result.value()));
+    ZL_ERR_IF_ERR(readTransformHeadersAndPlanningBytes(reader, result.value()));
     return result;
 }
 
@@ -336,9 +407,9 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk)
 {
     return {
         .dctx                  = chunk.dctx.get(),
-        .chunkStart            = chunk.chunk.chunk_d,
+        .chunkStart            = chunk.chunkStart,
         .transformHeaders_h    = chunk.transformHeaders_h,
-        .frameIndex            = chunk.chunk.frameHeaderIdx,
+        .frameIndex            = chunk.chunk.frameIdx,
         .streamPlanningBytes_h = chunk.streamPlanningBytes_h,
     };
 }
@@ -347,12 +418,15 @@ ZL_Report decompressChunks(
         const Stream& stream,
         void* dst_d,
         size_t dstCapacity,
-        poly::span<const GPUFrameHeaderForChunks> frameHeaders,
-        poly::span<const GPUChunk> chunks)
+        const ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    for (const ParsedFrame& frame : frames.frames) {
+        ZL_ERR_IF_NULL(
+                frame.src_d, parameter_invalid, "A frame has no device copy");
+    }
     Result<std::vector<PreparedGPUChunk>> prepareResult =
-            prepareChunksForPlanning(stream, frameHeaders, chunks);
+            prepareChunksForPlanning(frames);
     if (prepareResult.isError()) {
         return prepareResult.report();
     }
@@ -363,8 +437,12 @@ ZL_Report decompressChunks(
     chunkViews.reserve(preparedChunks.size());
     chunks_d.reserve(preparedChunks.size());
     for (PreparedGPUChunk& prepared : preparedChunks) {
+        // Planning rejects a chunk of a frame that does not exist.
+        ZL_ERR_IF_GE(prepared.chunk.frameIdx, frames.frames.size(), logicError);
         chunkViews.push_back(viewOf(prepared));
-        chunks_d.push_back(prepared.chunk.chunk_d);
+        chunks_d.push_back(
+                frames.frames[prepared.chunk.frameIdx].src_d
+                + prepared.chunk.chunkOffset);
     }
     Result<PlannedDecode> const decode =
             planDecodeExecution(stream.device(), chunkViews);
@@ -378,10 +456,9 @@ namespace {
 /** Returns the chunks of a frame whose header ends at @p frameHeaderSize. */
 Result<std::vector<GPUChunk>> parseChunkDirectory(
         const ZL_FrameInfo* frameInfo,
-        const std::byte* frame_d,
         poly::span<const std::byte> src_h,
         size_t frameHeaderSize,
-        size_t frameHeaderIdx)
+        size_t frameIdx)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     openzl::DCtx dctx;
@@ -393,7 +470,7 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
             ZL_TernaryParam_disable));
     ZL_ERR_IF_ERR(DCTX_initFromFrameInfo(dctx.get(), frameInfo));
 
-    std::vector<GPUChunk> collectedChunks;
+    std::vector<GPUChunk> parsedChunks;
     // look for first chunk after frame header ends
     size_t chunkOffset = frameHeaderSize;
     while (true) {
@@ -416,26 +493,25 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
                 src_h.size() - chunkOffset,
                 srcSize_tooSmall);
 
-        collectedChunks.push_back(
+        parsedChunks.push_back(
                 {
-                        .frameHeaderIdx  = frameHeaderIdx,
-                        .chunk_d         = frame_d + chunkOffset,
+                        .frameIdx        = frameIdx,
+                        .chunkOffset     = chunkOffset,
                         .chunkSize       = chunkInfo.chunkSize,
                         .chunkHeaderSize = chunkInfo.chunkHeaderSize,
                 });
         chunkOffset += chunkInfo.chunkSize;
     }
     ZL_ERR_IF_NE(chunkOffset, src_h.size(), srcSize_tooLarge);
-    return collectedChunks;
+    return parsedChunks;
 }
 
-} // namespace
-
-ZL_Report collectGPUChunksFromFrame(
-        const void* src_d,
+/// Appends one frame with host copy @p src_h and device copy @p src_d, which
+/// can be null, as @c parseHostFrame documents.
+ZL_Report appendFrame(
+        const std::byte* src_d,
         poly::span<const std::byte> src_h,
-        std::vector<GPUChunk>& chunks,
-        std::vector<GPUFrameHeaderForChunks>& frameHeaders)
+        ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_TRY_LET_CONST(
@@ -455,42 +531,48 @@ ZL_Report collectGPUChunksFromFrame(
     ZL_ERR_IF_LT(
             formatVersion, ZL_CHUNK_VERSION_MIN, formatVersion_unsupported);
 
-    const std::byte* const frame_d = static_cast<const std::byte*>(src_d);
-    Result<std::vector<GPUChunk>> const collected = parseChunkDirectory(
-            frameInfo.get(),
-            frame_d,
-            src_h,
-            frameHeaderSize,
-            frameHeaders.size());
-    ZL_ERR_IF_ERR(collected.report());
-    const std::vector<GPUChunk>& collectedChunks = collected.value();
+    Result<std::vector<GPUChunk>> const parsed = parseChunkDirectory(
+            frameInfo.get(), src_h, frameHeaderSize, frames.frames.size());
+    ZL_ERR_IF_ERR(parsed.report());
+    const std::vector<GPUChunk>& parsedChunks = parsed.value();
     // The compressor writes at least one chunk, even for an empty input.
-    ZL_ERR_IF(collectedChunks.empty(), corruption, "Frame has no chunks");
+    ZL_ERR_IF(parsedChunks.empty(), corruption, "Frame has no chunks");
 
-    ZL_ERR_IF_EQ(frameHeaders.size(), frameHeaders.max_size(), allocation);
+    ZL_ERR_IF_EQ(frames.frames.size(), frames.frames.max_size(), allocation);
     ZL_ERR_IF_GT(
-            collectedChunks.size(),
-            chunks.max_size() - chunks.size(),
+            parsedChunks.size(),
+            frames.chunks.max_size() - frames.chunks.size(),
             allocation);
-    frameHeaders.reserve(frameHeaders.size() + 1);
-    chunks.reserve(chunks.size() + collectedChunks.size());
-    frameHeaders.push_back(
-            {
-                    .frameHeader_d   = frame_d,
-                    .frameHeaderSize = frameHeaderSize,
-            });
-    chunks.insert(chunks.end(), collectedChunks.begin(), collectedChunks.end());
+    // Allocate everything first, so an allocation failure changes nothing.
+    std::vector<HostRange> ranges_h{ { .offset = 0, .bytes_h = src_h } };
+    frames.frames.reserve(frames.frames.size() + 1);
+    frames.chunks.reserve(frames.chunks.size() + parsedChunks.size());
+    frames.frames.push_back(
+            { .frameHeaderSize = frameHeaderSize,
+              .frameSize       = src_h.size(),
+              .src_d           = src_d,
+              .ranges_h        = std::move(ranges_h) });
+    frames.chunks.insert(
+            frames.chunks.end(), parsedChunks.begin(), parsedChunks.end());
     return ZL_returnValue(src_h.size());
+}
+
+} // namespace
+
+ZL_Report parseHostFrame(
+        poly::span<const std::byte> src_h,
+        ParsedFrames& frames)
+{
+    return appendFrame(nullptr, src_h, frames);
 }
 
 namespace {
 
 // temporary until we can replace with jump table
-ZL_Report collectGPUChunksFromFullCopy(
+ZL_Report parseDeviceFrameFromFullCopy(
         const Stream& stream,
         poly::span<const std::byte> src_d,
-        std::vector<GPUChunk>& chunks,
-        std::vector<GPUFrameHeaderForChunks>& frameHeaders)
+        ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<std::byte> src_h;
@@ -504,19 +586,26 @@ ZL_Report collectGPUChunksFromFullCopy(
     ZL_ERR_IF_ERR(stream.copyToHostAndSynchronize(
             poly::span<const DeviceToHostCopy>{ &copy, 1 }));
 
-    return collectGPUChunksFromFrame(src_d.data(), src_h, chunks, frameHeaders);
+    // The copy keeps its buffer when it moves into owned_h, so the host range
+    // that appendFrame records stays valid. The reservation makes that move
+    // unable to fail after the frame is recorded.
+    frames.owned_h.reserve(frames.owned_h.size() + 1);
+    ZL_Report const parsed = appendFrame(src_d.data(), src_h, frames);
+    if (!ZL_isError(parsed)) {
+        frames.owned_h.push_back(std::move(src_h));
+    }
+    return parsed;
 }
 
 } // namespace
 
-ZL_Report collectGPUChunks(
+ZL_Report parseDeviceFrame(
         const Stream& stream,
         poly::span<const std::byte> src_d,
-        std::vector<GPUChunk>& chunks,
-        std::vector<GPUFrameHeaderForChunks>& frameHeaders)
+        ParsedFrames& frames)
 {
     // Not inline so we can replace with jump table later
-    return collectGPUChunksFromFullCopy(stream, src_d, chunks, frameHeaders);
+    return parseDeviceFrameFromFullCopy(stream, src_d, frames);
 }
 
 ZL_Report DCtx::decompressSerial(
@@ -528,15 +617,12 @@ ZL_Report DCtx::decompressSerial(
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
-    std::vector<GPUChunk> chunks;
-    std::vector<GPUFrameHeaderForChunks> frameHeaders;
-    ZL_Report const collectResult =
-            collectGPUChunks(*gpuStream, src_d, chunks, frameHeaders);
-    if (ZL_isError(collectResult)) {
-        return collectResult;
+    ParsedFrames parsed;
+    ZL_Report const parseResult = parseDeviceFrame(*gpuStream, src_d, parsed);
+    if (ZL_isError(parseResult)) {
+        return parseResult;
     }
-    return decompressChunks(
-            *gpuStream, dst_d.data(), dst_d.size(), frameHeaders, chunks);
+    return decompressChunks(*gpuStream, dst_d.data(), dst_d.size(), parsed);
 }
 
 } // namespace openzl::gpu

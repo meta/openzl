@@ -88,7 +88,7 @@ TEST(GPUDecompressTest, ViewOfGivesThePlannerEveryFieldOfTheChunk)
     // The planner rejects chunks of more than one frame by frameIndex. This
     // fails if a view leaves out the chunk's frame, or points at other data.
     gpu::PreparedGPUChunk chunk{
-        .chunk              = { .frameHeaderIdx = 2 },
+        .chunk              = { .frameIdx = 2 },
         .transformHeaders_h = std::vector<std::byte>(3),
     };
     chunk.streamPlanningBytes_h.resize(2);
@@ -116,14 +116,12 @@ TEST(GPUDecompressTest, StagesNoPlanningBytesWithoutACodecThatReadsThem)
     cctx.refCompressor(compressor);
     cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
     const std::string frame = cctx.compressOne(Input::refSerial(input));
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
     ASSERT_FALSE(ZL_isError(
-            gpu::collectGPUChunks(
-                    hostStream(), bytes(frame), chunks, frameHeaders)));
+            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
 
     gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
-            gpu::prepareChunksForPlanning(hostStream(), frameHeaders, chunks);
+            gpu::prepareChunksForPlanning(parsed);
 
     ASSERT_FALSE(prepared.isError());
     ASSERT_EQ(prepared.value().size(), 1);
@@ -131,11 +129,11 @@ TEST(GPUDecompressTest, StagesNoPlanningBytesWithoutACodecThatReadsThem)
     EXPECT_TRUE(prepared.value()[0].streamPlanningBytes_h.empty());
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameEnumeratesEveryChunk)
+TEST(GPUDecompressTest, ParseHostFrameEnumeratesEveryChunk)
 {
     // This test verifies that one frame produces an ordered descriptor for
     // every chunk; it fails if enumeration skips a chunk or miscomputes a
-    // device pointer, frame-header association, or chunk boundary. The second
+    // chunk offset, frame-header association, or chunk boundary. The second
     // chunk uses two codecs so its formal header exercises multiple decoder
     // nodes.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
@@ -144,27 +142,24 @@ TEST(GPUDecompressTest, CollectGPUChunksFromFrameEnumeratesEveryChunk)
     ASSERT_EQ(codecsPerChunk.size(), 2);
     EXPECT_EQ(codecsPerChunk[0].size(), 1);
     EXPECT_EQ(codecsPerChunk[1].size(), 2);
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(ZL_validResult(result), frame.size());
-    ASSERT_EQ(chunks.size(), 2);
-    ASSERT_EQ(frameHeaders.size(), 1);
+    ASSERT_EQ(parsed.chunks.size(), 2);
+    ASSERT_EQ(parsed.frames.size(), 1);
 
     ZL_Report const headerResult = ZL_getHeaderSize(frame.data(), frame.size());
     ASSERT_FALSE(ZL_isError(headerResult));
     size_t const frameHeaderSize = ZL_validResult(headerResult);
-    EXPECT_EQ(frameHeaders[0].frameHeader_d, deviceFrame.data());
-    EXPECT_EQ(frameHeaders[0].frameHeaderSize, frameHeaderSize);
+    EXPECT_EQ(parsed.frames[0].frameHeaderSize, frameHeaderSize);
+    EXPECT_EQ(parsed.frames[0].frameSize, frame.size());
 
     size_t chunkOffset = frameHeaderSize;
-    for (const gpu::GPUChunk& chunk : chunks) {
-        EXPECT_EQ(chunk.frameHeaderIdx, 0);
-        EXPECT_EQ(chunk.chunk_d, deviceFrame.data() + chunkOffset);
+    for (const gpu::GPUChunk& chunk : parsed.chunks) {
+        EXPECT_EQ(chunk.frameIdx, 0);
+        EXPECT_EQ(chunk.chunkOffset, chunkOffset);
         EXPECT_GT(chunk.chunkHeaderSize, 0);
         EXPECT_LE(chunk.chunkHeaderSize, chunk.chunkSize);
         chunkOffset += chunk.chunkSize;
@@ -173,62 +168,98 @@ TEST(GPUDecompressTest, CollectGPUChunksFromFrameEnumeratesEveryChunk)
     EXPECT_EQ(frame[chunkOffset], '\0');
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameAppendsToExistingBatch)
+TEST(GPUDecompressTest, ParseHostFrameAppendsToExistingBatch)
 {
-    // This test verifies that frames can be collected into one batch across
+    // This test verifies that frames can be parsed into one batch across
     // repeated calls; it fails if a later frame replaces earlier descriptors
-    // or its chunks reference the wrong frame-header index.
+    // or its chunks reference the wrong frame index.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
-    std::vector<std::byte> firstDeviceFrame(frame.size());
-    std::vector<std::byte> secondDeviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const firstResult = gpu::collectGPUChunksFromFrame(
-            firstDeviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const firstResult = gpu::parseHostFrame(bytes(frame), parsed);
     ASSERT_FALSE(ZL_isError(firstResult));
-    ZL_Report const secondResult = gpu::collectGPUChunksFromFrame(
-            secondDeviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const secondResult = gpu::parseHostFrame(bytes(frame), parsed);
     ASSERT_FALSE(ZL_isError(secondResult));
 
-    ASSERT_EQ(frameHeaders.size(), 2);
-    EXPECT_EQ(frameHeaders[0].frameHeader_d, firstDeviceFrame.data());
-    EXPECT_EQ(frameHeaders[1].frameHeader_d, secondDeviceFrame.data());
-    ASSERT_EQ(chunks.size(), 4);
-    EXPECT_EQ(chunks[0].frameHeaderIdx, 0);
-    EXPECT_EQ(chunks[1].frameHeaderIdx, 0);
-    EXPECT_EQ(chunks[2].frameHeaderIdx, 1);
-    EXPECT_EQ(chunks[3].frameHeaderIdx, 1);
+    ASSERT_EQ(parsed.frames.size(), 2);
+    ASSERT_EQ(parsed.chunks.size(), 4);
+    EXPECT_EQ(parsed.chunks[0].frameIdx, 0);
+    EXPECT_EQ(parsed.chunks[1].frameIdx, 0);
+    EXPECT_EQ(parsed.chunks[2].frameIdx, 1);
+    EXPECT_EQ(parsed.chunks[3].frameIdx, 1);
 
     ZL_Report const headerResult = ZL_getHeaderSize(frame.data(), frame.size());
     ASSERT_FALSE(ZL_isError(headerResult));
     size_t const frameHeaderSize = ZL_validResult(headerResult);
-    EXPECT_EQ(chunks[0].chunk_d, firstDeviceFrame.data() + frameHeaderSize);
-    EXPECT_EQ(chunks[2].chunk_d, secondDeviceFrame.data() + frameHeaderSize);
+    EXPECT_EQ(parsed.chunks[0].chunkOffset, frameHeaderSize);
+    EXPECT_EQ(parsed.chunks[2].chunkOffset, frameHeaderSize);
+}
+
+TEST(GPUDecompressTest, ParseHostFrameRecordsTheCallersBytes)
+{
+    // A host frame needs no second copy. This fails if the frame's host range
+    // is not all of the caller's bytes, or if the frame gets a device copy.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    gpu::ParsedFrames parsed;
+
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
+
+    ASSERT_EQ(parsed.frames.size(), 1);
+    const gpu::ParsedFrame& parsedFrame = parsed.frames[0];
+    ASSERT_EQ(parsedFrame.ranges_h.size(), 1);
+    EXPECT_EQ(parsedFrame.ranges_h[0].offset, 0);
+    EXPECT_EQ(parsedFrame.ranges_h[0].bytes_h.data(), bytes(frame).data());
+    EXPECT_EQ(parsedFrame.ranges_h[0].bytes_h.size(), frame.size());
+    EXPECT_EQ(parsedFrame.src_d, nullptr);
+    EXPECT_TRUE(parsed.owned_h.empty());
+}
+
+TEST(GPUDecompressTest, ParseDeviceFrameKeepsItsHostCopy)
+{
+    // Planning reads the host copy instead of copying the headers again, and
+    // the decode reads the device copy. This fails if the copy is dropped, if
+    // it does not hold the frame's bytes, or if the frame loses its device
+    // copy.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    gpu::ParsedFrames parsed;
+
+    ASSERT_FALSE(ZL_isError(
+            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
+    gpu::ParsedFrames moved = std::move(parsed);
+
+    ASSERT_EQ(moved.frames.size(), 1);
+    const gpu::ParsedFrame& parsedFrame = moved.frames[0];
+    EXPECT_EQ(parsedFrame.src_d, bytes(frame).data());
+    ASSERT_EQ(parsedFrame.ranges_h.size(), 1);
+    ASSERT_EQ(moved.owned_h.size(), 1);
+    const poly::span<const std::byte> copy_h = parsedFrame.ranges_h[0].bytes_h;
+    EXPECT_EQ(copy_h.data(), moved.owned_h[0].data());
+    EXPECT_EQ(
+            std::vector<std::byte>(copy_h.begin(), copy_h.end()),
+            std::vector<std::byte>(bytes(frame).begin(), bytes(frame).end()));
 }
 
 TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
 {
-    // This test verifies that every chunk names a supplied frame header; it
-    // fails if an out-of-range index reaches device-to-host staging.
-    std::byte sentinel{};
-    const std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders{
-        {
-                .frameHeader_d   = &sentinel,
-                .frameHeaderSize = 1,
-        },
-    };
-    const std::vector<gpu::GPUChunk> chunks{
-        {
-                .frameHeaderIdx  = frameHeaders.size(),
-                .chunk_d         = &sentinel,
-                .chunkSize       = 1,
-                .chunkHeaderSize = 1,
-        },
-    };
+    // This test verifies that every chunk names a supplied frame; it fails if
+    // an out-of-range index reaches staging.
+    const std::byte sentinel{};
+    gpu::ParsedFrames frames;
+    frames.frames.push_back(
+            { .frameHeaderSize = 1,
+              .frameSize       = 1,
+              .src_d           = &sentinel,
+              .ranges_h = { { .offset = 0, .bytes_h = { &sentinel, 1 } } } });
+    frames.chunks.push_back(
+            {
+                    .frameIdx        = 1,
+                    .chunkOffset     = 0,
+                    .chunkSize       = 1,
+                    .chunkHeaderSize = 1,
+            });
 
-    ZL_Report const result = gpu::decompressChunks(
-            hostStream(), nullptr, 0, frameHeaders, chunks);
+    ZL_Report const result =
+            gpu::decompressChunks(hostStream(), nullptr, 0, frames);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -250,20 +281,80 @@ TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
 }
 
+TEST(GPUDecompressTest, PreparesFromTheHostCopyOfEachFrame)
+{
+    // The device copy holds only zeros, so preparation succeeds only if it
+    // reads the host copy. This fails if any header or planning read uses the
+    // device frame, or if the contexts point into it.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const poly::span<const std::byte> frame_h = bytes(frame);
+    const std::vector<std::byte> zeros(frame.size());
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    parsed.frames[0].src_d = zeros.data();
+
+    const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+            gpu::prepareChunksForPlanning(parsed);
+
+    ASSERT_FALSE(prepared.isError());
+    ASSERT_EQ(prepared.value().size(), parsed.chunks.size());
+    for (size_t i = 0; i < parsed.chunks.size(); ++i) {
+        EXPECT_EQ(
+                prepared.value()[i].chunkStart,
+                frame_h.data() + parsed.chunks[i].chunkOffset);
+    }
+}
+
+TEST(GPUDecompressTest, PrepareChunksRejectsOverlappingHostRanges)
+{
+    // This fails if a frame's host ranges can overlap, so that two ranges give
+    // different bytes for one offset.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const poly::span<const std::byte> frame_h = bytes(frame);
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    parsed.frames[0].ranges_h.push_back(
+            { .offset = 1, .bytes_h = frame_h.subspan(1, 1) });
+
+    const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+            gpu::prepareChunksForPlanning(parsed);
+
+    ASSERT_TRUE(prepared.isError());
+    EXPECT_EQ(ZL_errorCode(prepared.report()), ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
+{
+    // The frame's only host range leaves out the first byte of the frame
+    // header. This fails if planning reads outside the frame's host ranges
+    // instead of reporting corruption.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const poly::span<const std::byte> frame_h = bytes(frame);
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(frame_h, parsed)));
+    parsed.frames[0].ranges_h = {
+        { .offset = 1, .bytes_h = frame_h.subspan(1) },
+    };
+
+    const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+            gpu::prepareChunksForPlanning(parsed);
+
+    ASSERT_TRUE(prepared.isError());
+    EXPECT_EQ(ZL_errorCode(prepared.report()), ZL_ErrorCode_corruption);
+}
+
 TEST(GPUDecompressTest, PlansFrameOnHostDevice)
 {
     // Chunk 0 uses Bitpack, which has no GPU planner, so decoding stops at
     // planning. This test runs without a GPU, so it fails if any step before
     // planning calls the CUDA runtime instead of the device it receives.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
     ASSERT_FALSE(ZL_isError(
-            gpu::collectGPUChunks(
-                    hostStream(), bytes(frame), chunks, frameHeaders)));
+            gpu::parseDeviceFrame(hostStream(), bytes(frame), parsed)));
 
-    ZL_Report const result = gpu::decompressChunks(
-            hostStream(), nullptr, 0, frameHeaders, chunks);
+    ZL_Report const result =
+            gpu::decompressChunks(hostStream(), nullptr, 0, parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
 }
@@ -310,24 +401,21 @@ TEST(GPUDecompressTest, DCtxWithoutADeviceRejectsTheFrame)
     ZL_GPU_DCtx_free(dctx);
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsLegacyFormat)
+TEST(GPUDecompressTest, ParseHostFrameRejectsLegacyFormat)
 {
     // This test verifies the documented v21 format floor; it fails if a legacy
     // frame reaches chunk enumeration even though it has no separate chunks.
     const std::string frame = makeLegacyFrame();
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_formatVersion_unsupported);
-    EXPECT_TRUE(chunks.empty());
-    EXPECT_TRUE(frameHeaders.empty());
+    EXPECT_TRUE(parsed.chunks.empty());
+    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsFrameWithoutChunks)
+TEST(GPUDecompressTest, ParseHostFrameRejectsFrameWithoutChunks)
 {
     // This test verifies that a frame with no chunks is rejected; it fails if
     // a frame whose header declares output becomes an empty batch that
@@ -338,112 +426,89 @@ TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsFrameWithoutChunks)
     ASSERT_FALSE(ZL_isError(headerResult));
     std::string frame = fullFrame.substr(0, ZL_validResult(headerResult));
     frame.push_back('\0');
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_corruption);
-    EXPECT_TRUE(chunks.empty());
-    EXPECT_TRUE(frameHeaders.empty());
+    EXPECT_TRUE(parsed.chunks.empty());
+    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsTrailingBytes)
+TEST(GPUDecompressTest, ParseHostFrameRejectsTrailingBytes)
 {
     // This test verifies that enumeration consumes exactly one frame and only
     // appends to its outputs on success; it fails if trailing bytes are
     // accepted or either output is partially modified on error.
     std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     frame.push_back('\x7f');
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::byte sentinel{};
     const gpu::GPUChunk expectedChunk{
-        .frameHeaderIdx  = 7,
-        .chunk_d         = &sentinel,
+        .frameIdx        = 7,
+        .chunkOffset     = 13,
         .chunkSize       = 11,
         .chunkHeaderSize = 3,
     };
-    const gpu::GPUFrameHeaderForChunks expectedFrameHeader{
-        .frameHeader_d   = &sentinel,
-        .frameHeaderSize = 5,
-    };
-    std::vector<gpu::GPUChunk> chunks{ expectedChunk };
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders{
-        expectedFrameHeader
-    };
+    gpu::ParsedFrames parsed;
+    parsed.chunks.push_back(expectedChunk);
+    parsed.frames.push_back(
+            { .frameHeaderSize = 5, .frameSize = 24, .src_d = nullptr });
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
-    ASSERT_EQ(chunks.size(), 1);
-    EXPECT_EQ(chunks[0].frameHeaderIdx, expectedChunk.frameHeaderIdx);
-    EXPECT_EQ(chunks[0].chunk_d, expectedChunk.chunk_d);
-    EXPECT_EQ(chunks[0].chunkSize, expectedChunk.chunkSize);
-    EXPECT_EQ(chunks[0].chunkHeaderSize, expectedChunk.chunkHeaderSize);
-    ASSERT_EQ(frameHeaders.size(), 1);
-    EXPECT_EQ(frameHeaders[0].frameHeader_d, expectedFrameHeader.frameHeader_d);
-    EXPECT_EQ(
-            frameHeaders[0].frameHeaderSize,
-            expectedFrameHeader.frameHeaderSize);
+    ASSERT_EQ(parsed.chunks.size(), 1);
+    EXPECT_EQ(parsed.chunks[0].frameIdx, expectedChunk.frameIdx);
+    EXPECT_EQ(parsed.chunks[0].chunkOffset, expectedChunk.chunkOffset);
+    EXPECT_EQ(parsed.chunks[0].chunkSize, expectedChunk.chunkSize);
+    EXPECT_EQ(parsed.chunks[0].chunkHeaderSize, expectedChunk.chunkHeaderSize);
+    ASSERT_EQ(parsed.frames.size(), 1);
+    EXPECT_EQ(parsed.frames[0].frameHeaderSize, 5);
+    EXPECT_EQ(parsed.frames[0].frameSize, 24);
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameRejectsMissingEndMarker)
+TEST(GPUDecompressTest, ParseHostFrameRejectsMissingEndMarker)
 {
     // This test verifies that a frame must include its terminating marker; it
     // fails if a truncated frame is reported as successfully enumerated.
     std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     ASSERT_EQ(frame.back(), '\0');
     frame.pop_back();
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooSmall);
-    EXPECT_TRUE(chunks.empty());
-    EXPECT_TRUE(frameHeaders.empty());
+    EXPECT_TRUE(parsed.chunks.empty());
+    EXPECT_TRUE(parsed.frames.empty());
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameDropsChunkParserErrorInfo)
+TEST(GPUDecompressTest, ParseHostFrameDropsChunkParserErrorInfo)
 {
     // The chunk parser keeps an error's info in its DCTX, which
-    // collectGPUChunksFromFrame frees before it returns. This fails if the
+    // parseHostFrame frees before it returns. This fails if the
     // returned error still points into that DCTX.
     std::string frame            = makeTwoChunkFrameWithMultiCodecChunk();
     ZL_Report const headerResult = ZL_getHeaderSize(frame.data(), frame.size());
     ASSERT_FALSE(ZL_isError(headerResult));
     frame.resize(ZL_validResult(headerResult) + 2);
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    gpu::ParsedFrames parsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), parsed);
 
     ASSERT_TRUE(ZL_isError(result));
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);
 }
 
-TEST(GPUDecompressTest, CollectGPUChunksFromFrameSkipsTheCompressedChecksum)
+TEST(GPUDecompressTest, ParseHostFrameSkipsTheCompressedChecksum)
 {
     // The GPU decoder leaves the compressed checksum to a check on the
     // device bytes (T297312590), so parsing accepts a wrong checksum.
     std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
-    std::vector<std::byte> deviceFrame(frame.size());
-    std::vector<gpu::GPUChunk> chunks;
-    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
-    ASSERT_FALSE(ZL_isError(
-            gpu::collectGPUChunksFromFrame(
-                    deviceFrame.data(), bytes(frame), chunks, frameHeaders)));
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseHostFrame(bytes(frame), parsed)));
     // The compressed checksum is the last 4 bytes of a chunk.
-    const size_t checksumByte = static_cast<size_t>(
-            static_cast<const std::byte*>(chunks[0].chunk_d)
-            + chunks[0].chunkSize - 1 - deviceFrame.data());
+    const size_t checksumByte =
+            parsed.chunks[0].chunkOffset + parsed.chunks[0].chunkSize - 1;
     frame[checksumByte] = static_cast<char>(frame[checksumByte] ^ 1);
     std::vector<int32_t> decoded(2 * kEltsPerChunk);
     ZL_OutputInfo info{};
@@ -457,32 +522,30 @@ TEST(GPUDecompressTest, CollectGPUChunksFromFrameSkipsTheCompressedChecksum)
             frame.size());
     ASSERT_TRUE(ZL_isError(cpuResult));
     ASSERT_EQ(ZL_errorCode(cpuResult), ZL_ErrorCode_compressedChecksumWrong);
-    chunks.clear();
-    frameHeaders.clear();
+    gpu::ParsedFrames reparsed;
 
-    ZL_Report const result = gpu::collectGPUChunksFromFrame(
-            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+    ZL_Report const result = gpu::parseHostFrame(bytes(frame), reparsed);
 
     ASSERT_FALSE(ZL_isError(result));
-    EXPECT_EQ(chunks.size(), 2);
+    EXPECT_EQ(reparsed.chunks.size(), 2);
 }
 
 TEST(GPUDecompressTest, PrepareChunksRejectsImpossibleStagingSize)
 {
     // This fails if a header size that no host buffer can hold throws instead
     // of returning an error.
-    std::byte sentinel{};
-    const gpu::GPUFrameHeaderForChunks frameHeader{
-        .frameHeader_d   = &sentinel,
-        .frameHeaderSize = std::numeric_limits<size_t>::max(),
-    };
+    const std::byte sentinel{};
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    gpu::ParsedFrames frames;
+    frames.frames.push_back(
+            { .frameHeaderSize = kMax,
+              .frameSize       = kMax,
+              .src_d           = nullptr,
+              .ranges_h        = {
+                      { .offset = 0, .bytes_h = { &sentinel, kMax } } } });
 
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
-            gpu::prepareChunksForPlanning(
-                    hostStream(),
-                    poly::span<const gpu::GPUFrameHeaderForChunks>{
-                            &frameHeader, 1 },
-                    poly::span<const gpu::GPUChunk>{});
+            gpu::prepareChunksForPlanning(frames);
 
     ASSERT_TRUE(result.isError());
     EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_allocation);

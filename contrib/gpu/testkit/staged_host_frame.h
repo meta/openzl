@@ -35,7 +35,8 @@ class StagedHostFrame {
         return views_;
     }
 
-    /// The frame's bytes, which the chunks point into.
+    /// The frame's bytes, which @c chunks_d point into. The views point into
+    /// the host copy that `parseDeviceFrame` makes.
     poly::span<const std::byte> frame() const
     {
         return { reinterpret_cast<const std::byte*>(frame_.data()),
@@ -52,8 +53,7 @@ class StagedHostFrame {
    private:
     std::string frame_;
     std::unique_ptr<Device> device_;
-    std::vector<GPUChunk> chunks_;
-    std::vector<GPUFrameHeaderForChunks> frameHeaders_;
+    ParsedFrames parsed_;
     std::vector<PreparedGPUChunk> prepared_;
     std::vector<PreparedGpuChunkView> views_;
     std::vector<const void*> chunks_d_;
