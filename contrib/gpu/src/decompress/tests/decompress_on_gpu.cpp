@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -116,38 +118,32 @@ std::string decompressHostFrameOnGpu(
     return finishDecode(result, dst_d, code);
 }
 
-std::vector<std::string> decompressFramesOnGpu(
-        const std::vector<std::string>& frames,
+namespace {
+
+/**
+ * Decodes @p sources with one ZL_CUDA_decompress call, frame i into a
+ * device buffer of @p dstCapacities[i] bytes, and returns the decoded bytes
+ * of each frame. Sets @p code to the error code, and returns nothing on an
+ * error.
+ */
+std::vector<std::string> decodeFrames(
+        const std::vector<ZL_GPU_Frame>& sources,
         const std::vector<size_t>& dstCapacities,
         ZL_ErrorCode& code)
 {
-    std::vector<DevicePtr<std::byte>> srcs;
     std::vector<DevicePtr<std::byte>> dsts;
-    std::vector<ZL_GPU_Frame> sources;
     std::vector<void*> dsts_d;
-    for (size_t i = 0; i < frames.size(); ++i) {
-        const std::string& src = frames[i];
-        srcs.push_back(deviceAlloc<std::byte>(src.size()));
-        ZL_CUDA_CHECK(cudaMemcpy(
-                srcs.back().get(),
-                src.data(),
-                src.size(),
-                cudaMemcpyHostToDevice));
-        dsts.push_back(
-                deviceAlloc<std::byte>(std::max<size_t>(dstCapacities[i], 1)));
-        sources.push_back(
-                { .src_d   = srcs.back().get(),
-                  .src_h   = nullptr,
-                  .srcSize = src.size() });
+    for (const size_t capacity : dstCapacities) {
+        dsts.push_back(deviceAlloc<std::byte>(std::max<size_t>(capacity, 1)));
         dsts_d.push_back(dsts.back().get());
     }
-    std::vector<size_t> dstSizes(frames.size());
+    std::vector<size_t> dstSizes(sources.size());
     const ZL_Report result = ZL_CUDA_decompress(
             dsts_d.data(),
             dstCapacities.data(),
             dstSizes.data(),
             sources.data(),
-            frames.size(),
+            sources.size(),
             nullptr);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     code = ZL_errorCode(result);
@@ -155,7 +151,7 @@ std::vector<std::string> decompressFramesOnGpu(
         return {};
     }
     std::vector<std::string> decoded;
-    for (size_t i = 0; i < frames.size(); ++i) {
+    for (size_t i = 0; i < sources.size(); ++i) {
         std::string dst_h(dstSizes[i], '\0');
         ZL_CUDA_CHECK(cudaMemcpy(
                 dst_h.data(),
@@ -165,6 +161,46 @@ std::vector<std::string> decompressFramesOnGpu(
         decoded.push_back(std::move(dst_h));
     }
     return decoded;
+}
+
+} // namespace
+
+std::vector<std::string> decompressFramesOnGpu(
+        const std::vector<std::string>& frames,
+        const std::vector<size_t>& dstCapacities,
+        ZL_ErrorCode& code)
+{
+    std::vector<DevicePtr<std::byte>> srcs;
+    std::vector<ZL_GPU_Frame> sources;
+    for (const std::string& frame : frames) {
+        const std::string& src = frame;
+        srcs.push_back(deviceAlloc<std::byte>(src.size()));
+        ZL_CUDA_CHECK(cudaMemcpy(
+                srcs.back().get(),
+                src.data(),
+                src.size(),
+                cudaMemcpyHostToDevice));
+        sources.push_back(
+                { .src_d   = srcs.back().get(),
+                  .src_h   = nullptr,
+                  .srcSize = src.size() });
+    }
+    return decodeFrames(sources, dstCapacities, code);
+}
+
+std::vector<std::string> decompressHostFramesOnGpu(
+        const std::vector<std::string_view>& frames,
+        const std::vector<size_t>& dstCapacities,
+        ZL_ErrorCode& code)
+{
+    std::vector<ZL_GPU_Frame> sources;
+    for (const std::string_view frame : frames) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frame.data(),
+                  .srcSize = frame.size() });
+    }
+    return decodeFrames(sources, dstCapacities, code);
 }
 
 } // namespace openzl::gpu::testkit

@@ -562,6 +562,38 @@ TEST(GPUDecompressTest, DCtxRejectsACorruptHostFrameBeforeAnyUpload)
     EXPECT_EQ(device.uploads, 0u);
 }
 
+TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
+{
+    // The first two frames are back to back in host memory, and the third is
+    // apart. This fails if the adjacent frames take one upload each.
+    const std::string first      = makeStoredFrame(std::string(3000, 'a'));
+    const std::string second     = makeStoredFrame(std::string(2000, 'b'));
+    const std::string third      = makeStoredFrame(std::string(1000, 'c'));
+    const std::string adjacent   = first + second;
+    const ZL_GPU_Frame sources[] = {
+        { .src_d = nullptr, .src_h = adjacent.data(), .srcSize = first.size() },
+        { .src_d   = nullptr,
+          .src_h   = adjacent.data() + first.size(),
+          .srcSize = second.size() },
+        { .src_d = nullptr, .src_h = third.data(), .srcSize = third.size() },
+    };
+    std::vector<std::byte> outputs(6000);
+    const poly::span<std::byte> dsts_d[] = {
+        { outputs.data(), 3000 },
+        { outputs.data() + 3000, 2000 },
+        { outputs.data() + 5000, 1000 },
+    };
+    CountingDevice device;
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    ZL_Report const result = dctx.decompress(dsts_d, {}, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(device.uploads, 2u);
+}
+
 TEST(GPUDecompressTest, DCtxRejectsAFrameWithoutACopy)
 {
     // This fails if a frame with neither copy reaches staging.

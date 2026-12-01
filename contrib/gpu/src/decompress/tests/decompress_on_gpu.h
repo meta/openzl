@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
@@ -43,6 +44,13 @@ std::string decompressHostFrameOnGpu(
  */
 std::vector<std::string> decompressFramesOnGpu(
         const std::vector<std::string>& frames,
+        const std::vector<size_t>& dstCapacities,
+        ZL_ErrorCode& code);
+
+/// As decompressFramesOnGpu, but decodes @p frames from host memory, pageable
+/// or pinned, where they are. Each frame has only a host copy.
+std::vector<std::string> decompressHostFramesOnGpu(
+        const std::vector<std::string_view>& frames,
         const std::vector<size_t>& dstCapacities,
         ZL_ErrorCode& code);
 
