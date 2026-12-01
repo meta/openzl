@@ -3,12 +3,19 @@
 #pragma once
 
 #include <cstddef>
+#include <vector>
 
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
+
+/** Host copies of the first and last bytes of one stored stream. */
+struct StreamPlanningBytes {
+    poly::span<const std::byte> prefix_h;
+    poly::span<const std::byte> suffix_h;
+};
 
 /**
  * Host data needed to plan one prepared device chunk.
@@ -28,6 +35,12 @@ struct PreparedGpuChunkView {
     /// Frame that the chunk belongs to. Every chunk in one plan must belong to
     /// the same frame.
     size_t frameIndex = 0;
+    /**
+     * Planning bytes of each stored stream, indexed by stream slot, for the
+     * codecs whose planners read them to size their outputs. An entry is empty
+     * when no codec asked for that stream, and slots past the end have none.
+     */
+    poly::span<const StreamPlanningBytes> streamPlanningBytes_h;
 };
 
 /**
@@ -59,5 +72,24 @@ struct PreparedGpuChunkView {
  * codec run that reads a final output returns @c graph_invalid.
  */
 Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks);
+
+/// One stored stream whose first or last bytes a codec planner reads to size
+/// its outputs.
+struct StoredPlanningBytes {
+    ZL_IDType slot;
+    /// The first bytes of the stream: the smaller of
+    /// @c DecodeCodecPlanner::planningPrefixBytes and the stream's size.
+    poly::span<const std::byte> prefix_d;
+    /// The last bytes of the stream: the smaller of
+    /// @c DecodeCodecPlanner::planningSuffixBytes and the stream's size.
+    poly::span<const std::byte> suffix_d;
+};
+
+/**
+ * Finds the stored streams of the chunk in @p dctx whose first or last bytes a
+ * codec planner reads, as @c DecodeCodecPlanner declares. Skips empty streams
+ * and node inputs that are out of range, which @c planDecode rejects.
+ */
+std::vector<StoredPlanningBytes> findStoredPlanningBytes(const ZL_DCtx& dctx);
 
 } // namespace openzl::gpu

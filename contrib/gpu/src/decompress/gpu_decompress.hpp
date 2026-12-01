@@ -49,11 +49,17 @@ struct PreparedGPUChunk {
     openzl::DCtx dctx;
     /// Concatenated private transform headers copied from the device chunk.
     std::vector<std::byte> transformHeaders_h;
+    /// Planning bytes of the stored streams, for the codec planners that read
+    /// them.
+    std::vector<std::byte> planningBytesStorage_h;
+    /// Views into @c planningBytesStorage_h, indexed by stream slot.
+    std::vector<StreamPlanningBytes> streamPlanningBytes_h;
 };
 
 /**
  * Copies frame, formal chunk, and transform headers to host and prepares one
- * DCTX per chunk.
+ * DCTX per chunk. Also copies the first and last bytes of each stored stream
+ * that a codec planner reads, such as zstd's frame header, in the same batch.
  * Stored-stream references remain bound to the device addresses in @p chunks.
  * @param stream Stream of the device whose memory holds @p frameHeaders and
  * @p chunks. The copies run on it, and they are synchronized before this
