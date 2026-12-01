@@ -87,8 +87,9 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
     frame_h[parsed.chunks[0].chunkOffset + parsed.chunks[0].chunkSize - 1] =
             '\xa5';
 
+    gpu::DCtxPool pool;
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepareResult =
-            gpu::prepareChunksForPlanning(parsed);
+            gpu::prepareChunksForPlanning(parsed, pool);
     ASSERT_FALSE(prepareResult.isError());
     const std::vector<gpu::PreparedGPUChunk>& preparedChunks =
             prepareResult.value();
@@ -169,8 +170,9 @@ TEST(GPUDecompressPreparationTest, RejectsNullHostRange)
                                .bytes_h = { static_cast<const std::byte*>(nullptr),
                                             1 } } } });
 
+    gpu::DCtxPool pool;
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
-            gpu::prepareChunksForPlanning(frames);
+            gpu::prepareChunksForPlanning(frames, pool);
 
     ASSERT_TRUE(result.isError());
     const ZL_Report report = result.report();
@@ -201,8 +203,9 @@ TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
               .src_d           = nullptr,
               .ranges_h = { { .offset = 0, .bytes_h = bytes(frame) } } });
 
+    gpu::DCtxPool pool;
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
-            gpu::prepareChunksForPlanning(frames);
+            gpu::prepareChunksForPlanning(frames, pool);
 
     ASSERT_TRUE(result.isError());
     EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_corruption);
@@ -211,9 +214,9 @@ TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
 TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
 {
     // Chunk 0 uses Bitpack, which has no GPU planner. The planning error keeps
-    // its info in that chunk's DCTX, which decompressChunks frees before it
-    // returns. This fails if the C++ or the C API returns an error that still
-    // points into that DCTX.
+    // its info in that chunk's DCTX, which goes back to the pool for the next
+    // call, or is freed with the pool. This fails if the C++ or the C API
+    // returns an error that still points into that DCTX.
     const std::string frame                 = makeTwoChunkFrame();
     const gpu::DevicePtr<std::byte> frame_d = copyToDevice(frame);
     gpu::ParsedFrames parsed;
@@ -230,9 +233,10 @@ TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
     };
     void* const dst_d        = nullptr;
     const size_t dstCapacity = 0;
+    gpu::DCtxPool pool;
 
     ZL_Report const result = gpu::decompressChunks(
-            defaultCudaStream(), { &output, 1 }, { &size, 1 }, parsed);
+            defaultCudaStream(), { &output, 1 }, { &size, 1 }, parsed, pool);
     ZL_Report const cResult = ZL_CUDA_decompress(
             &dst_d, &dstCapacity, nullptr, &source, 1, nullptr);
 
