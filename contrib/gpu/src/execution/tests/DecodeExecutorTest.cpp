@@ -240,6 +240,13 @@ class RecordingDevice final : public Device {
         }
         return ZL_returnSuccess();
     }
+
+    ZL_Report doCopyHostToDevice(poly::span<const HostToDeviceCopy>, void*)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR(logicError, "The executor copies no host memory");
+    }
 };
 
 template <typename T>

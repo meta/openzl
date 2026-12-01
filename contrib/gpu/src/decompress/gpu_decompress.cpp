@@ -608,21 +608,126 @@ ZL_Report parseDeviceFrame(
     return parseDeviceFrameFromFullCopy(stream, src_d, frames);
 }
 
+namespace {
+
+/// Frees each device allocation in the order of the stream, after the work
+/// enqueued on it so far, including on an error path.
+class StreamOrderedAllocations {
+   public:
+    explicit StreamOrderedAllocations(const Stream& stream) : stream_(stream) {}
+    StreamOrderedAllocations(const StreamOrderedAllocations&) = delete;
+    StreamOrderedAllocations& operator=(const StreamOrderedAllocations&) =
+            delete;
+    StreamOrderedAllocations(StreamOrderedAllocations&&)            = delete;
+    StreamOrderedAllocations& operator=(StreamOrderedAllocations&&) = delete;
+    ~StreamOrderedAllocations()
+    {
+        for (void* const ptr_d : ptrs_d_) {
+            stream_.deallocate(ptr_d);
+        }
+    }
+
+    ZL_Report allocate(size_t size, void*& ptr_d)
+    {
+        ptrs_d_.reserve(ptrs_d_.size() + 1);
+        ZL_Report const result = stream_.allocate(size, 1, ptr_d);
+        if (!ZL_isError(result)) {
+            ptrs_d_.push_back(ptr_d);
+        }
+        return result;
+    }
+
+   private:
+    const Stream& stream_;
+    std::vector<void*> ptrs_d_;
+};
+
+} // namespace
+
 ZL_Report DCtx::decompressSerial(
         poly::span<std::byte> dst_d,
         poly::span<const std::byte> src_d,
         void* stream)
 {
+    const ZL_GPU_Frame frame{
+        .src_d   = src_d.data(),
+        .src_h   = nullptr,
+        .srcSize = src_d.size(),
+    };
+    return decompressFrames({ &dst_d, 1 }, {}, { &frame, 1 }, stream);
+}
+
+ZL_Report DCtx::decompressFrames(
+        poly::span<const poly::span<std::byte>> dsts_d,
+        poly::span<size_t> dstSizes,
+        poly::span<const ZL_GPU_Frame> frames,
+        void* stream)
+{
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
+    ZL_ERR_IF(frames.empty(), parameter_invalid, "No frames to decompress");
+    ZL_ERR_IF_NE(dsts_d.size(), frames.size(), parameter_invalid);
+    ZL_ERR_IF(
+            !dstSizes.empty() && dstSizes.size() != frames.size(),
+            parameter_invalid);
+    for (const ZL_GPU_Frame& frame : frames) {
+        ZL_ERR_IF(
+                frame.src_d == nullptr && frame.src_h == nullptr,
+                parameter_invalid,
+                "A frame has neither a device copy nor a host copy");
+    }
+    ZL_ERR_IF_GT(
+            frames.size(),
+            1,
+            temporaryLibraryLimitation,
+            "The planner cannot combine frames yet");
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+
+    // An upload can still read its host copy after this function returns, so
+    // a corrupt frame must fail here, before any upload starts.
     ParsedFrames parsed;
-    ZL_Report const parseResult = parseDeviceFrame(*gpuStream, src_d, parsed);
-    if (ZL_isError(parseResult)) {
-        return parseResult;
+    for (const ZL_GPU_Frame& frame : frames) {
+        const ZL_Report result = frame.src_h != nullptr
+                ? parseHostFrame(
+                          { static_cast<const std::byte*>(frame.src_h),
+                            frame.srcSize },
+                          parsed)
+                : parseDeviceFrame(
+                          *gpuStream,
+                          { static_cast<const std::byte*>(frame.src_d),
+                            frame.srcSize },
+                          parsed);
+        if (ZL_isError(result)) {
+            return result;
+        }
     }
-    return decompressChunks(*gpuStream, dst_d.data(), dst_d.size(), parsed);
+
+    // Declared before the decode, so the frees follow it on the stream.
+    StreamOrderedAllocations uploads{ *gpuStream };
+    for (size_t f = 0; f < frames.size(); ++f) {
+        const ZL_GPU_Frame& frame = frames[f];
+        if (frame.src_d != nullptr) {
+            parsed.frames[f].src_d = static_cast<const std::byte*>(frame.src_d);
+            continue;
+        }
+        // From pinned memory, the upload runs while decompressChunks plans.
+        void* upload_d = nullptr;
+        ZL_ERR_IF_ERR(uploads.allocate(frame.srcSize, upload_d));
+        const HostToDeviceCopy copy{
+            .dst_d = static_cast<std::byte*>(upload_d),
+            .src_h = { static_cast<const std::byte*>(frame.src_h),
+                       frame.srcSize },
+        };
+        ZL_ERR_IF_ERR(gpuStream->copyHostToDevice({ &copy, 1 }));
+        parsed.frames[f].src_d = copy.dst_d;
+    }
+    ZL_Report const decoded = decompressChunks(
+            *gpuStream, dsts_d[0].data(), dsts_d[0].size(), parsed);
+    if (!ZL_isError(decoded) && !dstSizes.empty()) {
+        dstSizes[0] = ZL_validResult(decoded);
+    }
+    return decoded;
 }
 
 } // namespace openzl::gpu
@@ -645,6 +750,40 @@ extern "C" void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx)
 extern "C" void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device)
 {
     dctx->dctx.refDevice(*device->device);
+}
+
+extern "C" ZL_Report ZL_GPU_DCtx_decompressFrames(
+        ZL_GPU_DCtx* dctx,
+        void* const* dsts_d,
+        const size_t* dstCapacities,
+        size_t* dstSizes,
+        const ZL_GPU_Frame* frames,
+        size_t numFrames,
+        void* stream)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            numFrames == 0 || dsts_d == nullptr || dstCapacities == nullptr
+                    || frames == nullptr,
+            parameter_invalid);
+    try {
+        std::vector<openzl::poly::span<std::byte>> dstSpans_d(numFrames);
+        for (size_t f = 0; f < numFrames; ++f) {
+            dstSpans_d[f] = { static_cast<std::byte*>(dsts_d[f]),
+                              dstCapacities[f] };
+        }
+        return dctx->dctx.decompressFrames(
+                dstSpans_d,
+                dstSizes == nullptr
+                        ? openzl::poly::span<size_t>{}
+                        : openzl::poly::span<size_t>{ dstSizes, numFrames },
+                { frames, numFrames },
+                stream);
+    } catch (const std::bad_alloc&) {
+        ZL_ERR(allocation, "GPU decompression allocation failed");
+    } catch (...) {
+        ZL_ERR(GENERIC, "GPU decompression failed with an exception");
+    }
 }
 
 extern "C" ZL_Report ZL_GPU_DCtx_decompress(

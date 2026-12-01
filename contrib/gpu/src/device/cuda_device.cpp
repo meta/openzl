@@ -136,6 +136,31 @@ ZL_Report copyDeviceToDeviceOnCurrentDevice(
     return ZL_returnSuccess();
 }
 
+ZL_Report copyHostToDeviceOnCurrentDevice(
+        poly::span<const HostToDeviceCopy> copies,
+        cudaStream_t stream)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    for (const HostToDeviceCopy& copy : copies) {
+        if (copy.src_h.empty()) {
+            continue;
+        }
+        cudaError_t const result = cudaMemcpyAsync(
+                copy.dst_d,
+                copy.src_h.data(),
+                copy.src_h.size(),
+                cudaMemcpyHostToDevice,
+                stream);
+        if (result != cudaSuccess) {
+            clearLastError();
+            ZL_ERR(GENERIC,
+                   "cudaMemcpyAsync failed: %s",
+                   cudaGetErrorString(result));
+        }
+    }
+    return ZL_returnSuccess();
+}
+
 /**
  * Creates @p count non-blocking streams on the current device that wait for
  * the work enqueued on @p stream so far. On error, destroys the streams that
@@ -325,6 +350,14 @@ class CudaDevice final : public Device {
             void* native) override
     {
         return copyDeviceToDeviceOnCurrentDevice(
+                copies, static_cast<cudaStream_t>(native));
+    }
+
+    ZL_Report doCopyHostToDevice(
+            poly::span<const HostToDeviceCopy> copies,
+            void* native) override
+    {
+        return copyHostToDeviceOnCurrentDevice(
                 copies, static_cast<cudaStream_t>(native));
     }
 

@@ -63,6 +63,18 @@ class HostMemoryDevice final : public Device {
         }
         return ZL_returnSuccess();
     }
+
+    ZL_Report doCopyHostToDevice(
+            poly::span<const HostToDeviceCopy> copies,
+            void*) override
+    {
+        for (const HostToDeviceCopy& copy : copies) {
+            if (!copy.src_h.empty()) {
+                std::memcpy(copy.dst_d, copy.src_h.data(), copy.src_h.size());
+            }
+        }
+        return ZL_returnSuccess();
+    }
 };
 
 } // namespace
