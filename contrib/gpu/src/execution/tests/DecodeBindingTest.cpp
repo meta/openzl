@@ -51,6 +51,7 @@ class PlannedHostFrame {
             : staged_(std::move(frame))
     {
         plan_ = valueOf(planDecode(staged_.views()));
+        info_ = valueOf(buildDecodeInfo(plan_, staged_.views()));
         if (batches.has_value()) {
             batches_ = std::move(*batches);
         } else {
@@ -75,9 +76,10 @@ class PlannedHostFrame {
     {
         return valueOf(bindDecode(
                 plan_,
+                info_,
                 requirements_,
                 ArenaAddresses{ layout_, arenaBases_d_ },
-                staged_.views(),
+                staged_.chunks_d(),
                 batches_));
     }
 
@@ -115,6 +117,7 @@ class PlannedHostFrame {
     testkit::StagedHostFrame staged_;
     std::vector<PlannedDecodeBatch> batches_;
     DecodePlan plan_;
+    DecodeInfo info_;
     ExecutionRequirements requirements_;
     AllocationLayout layout_;
     std::vector<std::vector<std::byte>> arenas_;
@@ -257,8 +260,10 @@ TEST(DecodeBindingTest, AddsTheOffsetOfEveryAliasInAChain)
         arenaBases_d.push_back(arenas.back().data());
     }
 
+    const DecodeInfo info;
     const BoundDecode bound = valueOf(bindDecode(
             plan,
+            info,
             requirements,
             ArenaAddresses{ layout, arenaBases_d },
             {},

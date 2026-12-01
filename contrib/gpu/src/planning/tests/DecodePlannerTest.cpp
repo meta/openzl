@@ -88,6 +88,7 @@ class PreparedHostFrame {
                 throw Exception("missing decoded frame header");
             }
             dctxs_.push_back(std::move(dctx));
+            chunkOffsets_.push_back(offset);
             transformHeaders_.emplace_back(
                     offset + chunk.chunkHeaderSize, header->totalTHSize);
             offset += chunk.chunkSize;
@@ -101,6 +102,7 @@ class PreparedHostFrame {
             views_.push_back(
                     {
                             .dctx               = dctxs_[i].get(),
+                            .chunkStart         = bytes + chunkOffsets_[i],
                             .transformHeaders_h = { bytes + headerOffset,
                                                     headerSize },
                     });
@@ -115,6 +117,7 @@ class PreparedHostFrame {
    private:
     std::string frame_;
     std::vector<DCtx> dctxs_;
+    std::vector<size_t> chunkOffsets_;
     std::vector<std::pair<size_t, size_t>> transformHeaders_;
     std::vector<PreparedGpuChunkView> views_;
 };
@@ -609,6 +612,20 @@ TEST(DecodePlannerTest, RejectsNullDecodeContext)
     constexpr std::array chunks{
         PreparedGpuChunkView{ .dctx = nullptr, .transformHeaders_h = {} },
     };
+
+    EXPECT_EQ(
+            ZL_errorCode(planDecode(chunks).report()),
+            ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(DecodePlannerTest, RejectsANullChunkStart)
+{
+    // The plan records stored streams as offsets from the chunk start. This
+    // fails if a chunk without a start is planned.
+    PreparedHostFrame prepared{ makeStoredOutputFrame() };
+    std::vector<PreparedGpuChunkView> chunks{ prepared.views().begin(),
+                                              prepared.views().end() };
+    chunks.front().chunkStart = nullptr;
 
     EXPECT_EQ(
             ZL_errorCode(planDecode(chunks).report()),

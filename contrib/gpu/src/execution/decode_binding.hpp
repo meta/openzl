@@ -43,8 +43,9 @@ struct DecodeInfo {
 /**
  * Describes every codec run of @p plan for its kernel.
  *
- * @param chunks The chunks that @c planDecode received. Their staged transform
- * headers must outlive the result.
+ * @param chunks The chunks that @c planDecode received. Their decode contexts
+ * must be valid during the call, and their staged transform headers must
+ * outlive the result.
  * @returns The info; @c temporaryLibraryLimitation if the plan has a string
  * stream; or @c allocation if an allocation fails.
  */
@@ -117,8 +118,9 @@ struct BoundBatch {
  * Device addresses for every batch of a planned decode.
  *
  * The spans in @c batches point into @c codecRuns, and the runs point into
- * @c info, @c inputs, and @c outputs. A move keeps them valid. A copy would
- * point into the original, so copying is deleted.
+ * @c inputs, @c outputs, and the @c DecodeInfo that @c bindDecode received,
+ * which must outlive this. A move keeps them valid. A copy would point into
+ * the original, so copying is deleted.
  */
 struct BoundDecode {
     BoundDecode()                              = default;
@@ -138,8 +140,6 @@ struct BoundDecode {
      * caller's output, in chunk order and then output order.
      */
     std::vector<DeviceToDeviceCopy> terminalCopies;
-    /// The info that @c codecRuns refer to.
-    DecodeInfo info;
     /// Storage for the input spans of @c codecRuns.
     std::vector<BoundInputStream> inputs;
     /// Storage for the output spans of @c codecRuns.
@@ -150,28 +150,31 @@ struct BoundDecode {
  * Binding, part 2: gives every stream of @p plan, and every run and scratch of
  * @p batches, its device address.
  *
- * A @c Stored stream uses its address in the frame. A @c Destination or
- * @c StreamArena stream, and a batch's scratch, use the base address of their
- * arena plus their offset in the layout. A @c StreamRef uses its backing
- * stream's address plus its offset.
+ * A @c Stored stream uses its chunk's address plus its offset in the chunk. A
+ * @c Destination or @c StreamArena stream, and a batch's scratch, use the base
+ * address of their arena plus their offset in the layout. A @c StreamRef uses
+ * its backing stream's address plus its offset.
  *
  * @param plan Decode graph from @c planDecode.
+ * @param info Info from @c buildDecodeInfo of @p plan. It must outlive the
+ * result.
  * @param requirements Requirements from @c buildDecodeStorageRequirements of
  * @p plan, with @c addScratchRequirements of @p batches.
  * @param arenas The layout of @p requirements, with an address for each
  * arena.
- * @param chunks The chunks that @c planDecode received. Their contexts and
- * staged headers must outlive the result.
+ * @param chunks_d The device address of each chunk of @p plan, in plan
+ * order. A chunk can be at another address than when it was planned, as long
+ * as it holds the same bytes.
  * @param batches The batches from @c planDecodeBatches.
  * This function trusts its inputs, as storage trusts the plan.
- * @returns The addresses, @c temporaryLibraryLimitation if the plan has a
- * string stream, or @c allocation if an allocation fails.
+ * @returns The addresses, or @c allocation if an allocation fails.
  */
 Result<BoundDecode> bindDecode(
         const DecodePlan& plan,
+        const DecodeInfo& info,
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
-        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const void* const> chunks_d,
         poly::span<const PlannedDecodeBatch> batches);
 
 } // namespace openzl::gpu
