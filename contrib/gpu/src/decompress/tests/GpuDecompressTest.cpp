@@ -348,6 +348,44 @@ TEST(GPUDecompressTest, CollectGPUChunksFromFrameDropsChunkParserErrorInfo)
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);
 }
 
+TEST(GPUDecompressTest, CollectGPUChunksFromFrameSkipsTheCompressedChecksum)
+{
+    // The GPU decoder leaves the compressed checksum to a check on the
+    // device bytes (T297312590), so parsing accepts a wrong checksum.
+    std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    std::vector<std::byte> deviceFrame(frame.size());
+    std::vector<gpu::GPUChunk> chunks;
+    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    ASSERT_FALSE(ZL_isError(
+            gpu::collectGPUChunksFromFrame(
+                    deviceFrame.data(), bytes(frame), chunks, frameHeaders)));
+    // The compressed checksum is the last 4 bytes of a chunk.
+    const size_t checksumByte = static_cast<size_t>(
+            static_cast<const std::byte*>(chunks[0].chunk_d)
+            + chunks[0].chunkSize - 1 - deviceFrame.data());
+    frame[checksumByte] = static_cast<char>(frame[checksumByte] ^ 1);
+    std::vector<int32_t> decoded(2 * kEltsPerChunk);
+    ZL_OutputInfo info{};
+    DCtx cpuDctx;
+    const ZL_Report cpuResult = ZL_DCtx_decompressTyped(
+            cpuDctx.get(),
+            &info,
+            decoded.data(),
+            decoded.size() * sizeof(int32_t),
+            frame.data(),
+            frame.size());
+    ASSERT_TRUE(ZL_isError(cpuResult));
+    ASSERT_EQ(ZL_errorCode(cpuResult), ZL_ErrorCode_compressedChecksumWrong);
+    chunks.clear();
+    frameHeaders.clear();
+
+    ZL_Report const result = gpu::collectGPUChunksFromFrame(
+            deviceFrame.data(), bytes(frame), chunks, frameHeaders);
+
+    ASSERT_FALSE(ZL_isError(result));
+    EXPECT_EQ(chunks.size(), 2);
+}
+
 TEST(GPUDecompressTest, PrepareChunksRejectsImpossibleStagingSize)
 {
     // This fails if a header size that no host buffer can hold throws instead
