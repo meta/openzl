@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
-#include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/src/device/device.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
@@ -179,7 +178,7 @@ Result<std::vector<PreparedGPUChunk>> createDctxsForChunks(
     auto chunkHeaderIt = stagedHeaders.chunkHeaders_h.begin();
     for (const GPUChunk& chunk : chunks) {
         const StagedChunkHeader& chunkHeader = *chunkHeaderIt++;
-        DCtx dctx;
+        openzl::DCtx dctx;
 
         ZL_ERR_IF_ERR(ZL_DCtx_setParameter(
                 dctx.get(),
@@ -341,7 +340,7 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
         size_t frameHeaderIdx)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    DCtx dctx;
+    openzl::DCtx dctx;
     // The GPU decoder checks no checksum on the host. The check belongs on
     // the device bytes that the kernels read (T297312590).
     ZL_ERR_IF_ERR(ZL_DCtx_setParameter(
@@ -476,40 +475,62 @@ ZL_Report collectGPUChunks(
     return collectGPUChunksFromFullCopy(stream, src_d, chunks, frameHeaders);
 }
 
+ZL_Report DCtx::decompressSerial(
+        poly::span<std::byte> dst_d,
+        poly::span<const std::byte> src_d,
+        void* stream)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
+    std::optional<Stream> gpuStream;
+    ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    std::vector<GPUChunk> chunks;
+    std::vector<GPUFrameHeaderForChunks> frameHeaders;
+    ZL_Report const collectResult =
+            collectGPUChunks(*gpuStream, src_d, chunks, frameHeaders);
+    if (ZL_isError(collectResult)) {
+        return collectResult;
+    }
+    return decompressChunks(
+            *gpuStream, dst_d.data(), dst_d.size(), frameHeaders, chunks);
+}
+
 } // namespace openzl::gpu
 
-extern "C" ZL_Report ZL_GPU_decompress(
+extern "C" void ZL_GPU_Device_free(ZL_GPU_Device* device)
+{
+    delete device;
+}
+
+extern "C" ZL_GPU_DCtx* ZL_GPU_DCtx_create(void)
+{
+    return new (std::nothrow) ZL_GPU_DCtx_s{};
+}
+
+extern "C" void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx)
+{
+    delete dctx;
+}
+
+extern "C" void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device)
+{
+    dctx->dctx.refDevice(*device->device);
+}
+
+extern "C" ZL_Report ZL_GPU_DCtx_decompress(
+        ZL_GPU_DCtx* dctx,
         void* dst_d,
         size_t dstCapacity,
         const void* src_d,
         size_t srcSize,
-        ZL_GPU_Stream stream)
+        void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const std::unique_ptr<openzl::gpu::Device> device =
-            openzl::gpu::makeCurrentCudaDevice();
-    if (device == nullptr) {
-        ZL_ERR(allocation, "GPU decompression allocation failed");
-    }
-    std::optional<openzl::gpu::Stream> gpuStream;
-    ZL_ERR_IF_ERR(device->wrapStream(stream, gpuStream));
     try {
-        std::vector<openzl::gpu::GPUChunk> chunks;
-        std::vector<openzl::gpu::GPUFrameHeaderForChunks> frameHeaders;
-        ZL_Report const collectResult = openzl::gpu::collectGPUChunks(
-                *gpuStream,
-                openzl::poly::span<const std::byte>{
-                        static_cast<const std::byte*>(src_d),
-                        srcSize,
-                },
-                chunks,
-                frameHeaders);
-        if (ZL_isError(collectResult)) {
-            return collectResult;
-        }
-
-        return openzl::gpu::decompressChunks(
-                *gpuStream, dst_d, dstCapacity, frameHeaders, chunks);
+        return dctx->dctx.decompressSerial(
+                { static_cast<std::byte*>(dst_d), dstCapacity },
+                { static_cast<const std::byte*>(src_d), srcSize },
+                stream);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "GPU decompression allocation failed");
     } catch (...) {
