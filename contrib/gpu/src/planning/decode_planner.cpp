@@ -676,37 +676,58 @@ class ChunkPlanner {
     std::vector<CodecDecodeOutputPlan> outputPlans_;
 };
 
-/** Checks that every chunk in @p chunks belongs to the same frame. */
-ZL_Report checkOneFrame(poly::span<const PreparedGpuChunkView> chunks)
+/**
+ * Checks that the frames of @p chunks come in increasing frame index, so the
+ * chunks of each frame are adjacent.
+ */
+ZL_Report checkFrameOrder(poly::span<const PreparedGpuChunkView> chunks)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    for (const PreparedGpuChunkView& chunk : chunks) {
-        ZL_ERR_IF_NE(
-                chunk.frameIndex,
-                chunks.front().frameIndex,
-                temporaryLibraryLimitation,
-                "planDecode: a plan holds the chunks of one frame");
+    for (size_t c = 1; c < chunks.size(); ++c) {
+        ZL_ERR_IF_LT(
+                chunks[c].frameIndex,
+                chunks[c - 1].frameIndex,
+                parameter_invalid,
+                "planDecode: frames must come in increasing frame index");
     }
     return ZL_returnSuccess();
 }
 
+/// Groups the planned chunks of @p plan into frames by their frame index.
+void planFrames(DecodePlan& plan, poly::span<const PreparedGpuChunkView> chunks)
+{
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        if (!plan.frames.empty()
+            && plan.frames.back().frameIndex == chunks[c].frameIndex) {
+            ++plan.frames.back().chunks.count;
+            continue;
+        }
+        const size_t firstFinalOutput = plan.numFinalOutputs();
+        plan.frames.push_back(
+                { .chunks           = { .begin = c, .count = 1 },
+                  .firstFinalOutput = firstFinalOutput,
+                  .frameIndex       = chunks[c].frameIndex });
+    }
+}
+
 /**
- * Checks every final output against the frame header, as core does when it
- * appends each chunk's output.
+ * Checks every final output of @p frame against its frame header, as core
+ * does when it appends each chunk's output.
  *
- * Every chunk must have the same number of final outputs. Each chunk's
- * contribution must have the frame's output type and the same element width
- * as the first chunk's, a numeric output must have a width that core accepts,
- * and the contributions must add up to the frame's declared size. @p plan
- * holds at least one chunk.
+ * Every chunk of the frame must have the same number of final outputs. Each
+ * chunk's contribution must have the frame's output type and the same element
+ * width as the first chunk's, a numeric output must have a width that core
+ * accepts, and the contributions must add up to the frame's declared size.
  */
 ZL_Report checkFinalOutputsAgainstFrame(
         const DecodePlan& plan,
+        const PlannedFrame& frame,
         const ZL_FrameInfo* frameInfo)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    for (size_t outputIndex = 0; outputIndex < plan.chunks.at(0).numOutputs;
-         ++outputIndex) {
+    const size_t first      = frame.chunks.begin;
+    const size_t numOutputs = plan.numFinalOutputsOf(first);
+    for (size_t outputIndex = 0; outputIndex < numOutputs; ++outputIndex) {
         const int outputId = static_cast<int>(outputIndex);
         ZL_TRY_LET_CONST(
                 size_t,
@@ -717,7 +738,7 @@ ZL_Report checkFinalOutputsAgainstFrame(
                 declaredSize,
                 ZL_FrameInfo_getDecompressedSize(frameInfo, outputId));
         const size_t eltWidth =
-                plan.streams.at(plan.finalOutputOf(0, outputIndex))
+                plan.streams.at(plan.finalOutputOf(first, outputIndex))
                         .shape.eltWidth;
         // Core accepts only these widths for numeric streams.
         ZL_ERR_IF(
@@ -726,11 +747,11 @@ ZL_Report checkFinalOutputsAgainstFrame(
                 streamParameter_invalid,
                 "Numeric must be width 1, 2, 4, or 8");
         size_t totalSize = 0;
-        for (size_t chunkIndex = 0; chunkIndex < plan.chunks.size();
+        for (size_t chunkIndex = first; chunkIndex < first + frame.chunks.count;
              ++chunkIndex) {
             ZL_ERR_IF_NE(
                     plan.chunks.at(chunkIndex).numOutputs,
-                    plan.chunks.at(0).numOutputs,
+                    numOutputs,
                     corruption,
                     "Chunks disagree on the number of final outputs");
             const PlannedStream& output = plan.streams.at(
@@ -776,9 +797,9 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
     // The frame checks run without a context, and their reports are returned
     // unchanged. Forwarding them would move their messages into the context,
     // which Result<T> drops.
-    const ZL_Report oneFrame = checkOneFrame(chunks);
-    if (ZL_isError(oneFrame)) {
-        return oneFrame;
+    const ZL_Report frameOrder = checkFrameOrder(chunks);
+    if (ZL_isError(frameOrder)) {
+        return frameOrder;
     }
     try {
         DecodePlan result;
@@ -788,14 +809,18 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
             ChunkPlanner planner{ chunkIndex, chunks[chunkIndex], result };
             ZL_ERR_IF_ERR(planner.planChunk());
         }
-        const DFH_Struct* const header = DCtx_getFrameHeader(dctx);
-        if (header == nullptr) {
-            ZL_ERR(logicError);
-        }
-        const ZL_Report frameCheck =
-                checkFinalOutputsAgainstFrame(result, header->frameinfo);
-        if (ZL_isError(frameCheck)) {
-            return frameCheck;
+        planFrames(result, chunks);
+        for (const PlannedFrame& frame : result.frames) {
+            const DFH_Struct* const header =
+                    DCtx_getFrameHeader(chunks[frame.chunks.begin].dctx);
+            if (header == nullptr) {
+                ZL_ERR(logicError);
+            }
+            const ZL_Report frameCheck = checkFinalOutputsAgainstFrame(
+                    result, frame, header->frameinfo);
+            if (ZL_isError(frameCheck)) {
+                return frameCheck;
+            }
         }
         return result;
     } catch (const std::bad_alloc&) {

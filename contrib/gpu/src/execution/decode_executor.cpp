@@ -25,11 +25,6 @@ Result<PlannedDecode> planExecution(
     Result<DecodePlan> plan = planDecode(chunks);
     ZL_ERR_IF_ERR(plan.report());
     decode.plan = std::move(plan).value();
-    ZL_ERR_IF_NE(
-            decode.plan.chunks.at(0).numOutputs,
-            1,
-            temporaryLibraryLimitation,
-            "GPU decoding supports frames with one output only");
 
     Result<WorkSchedule> schedule = buildDecodeWorkSchedule(decode.plan);
     ZL_ERR_IF_ERR(schedule.report());
@@ -61,13 +56,14 @@ Result<PlannedDecode> planExecution(
     Result<AllocationLayout> layout =
             buildMonotonicAllocationLayout(decode.requirements);
     ZL_ERR_IF_ERR(layout.report());
-    decode.layout           = std::move(layout).value();
-    decode.decompressedSize = outputSizeOf(decode.layout);
+    decode.layout = std::move(layout).value();
+    decode.outputSizes =
+            outputSizesOf(decode.layout, decode.plan.numFinalOutputs());
     return decode;
 }
 
-/// Enqueues @p batch on @p stream.
-ZL_Report enqueueBatch(const Stream& stream, const BoundBatch& batch)
+/// Launches @p batch on @p stream.
+ZL_Report launchBatch(const Stream& stream, const BoundBatch& batch)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because that
@@ -80,12 +76,12 @@ ZL_Report enqueueBatch(const Stream& stream, const BoundBatch& batch)
 }
 
 /**
- * Enqueues batches @p first to @p end - 1, which belong to one wave, each on
+ * Launches batches @p first to @p end - 1, which belong to one wave, each on
  * its own branch of @p stream, and joins the branches. It joins even after a
  * batch fails or throws, so no branch work outlives the frees that follow on
  * @p stream.
  */
-ZL_Report enqueueWave(
+ZL_Report launchWave(
         const Stream& stream,
         const BoundDecode& bound,
         size_t first,
@@ -97,7 +93,7 @@ ZL_Report enqueueWave(
     ZL_Report result = ZL_returnSuccess();
     try {
         for (size_t b = first; b < end && !ZL_isError(result); ++b) {
-            result = enqueueBatch(branches.at(b - first), bound.batches.at(b));
+            result = launchBatch(branches.at(b - first), bound.batches.at(b));
         }
     } catch (...) {
         // The caller frees the workspace while this exception unwinds.
@@ -110,25 +106,27 @@ ZL_Report enqueueWave(
     return ZL_returnSuccess();
 }
 
-ZL_Report enqueue(
+ZL_Report launch(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        void* dst_d,
-        size_t dstCapacity)
+        poly::span<const poly::span<std::byte>> outputs)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NE(
             chunks_d.size(),
             decode.plan.chunks.size(),
             parameter_invalid,
-            "enqueueDecode needs one address for each planned chunk");
+            "launchDecode needs one address for each planned chunk");
+    ZL_ERR_IF_NE(
+            outputs.size(),
+            decode.plan.numFinalOutputs(),
+            parameter_invalid,
+            "The decode needs one buffer per final output");
     // The resources free the workspace in stream order, after every use
     // enqueued below, including on an error path.
     Result<DecodeResources> created = DecodeResources::create(
-            stream,
-            decode.layout,
-            { .output_d = dst_d, .outputCapacity = dstCapacity });
+            stream, decode.layout, { .outputs = outputs });
     ZL_ERR_IF_ERR(created.report());
     const DecodeResources resources = std::move(created).value();
 
@@ -146,14 +144,14 @@ ZL_Report enqueue(
     // branch of the stream when the wave has several.
     for (const IndexRange wave : decode.waves) {
         if (wave.count == 1) {
-            ZL_ERR_IF_ERR(enqueueBatch(stream, bound.batches.at(wave.begin)));
+            ZL_ERR_IF_ERR(launchBatch(stream, bound.batches.at(wave.begin)));
         } else {
-            ZL_ERR_IF_ERR(enqueueWave(
+            ZL_ERR_IF_ERR(launchWave(
                     stream, bound, wave.begin, wave.begin + wave.count));
         }
     }
     ZL_ERR_IF_ERR(stream.copyDeviceToDevice(bound.terminalCopies));
-    return ZL_returnValue(decode.decompressedSize);
+    return ZL_returnValue(decode.decompressedSize());
 }
 
 } // namespace
@@ -170,16 +168,15 @@ Result<PlannedDecode> planDecodeExecution(
     }
 }
 
-ZL_Report enqueueDecode(
+ZL_Report launchDecode(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        void* dst_d,
-        size_t dstCapacity)
+        poly::span<const poly::span<std::byte>> outputs)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return enqueue(stream, decode, chunks_d, dst_d, dstCapacity);
+        return launch(stream, decode, chunks_d, outputs);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }

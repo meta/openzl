@@ -35,8 +35,7 @@ class StagedHostFrame {
         return views_;
     }
 
-    /// The frame's bytes, which @c chunks_d point into. The views point into
-    /// the host copy that `parseDeviceFrame` makes.
+    /// The frame's bytes, which the views and @c chunks_d point into.
     poly::span<const std::byte> frame() const
     {
         return { reinterpret_cast<const std::byte*>(frame_.data()),
@@ -44,7 +43,7 @@ class StagedHostFrame {
     }
 
     /// The address of each chunk, in the order of @c views, as
-    /// `enqueueDecode` takes them.
+    /// `launchDecode` takes them.
     poly::span<const void* const> chunks_d() const
     {
         return chunks_d_;

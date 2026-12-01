@@ -126,6 +126,33 @@ TEST(MonotonicLayoutTest, GivesEachFinalOutputItsOwnDestinationArena)
             }));
 }
 
+TEST(MonotonicLayoutTest, AddsArenasInTheOrderOfTheirFirstRequirement)
+{
+    const AllocationLayout layout = layoutOf(
+            {
+                    destination(1, StreamRegion::Data, 4),
+                    workspace(8, 8),
+                    destination(0, StreamRegion::Data, 2),
+                    destination(1, StreamRegion::Data, 6),
+            });
+
+    EXPECT_EQ(
+            layout.arenas,
+            (std::vector<AllocationArena>{
+                    destinationArena(1, StreamRegion::Data, 10),
+                    workspaceArena(8, 256),
+                    destinationArena(0, StreamRegion::Data, 2),
+            }));
+    EXPECT_EQ(
+            layout.placements,
+            (std::vector<AllocationPlacement>{
+                    { .arenaIndex = 0, .offset = 0 },
+                    { .arenaIndex = 1, .offset = 0 },
+                    { .arenaIndex = 2, .offset = 0 },
+                    { .arenaIndex = 0, .offset = 4 },
+            }));
+}
+
 TEST(MonotonicLayoutTest, GivesStringLengthsTheirOwnDestinationArena)
 {
     StorageRequirement lengths0 =

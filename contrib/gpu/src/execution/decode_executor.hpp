@@ -21,7 +21,7 @@ namespace openzl::gpu {
  * Everything a decode needs before it has device addresses.
  *
  * It holds no device address and reads no device memory, so a caller can keep
- * it and enqueue it more than once, on any copy of the chunks it was planned
+ * it and launch it more than once, on any copy of the chunks it was planned
  * from. The codec headers in @c info point into those chunks' staged transform
  * headers, which must stay valid, as must the device it was planned for.
  */
@@ -37,8 +37,19 @@ struct PlannedDecode {
     /// Stream regions, then the scratch of each batch.
     ExecutionRequirements requirements;
     AllocationLayout layout;
-    /// Bytes that the decode writes to the caller's output.
-    size_t decompressedSize = 0;
+    /// Bytes that the decode writes to each final output, in final-output
+    /// order.
+    std::vector<size_t> outputSizes;
+
+    /// Bytes that the decode writes to every final output together.
+    size_t decompressedSize() const
+    {
+        size_t total = 0;
+        for (const size_t size : outputSizes) {
+            total += size;
+        }
+        return total;
+    }
 };
 
 /**
@@ -49,22 +60,21 @@ struct PlannedDecode {
  * needs. Allocates no device memory.
  *
  * @param device The device that will decode. It must outlive the result.
- * @param chunks Prepared chunks of one frame, as @c planDecode takes them.
- * @returns The planned decode; @c temporaryLibraryLimitation if the frame has
- * more than one output, because the caller provides one output buffer, or if no
- * kernel on @p device accepts a codec run; @c allocation if a host allocation
- * fails; or the first error of planning, scheduling, binding, storage, or
- * layout.
+ * @param chunks Prepared chunks of one or more frames, as @c planDecode takes
+ * them.
+ * @returns The planned decode; @c temporaryLibraryLimitation if no kernel on
+ * @p device accepts a codec run; @c allocation if a host allocation fails; or
+ * the first error of planning, scheduling, binding, storage, or layout.
  */
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,
         poly::span<const PreparedGpuChunkView> chunks);
 
 /**
- * Enqueues @p decode on @p stream and returns without waiting for the device.
+ * Launches @p decode on @p stream and returns without waiting for the device.
  *
  * Allocates the workspace on the device of @p stream and binds every codec
- * run and batch scratch to an address (binding, part 2). It then enqueues the
+ * run and batch scratch to an address (binding, part 2). It then launches the
  * batches in wave order, and last the copies of final outputs that the frame
  * stores or that refer to another stream. The batches of one wave are
  * independent: when a wave has several, each runs on its own branch of
@@ -74,20 +84,21 @@ Result<PlannedDecode> planDecodeExecution(
  * @param stream A stream of the device that @p decode was planned for.
  * @param chunks_d The device address of each chunk that @p decode was planned
  * from, in plan order. The bytes must be the same as when it was planned, but
- * they can be at other addresses, such as a second copy of the frame. They
- * must stay valid until the enqueued work completes.
- * @param dst_d Device buffer for the decompressed output.
- * @returns The decompressed size; @c parameter_invalid if @p chunks_d has the
- * wrong number of chunks or @p dst_d is not aligned as core requires for the
- * output, or @c dstCapacity_tooSmall, before anything is enqueued; or a device
- * error, after which earlier work may still be running, so the caller must
- * synchronize @p stream before it frees @p dst_d.
+ * they can be at other addresses, such as second copies of the frames. They
+ * must stay valid until the decode completes.
+ * @param outputs One device buffer for each final output, in final-output
+ * order.
+ * @returns The decompressed size of every output together; before anything is
+ * launched, @c dstCapacity_tooSmall, or @c parameter_invalid if @p chunks_d
+ * has the wrong number of chunks, if @p outputs does not hold one buffer per
+ * final output, or if a buffer is not aligned as core requires for its output;
+ * or a device error, after which earlier work may still be running, so the
+ * caller must synchronize @p stream before it frees the buffers.
  */
-ZL_Report enqueueDecode(
+ZL_Report launchDecode(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        void* dst_d,
-        size_t dstCapacity);
+        poly::span<const poly::span<std::byte>> outputs);
 
 } // namespace openzl::gpu

@@ -27,37 +27,19 @@ extern "C" {
 ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
 
 /**
- * Decompresses one OpenZL frame that is in CUDA device memory.
- *
- * This is the CUDA analogue of core `ZL_decompress`: the same as
- * `ZL_GPU_DCtx_decompress` with a new context and a device from
- * `ZL_GPU_Device_createCuda`. The decode runs on the CUDA device that is
- * current on the calling thread.
- *
- * @param stream CUDA stream of the current device, or NULL for the default
- * stream.
- */
-ZL_Report ZL_CUDA_decompress(
-        void* dst_d,
-        size_t dstCapacity,
-        const void* src_d,
-        size_t srcSize,
-        cudaStream_t stream);
-
-/**
- * Decompresses @p numFrames frames: the same as
- * `ZL_GPU_DCtx_decompressFrames` with a new context and a device from
- * `ZL_GPU_Device_createCuda`. Each frame can be in CUDA device memory, in host
- * memory, or in both. The decode runs on the current device, is enqueued on
- * @p stream, and may still run when this function returns, as for
- * `ZL_CUDA_decompress`.
+ * Decompresses @p numFrames OpenZL frames with one plan. This is the CUDA
+ * analogue of core `ZL_decompress`: the same as `ZL_GPU_DCtx_decompress` with
+ * a new context and a device from `ZL_GPU_Device_createCuda`. Each frame can
+ * be in CUDA device memory, in host memory, or in both. The decode runs on the
+ * CUDA device that is current on the calling thread, is enqueued on @p stream,
+ * and may still run when this function returns.
  *
  * @param stream CUDA stream of the current device, or NULL for the default
  * stream.
  * @returns The decompressed size of every frame together, or an error, as
- * `ZL_GPU_DCtx_decompressFrames` returns them.
+ * `ZL_GPU_DCtx_decompress` returns them.
  */
-ZL_Report ZL_CUDA_decompressFrames(
+ZL_Report ZL_CUDA_decompress(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
