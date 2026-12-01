@@ -25,6 +25,12 @@ struct DeviceToDeviceCopy {
     size_t size;
 };
 
+/** One host-to-device copy of @c src_h.size() bytes to @c dst_d. */
+struct HostToDeviceCopy {
+    std::byte* dst_d;
+    poly::span<const std::byte> src_h;
+};
+
 class Device;
 
 /**
@@ -120,6 +126,21 @@ class Stream {
      */
     ZL_Report copyDeviceToDevice(
             poly::span<const DeviceToDeviceCopy> copies) const;
+
+    /**
+     * Enqueues every copy and does not wait for them. A runtime can still wait
+     * for earlier work on this stream while it stages a copy from pageable
+     * host memory.
+     *
+     * Empty copies are skipped. Each source must stay valid until its copy
+     * completes, such as when the work on this stream completes. A runtime can
+     * finish a copy from pageable host memory before it returns.
+     *
+     * @returns Success, @c parameter_invalid if a non-empty copy has a null
+     * address, or an error if the runtime fails, after which earlier copies
+     * may still be running.
+     */
+    ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy> copies) const;
 
     /**
      * Sets @p branches to @p count streams of this device, whose work starts
@@ -240,6 +261,9 @@ class Device {
     virtual void doDeallocate(void* ptr_d, void* native) noexcept         = 0;
     virtual ZL_Report doCopyDeviceToDevice(
             poly::span<const DeviceToDeviceCopy> copies,
+            void* native) = 0;
+    virtual ZL_Report doCopyHostToDevice(
+            poly::span<const HostToDeviceCopy> copies,
             void* native) = 0;
 
     // Concurrent streams. The default has none: every branch is the parent's

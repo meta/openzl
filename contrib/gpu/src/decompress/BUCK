@@ -56,6 +56,25 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Decodes a frame on the GPU and copies the output back, for end-to-end tests.
+cpp_library(
+    # @autodeps-skip
+    name = "decompress_on_gpu",
+    srcs = ["tests/decompress_on_gpu.cpp"],
+    headers = relative_headers(["tests/decompress_on_gpu.h"]),
+    header_namespace = "",
+    deps = [
+        "../common:cuda_error",
+        "../common:cuda_raii",
+        ":decompress_cuda",
+    ],
+    exported_deps = [
+        "../../../..:zstronglib",
+        ":decompress",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 cpp_unittest(
     # @autodeps-skip
     name = "gpu_decompress_test",
@@ -155,10 +174,10 @@ cpp_unittest(
     deps = [
         "../../testkit:testkit",
         "../codecs/float_deconstruct:bf16_test_frames",
-        "../common:cuda_error",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
         ":decompress_cuda",
+        ":decompress_on_gpu",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
