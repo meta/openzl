@@ -101,6 +101,36 @@ struct PreparedGPUChunk {
 };
 
 /**
+ * Core decompression contexts (@c openzl::DCtx, not the GPU context
+ * @c gpu::DCtx) that planning reuses from one decompression to the next. A
+ * new context allocates and touches fresh memory, which costs more than
+ * planning a small chunk. Core clears a context's chunk state at the start of
+ * each chunk, so a context can serve any chunk of any frame.
+ *
+ * The pool keeps every context that it takes back, so it holds as many
+ * contexts as the largest batch so far.
+ */
+class DCtxPool {
+   public:
+    /// A context that the pool holds (with its parameters and operation errors
+    /// reset), or a new one if it holds none.
+    openzl::DCtx take();
+
+    /// Takes back the context of each of @p chunks, which must not be used
+    /// after this call.
+    void giveBack(poly::span<PreparedGPUChunk> chunks);
+
+    /// The number of contexts that the pool holds.
+    size_t size() const noexcept
+    {
+        return dctxs_.size();
+    }
+
+   private:
+    std::vector<openzl::DCtx> dctxs_;
+};
+
+/**
  * Reads the frame, formal chunk, and transform headers from the host ranges of
  * @p frames, and prepares one DCTX per chunk. Also reads the first and last
  * bytes of each stored stream that a codec planner reads, such as zstd's frame
@@ -109,6 +139,7 @@ struct PreparedGPUChunk {
  * Each DCTX parses its chunk in the host range that holds it, so its stored
  * streams point into that range. The plan records them as offsets.
  *
+ * @param pool Gives the DCTX of each chunk, and takes them back on an error.
  * @returns One prepared chunk per entry of @c frames.chunks, in the same
  * order, or an error. @c parameter_invalid if a frame has no host range, if a
  * host range has no address or is out of order or outside its frame, if a
@@ -117,7 +148,8 @@ struct PreparedGPUChunk {
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
-        const ParsedFrames& frames);
+        const ParsedFrames& frames,
+        DCtxPool& pool);
 
 /// The planner's view of @p chunk, valid while @p chunk is alive and unchanged.
 PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
@@ -153,9 +185,10 @@ ZL_Report parseFrames(
  * Decompresses the chunks of every frame of @p frames on @p stream with one
  * plan. Frame i decodes into @c dsts_d[i].
  *
- * It plans first, from host memory only. It then copies each frame without a
- * device copy to device memory that it allocates in the order of @p stream,
- * and launches the decode.
+ * It plans first, from host memory only, with the DCTX of each chunk from
+ * @p pool. It then copies each frame without a device copy to device memory
+ * that it allocates in the order of @p stream, and launches the decode. The
+ * contexts go back to @p pool, also after an error.
  *
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, or
@@ -173,14 +206,16 @@ ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
-        const ParsedFrames& frames);
+        const ParsedFrames& frames,
+        DCtxPool& pool);
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
  *
  * The context decodes on the device that the caller attaches. Unlike
  * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
- * allocation failure still throws, as @c decompress documents.
+ * allocation failure still throws, as @c decompress documents. It keeps core
+ * contexts from one call to the next.
  *
  * Several contexts can reference one device at the same time on different
  * threads. Do not call one context from two threads at the same time.
@@ -216,6 +251,7 @@ class DCtx {
 
    private:
     Device* device_ = nullptr;
+    DCtxPool dctxPool_;
 };
 
 } // namespace openzl::gpu

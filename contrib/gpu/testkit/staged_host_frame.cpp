@@ -19,8 +19,9 @@ StagedHostFrame::StagedHostFrame(std::string frame)
                 appendHostFrame(device_->defaultStream(), frame_h, parsed_))) {
         throw std::runtime_error("cannot parse the frame");
     }
+    DCtxPool pool;
     Result<std::vector<PreparedGPUChunk>> prepared =
-            prepareChunksForPlanning(parsed_);
+            prepareChunksForPlanning(parsed_, pool);
     if (prepared.isError()) {
         throw std::runtime_error("cannot prepare chunks for planning");
     }
