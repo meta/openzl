@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
@@ -39,6 +40,50 @@ gpu::Stream hostStream()
 {
     return hostDevice().defaultStream();
 }
+
+/// A device over host memory that counts its allocations and uploads.
+class CountingDevice final : public gpu::Device {
+   public:
+    CountingDevice() : gpu::Device(gpu::DecodeKernelTable{}) {}
+
+    size_t allocations = 0;
+    size_t uploads     = 0;
+
+   protected:
+    ZL_Report doCopyToHostAndSynchronize(
+            poly::span<const gpu::DeviceToHostCopy>,
+            void*) override
+    {
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doAllocate(size_t size, size_t, void*, void*& ptr_d) override
+    {
+        ++allocations;
+        ptr_d = std::malloc(size);
+        return ZL_returnSuccess();
+    }
+
+    void doDeallocate(void* ptr_d, void*) noexcept override
+    {
+        std::free(ptr_d);
+    }
+
+    ZL_Report doCopyDeviceToDevice(
+            poly::span<const gpu::DeviceToDeviceCopy>,
+            void*) override
+    {
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doCopyHostToDevice(
+            poly::span<const gpu::HostToDeviceCopy> copies,
+            void*) override
+    {
+        uploads += copies.size();
+        return ZL_returnSuccess();
+    }
+};
 
 std::string makeTwoChunkFrameWithMultiCodecChunk()
 {
@@ -272,11 +317,9 @@ TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
+    const std::byte sentinel{};
     ZL_Report const result = dctx.decompressSerial(
-            {},
-            { static_cast<const std::byte*>(nullptr),
-              std::numeric_limits<size_t>::max() },
-            nullptr);
+            {}, { &sentinel, std::numeric_limits<size_t>::max() }, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
 }
@@ -385,6 +428,152 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(ZL_validResult(result), values.size());
     EXPECT_EQ(decoded, values);
+}
+
+/// A frame that stores @p values without a codec, so the host device can
+/// decode it.
+std::string makeStoredFrame(const std::string& values)
+{
+    Compressor compressor;
+    return gpu::testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(values.data(), values.size()));
+}
+
+std::string patternOf(size_t size, size_t multiplier)
+{
+    std::string values(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+        values[i] = static_cast<char>(i * multiplier);
+    }
+    return values;
+}
+
+TEST(GPUDecompressTest, DCtxDecodesAFrameThatHasOnlyAHostCopy)
+{
+    // This fails if a frame without a device copy is not copied to the device
+    // that decodes it.
+    const std::string values = patternOf(70000, 7);
+    const std::string frame  = makeStoredFrame(values);
+    std::string decoded(values.size(), '\0');
+    poly::span<std::byte> dst_d{ reinterpret_cast<std::byte*>(decoded.data()),
+                                 decoded.size() };
+    const ZL_GPU_Frame source{
+        .src_d   = nullptr,
+        .src_h   = frame.data(),
+        .srcSize = frame.size(),
+    };
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+    size_t dstSize = 0;
+
+    ZL_Report const result = dctx.decompressFrames(
+            { &dst_d, 1 }, { &dstSize, 1 }, { &source, 1 }, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(dstSize, values.size());
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
+{
+    // The device copy has a zeroed header and another payload. So planning
+    // fails unless it reads the host copy, and the output shows which copy the
+    // decode read.
+    const std::string values  = patternOf(70000, 7);
+    const std::string changed = patternOf(70000, 11);
+    const std::string frame   = makeStoredFrame(values);
+    const size_t payload      = frame.find(values);
+    ASSERT_NE(payload, std::string::npos);
+    std::string deviceCopy(frame.size(), '\0');
+    deviceCopy.replace(payload, changed.size(), changed);
+    std::string decoded(values.size(), '\0');
+    poly::span<std::byte> dst_d{ reinterpret_cast<std::byte*>(decoded.data()),
+                                 decoded.size() };
+    const ZL_GPU_Frame source{
+        .src_d   = deviceCopy.data(),
+        .src_h   = frame.data(),
+        .srcSize = frame.size(),
+    };
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result =
+            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(decoded, changed);
+}
+
+TEST(GPUDecompressTest, DCtxRejectsACorruptHostFrameBeforeAnyUpload)
+{
+    // An upload can still read the host copy after the call returns, so a
+    // corrupt frame must fail before one starts.
+    const std::string frame(64, '\0');
+    const ZL_GPU_Frame source{
+        .src_d   = nullptr,
+        .src_h   = frame.data(),
+        .srcSize = frame.size(),
+    };
+    poly::span<std::byte> dst_d{};
+    CountingDevice device;
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    ZL_Report const result =
+            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+
+    EXPECT_TRUE(ZL_isError(result));
+    EXPECT_EQ(device.allocations, 0u);
+    EXPECT_EQ(device.uploads, 0u);
+}
+
+TEST(GPUDecompressTest, DCtxRejectsAFrameWithoutACopy)
+{
+    // This fails if a frame with neither copy reaches staging.
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = nullptr,
+                               .srcSize = 8 };
+    poly::span<std::byte> dst_d{};
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result =
+            dctx.decompressFrames({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(GPUDecompressTest, DCtxRejectsSeveralFramesUntilThePlannerCombinesThem)
+{
+    // This fails if two frames reach a planner that would mix their outputs.
+    const std::string frame = makeStoredFrame(patternOf(100, 3));
+    const ZL_GPU_Frame source{
+        .src_d   = frame.data(),
+        .src_h   = nullptr,
+        .srcSize = frame.size(),
+    };
+    const ZL_GPU_Frame sources[] = { source, source };
+    std::string first(100, '\0');
+    std::string second(100, '\0');
+    void* const dsts_d[]         = { first.data(), second.data() };
+    const size_t dstCapacities[] = { first.size(), second.size() };
+    ZL_GPU_DCtx* const dctx      = ZL_GPU_DCtx_create();
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
+    ZL_GPU_DCtx_refDevice(dctx, &device);
+
+    ZL_Report const result = ZL_GPU_DCtx_decompressFrames(
+            dctx, dsts_d, dstCapacities, nullptr, sources, 2, nullptr);
+    ZL_Report const empty = ZL_GPU_DCtx_decompressFrames(
+            dctx, dsts_d, dstCapacities, nullptr, sources, 0, nullptr);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
+    EXPECT_EQ(ZL_errorCode(empty), ZL_ErrorCode_parameter_invalid);
+    ZL_GPU_DCtx_free(dctx);
 }
 
 TEST(GPUDecompressTest, DCtxWithoutADeviceRejectsTheFrame)
