@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include "contrib/gpu/src/common/result.hpp"
@@ -45,7 +46,7 @@ struct GPUChunk {
 /** One device chunk prepared for GPU decode planning. */
 struct PreparedGPUChunk {
     GPUChunk chunk;
-    DCtx dctx;
+    openzl::DCtx dctx;
     /// Concatenated private transform headers copied from the device chunk.
     std::vector<std::byte> transformHeaders_h;
 };
@@ -138,4 +139,50 @@ ZL_Report decompressChunks(
         poly::span<const GPUFrameHeaderForChunks> frameHeaders,
         poly::span<const GPUChunk> chunks);
 
+/**
+ * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
+ *
+ * The context decodes on the device that the caller attaches. Unlike
+ * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
+ * allocation failure still throws, as @c decompressSerial documents.
+ *
+ * Several contexts can reference one device at the same time on different
+ * threads. Do not call one context from two threads at the same time.
+ */
+class DCtx {
+   public:
+    DCtx()                       = default;
+    DCtx(const DCtx&)            = delete;
+    DCtx(DCtx&&)                 = default;
+    DCtx& operator=(const DCtx&) = delete;
+    DCtx& operator=(DCtx&&)      = default;
+    ~DCtx()                      = default;
+
+    /// The device is referenced, not owned. It must outlive this context.
+    void refDevice(Device& device)
+    {
+        device_ = &device;
+    }
+
+    /**
+     * Same as @c ZL_GPU_DCtx_decompress.
+     * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+     */
+    ZL_Report decompressSerial(
+            poly::span<std::byte> dst_d,
+            poly::span<const std::byte> src_d,
+            void* stream);
+
+   private:
+    Device* device_ = nullptr;
+};
+
 } // namespace openzl::gpu
+
+struct ZL_GPU_Device_s {
+    std::unique_ptr<openzl::gpu::Device> device;
+};
+
+struct ZL_GPU_DCtx_s {
+    openzl::gpu::DCtx dctx;
+};
