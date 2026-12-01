@@ -290,6 +290,21 @@ TEST(CudaDeviceTest, AllocatesNothingForZeroBytes)
     stream.deallocate(ptr_d);
 }
 
+TEST(CudaDeviceTest, ReportsAFailedAllocationAndLeavesNoCudaError)
+{
+    // The device cannot hold this many bytes. The report carries the failure,
+    // so the runtime's last error must stay clear.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    const Stream stream = device->defaultStream();
+    void* ptr_d         = nullptr;
+
+    const ZL_Report result = stream.allocate(size_t{ 1 } << 60, 1, ptr_d);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_allocation);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
 TEST(CudaDeviceTest, WrapsAStreamOfTheCurrentDevice)
 {
     // This fails if the device rejects a stream that belongs to the current

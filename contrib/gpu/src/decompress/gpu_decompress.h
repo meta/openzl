@@ -74,7 +74,7 @@ void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
  * @param stream Native stream of the device's runtime, such as a
  * `cudaStream_t`, or NULL for the runtime's default stream.
  * @returns A `ZL_Report`: the decompressed size on success, or an error. A
- * context without a device returns `parameter_invalid`.
+ * context without a device, or a NULL @p src_d, returns `parameter_invalid`.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,
@@ -82,6 +82,57 @@ ZL_Report ZL_GPU_DCtx_decompress(
         size_t dstCapacity,
         const void* src_d,
         size_t srcSize,
+        void* stream);
+
+/**
+ * One compressed frame, in device memory, in host memory, or in both.
+ *
+ * At least one copy must be non-NULL, and two copies must hold the same bytes.
+ * The decoder plans from the host copy when there is one, so it reads nothing
+ * back from the device. It decodes from the device copy. Without one, it
+ * copies the host copy to device memory that it allocates in the order of the
+ * stream.
+ */
+typedef struct {
+    /// Device copy of the frame, or NULL.
+    const void* src_d;
+    /// Host copy of the frame, pageable or pinned, or NULL.
+    const void* src_h;
+    /// Size of the frame, in bytes.
+    size_t srcSize;
+} ZL_GPU_Frame;
+
+/**
+ * Decompresses @p numFrames frames on the device that @p dctx references.
+ * Frame i decodes into @p dsts_d[i], which holds @p dstCapacities[i] bytes.
+ * The arrays are in host memory, and the output buffers are in device memory.
+ * The decode is enqueued on @p stream, as for `ZL_GPU_DCtx_decompress`.
+ *
+ * Every copy of every frame must stay valid and unchanged until the work on
+ * @p stream completes, also after an error. A frame whose header or chunk list
+ * is not valid fails before an upload starts.
+ *
+ * The planner cannot combine frames yet, so more than one frame returns
+ * `temporaryLibraryLimitation`. Each frame has the limits of
+ * `ZL_GPU_DCtx_decompress`.
+ *
+ * @param dstSizes Receives the decompressed size of each frame on success, or
+ * NULL.
+ * @returns The decompressed size of every frame together, or the first error.
+ * It returns `parameter_invalid` if @p numFrames is 0, if @p dsts_d,
+ * @p dstCapacities, or @p frames is NULL, or if a frame has no copy. A frame
+ * without a device copy needs @c srcSize bytes of device memory in the order
+ * of @p stream. If the runtime cannot allocate them, the result is
+ * `allocation`, or `temporaryLibraryLimitation` if the runtime cannot allocate
+ * at all.
+ */
+ZL_Report ZL_GPU_DCtx_decompressFrames(
+        ZL_GPU_DCtx* dctx,
+        void* const* dsts_d,
+        const size_t* dstCapacities,
+        size_t* dstSizes,
+        const ZL_GPU_Frame* frames,
+        size_t numFrames,
         void* stream);
 
 #ifdef __cplusplus

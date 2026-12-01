@@ -50,6 +50,12 @@ class CountingDevice final : public Device {
     {
         return ZL_returnSuccess();
     }
+
+    ZL_Report doCopyHostToDevice(poly::span<const HostToDeviceCopy>, void*)
+            override
+    {
+        return ZL_returnSuccess();
+    }
 };
 
 /// One output arena of 8 bytes and two workspace arenas, with a requirement in

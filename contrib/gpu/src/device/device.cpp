@@ -64,6 +64,20 @@ ZL_Report Stream::copyDeviceToDevice(
     return device().doCopyDeviceToDevice(copies, native_);
 }
 
+ZL_Report Stream::copyHostToDevice(
+        poly::span<const HostToDeviceCopy> copies) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    for (const HostToDeviceCopy& copy : copies) {
+        if (copy.src_h.empty()) {
+            continue;
+        }
+        ZL_ERR_IF_NULL(copy.dst_d, parameter_invalid);
+        ZL_ERR_IF_NULL(copy.src_h.data(), parameter_invalid);
+    }
+    return device().doCopyHostToDevice(copies, native_);
+}
+
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
