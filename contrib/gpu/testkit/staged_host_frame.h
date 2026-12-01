@@ -35,6 +35,20 @@ class StagedHostFrame {
         return views_;
     }
 
+    /// The frame's bytes, which the chunks point into.
+    poly::span<const std::byte> frame() const
+    {
+        return { reinterpret_cast<const std::byte*>(frame_.data()),
+                 frame_.size() };
+    }
+
+    /// The address of each chunk, in the order of @c views, as
+    /// `enqueueDecode` takes them.
+    poly::span<const void* const> chunks_d() const
+    {
+        return chunks_d_;
+    }
+
    private:
     std::string frame_;
     std::unique_ptr<Device> device_;
@@ -42,6 +56,7 @@ class StagedHostFrame {
     std::vector<GPUFrameHeaderForChunks> frameHeaders_;
     std::vector<PreparedGPUChunk> prepared_;
     std::vector<PreparedGpuChunkView> views_;
+    std::vector<const void*> chunks_d_;
 };
 
 } // namespace openzl::gpu::testkit

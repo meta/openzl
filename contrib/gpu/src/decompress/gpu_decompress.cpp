@@ -336,6 +336,7 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk)
 {
     return {
         .dctx                  = chunk.dctx.get(),
+        .chunkStart            = chunk.chunk.chunk_d,
         .transformHeaders_h    = chunk.transformHeaders_h,
         .frameIndex            = chunk.chunk.frameHeaderIdx,
         .streamPlanningBytes_h = chunk.streamPlanningBytes_h,
@@ -358,16 +359,18 @@ ZL_Report decompressChunks(
     std::vector<PreparedGPUChunk> preparedChunks =
             std::move(prepareResult).value();
     std::vector<PreparedGpuChunkView> chunkViews;
+    std::vector<const void*> chunks_d;
     chunkViews.reserve(preparedChunks.size());
+    chunks_d.reserve(preparedChunks.size());
     for (PreparedGPUChunk& prepared : preparedChunks) {
         chunkViews.push_back(viewOf(prepared));
+        chunks_d.push_back(prepared.chunk.chunk_d);
     }
     Result<PlannedDecode> const decode =
             planDecodeExecution(stream.device(), chunkViews);
     ZL_ERR_IF_ERR(decode.report());
     ZL_ERR_IF_ERR(requireSerialOutputs(decode.value().plan));
-    return enqueueDecode(
-            stream, decode.value(), chunkViews, dst_d, dstCapacity);
+    return enqueueDecode(stream, decode.value(), chunks_d, dst_d, dstCapacity);
 }
 
 namespace {

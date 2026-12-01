@@ -261,6 +261,7 @@ class ChunkPlanner {
 
         const ZL_Data* const data = ZL_DCtx_getConstStream(&dctx_, streamSlot);
         ZL_ERR_IF_NULL(data, corruption);
+        ZL_TRY_LET_CONST(size_t, storedOffset, storedOffsetOf(*data));
         size_t stringLengthsBytes = 0;
         if (ZL_Data_type(data) == ZL_Type_string) {
             ZL_ERR_IF(
@@ -283,7 +284,25 @@ class ChunkPlanner {
                             .stringLengthsBytes = stringLengthsBytes,
                     },
                     .storageClass = StorageClass::Stored,
+                    .storedOffset = storedOffset,
                 });
+    }
+
+    /**
+     * The offset of @p data's bytes from the start of the chunk. Core points
+     * every stored stream into the chunk that the context was prepared from,
+     * so an address before the chunk means the context is broken.
+     */
+    ZL_Report storedOffsetOf(const ZL_Data& data) const
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
+        if (ZL_Data_contentSize(&data) == 0) {
+            return ZL_returnValue(0);
+        }
+        const auto start = reinterpret_cast<uintptr_t>(chunk_.chunkStart);
+        const auto bytes = reinterpret_cast<uintptr_t>(ZL_Data_rPtr(&data));
+        ZL_ERR_IF_LT(bytes, start, logicError);
+        return ZL_returnValue(static_cast<size_t>(bytes - start));
     }
 
     /**
@@ -752,6 +771,7 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
             chunks.empty(), parameter_invalid, "planDecode: no chunks to plan");
     for (const PreparedGpuChunkView& chunk : chunks) {
         ZL_ERR_IF_NULL(chunk.dctx, parameter_invalid);
+        ZL_ERR_IF_NULL(chunk.chunkStart, parameter_invalid);
     }
     // The frame checks run without a context, and their reports are returned
     // unchanged. Forwarding them would move their messages into the context,

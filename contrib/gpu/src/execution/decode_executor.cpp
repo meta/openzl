@@ -36,8 +36,9 @@ Result<PlannedDecode> planExecution(
 
     Result<DecodeInfo> info = buildDecodeInfo(decode.plan, chunks);
     ZL_ERR_IF_ERR(info.report());
+    decode.info = std::move(info).value();
     Result<std::vector<PlannedDecodeBatch>> batches =
-            planDecodeBatches(device, schedule.value(), info.value());
+            planDecodeBatches(device, schedule.value(), decode.info);
     ZL_ERR_IF_ERR(batches.report());
     decode.batches = std::move(batches).value();
     for (size_t begin = 0; begin < decode.batches.size();) {
@@ -112,11 +113,16 @@ ZL_Report enqueueWave(
 ZL_Report enqueue(
         const Stream& stream,
         const PlannedDecode& decode,
-        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const void* const> chunks_d,
         void* dst_d,
         size_t dstCapacity)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NE(
+            chunks_d.size(),
+            decode.plan.chunks.size(),
+            parameter_invalid,
+            "enqueueDecode needs one address for each planned chunk");
     // The resources free the workspace in stream order, after every use
     // enqueued below, including on an error path.
     Result<DecodeResources> created = DecodeResources::create(
@@ -128,9 +134,10 @@ ZL_Report enqueue(
 
     Result<BoundDecode> boundResult = bindDecode(
             decode.plan,
+            decode.info,
             decode.requirements,
             resources.addresses(),
-            chunks,
+            chunks_d,
             decode.batches);
     ZL_ERR_IF_ERR(boundResult.report());
     const BoundDecode bound = std::move(boundResult).value();
@@ -166,13 +173,13 @@ Result<PlannedDecode> planDecodeExecution(
 ZL_Report enqueueDecode(
         const Stream& stream,
         const PlannedDecode& decode,
-        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const void* const> chunks_d,
         void* dst_d,
         size_t dstCapacity)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return enqueue(stream, decode, chunks, dst_d, dstCapacity);
+        return enqueue(stream, decode, chunks_d, dst_d, dstCapacity);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }

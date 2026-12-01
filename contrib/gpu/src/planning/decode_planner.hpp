@@ -21,15 +21,19 @@ struct StreamPlanningBytes {
  * Host data needed to plan one prepared device chunk.
  *
  * The decode context contains the frame graph, stream producers, and stored
- * streams. @c transformHeaders_h contains the codec headers used during
- * planning. It must remain valid until planning returns, and while a
- * @c DecodeInfo or @c BoundDecode built from the chunk is in use, because their
- * codec headers point into it. The decode context and its frame storage must
- * remain valid until the plan finishes executing.
+ * streams. It must remain valid until planning and @c buildDecodeInfo return,
+ * because @c buildDecodeInfo reads the frame header. @c transformHeaders_h
+ * contains the codec headers used during planning. It must remain valid until
+ * planning returns, and while a @c DecodeInfo or @c BoundDecode built from the
+ * chunk is in use, because their codec headers point into it.
  */
 struct PreparedGpuChunkView {
     /// Non-null prepared context with frame, producer, and stream metadata.
     ZL_DCtx* dctx;
+    /// Non-null start of the chunk that @c dctx was prepared from, in the
+    /// memory that its stored streams point into, host or device. The plan
+    /// records each stored stream as an offset from it.
+    const void* chunkStart = nullptr;
     /// Host-staged codec headers indexed by each node's offset and size.
     poly::span<const std::byte> transformHeaders_h;
     /// Frame that the chunk belongs to. Every chunk in one plan must belong to
@@ -46,8 +50,8 @@ struct PreparedGpuChunkView {
 /**
  * Builds a decode plan without allocating device buffers.
  *
- * Each prepared context and its frame storage must remain valid until the plan
- * finishes executing because they own stored stream bytes. The plan does not
+ * The plan holds no address. It records each stored stream as an offset from
+ * the start of its chunk, so it can decode any copy of the chunks. It does not
  * point into the staged transform headers or the caller's output buffers.
  *
  * A final @c StreamArena stream becomes a @c Destination so its decoder writes
@@ -64,7 +68,8 @@ struct PreparedGpuChunkView {
  * @param chunks Prepared chunks of one frame, in batch order.
  * @returns The plan for every chunk in @p chunks, or the first validation,
  * allocation, or unsupported-codec error encountered while planning the batch.
- * An empty chunk list returns @c parameter_invalid. Chunks of more than one
+ * An empty chunk list, or a chunk without @c dctx or @c chunkStart, returns
+ * @c parameter_invalid. Chunks of more than one
  * frame return @c temporaryLibraryLimitation. A final
  * output that disagrees with the frame header returns @c corruption, or
  * @c integerOverflow if the chunk sizes overflow. A numeric final output with

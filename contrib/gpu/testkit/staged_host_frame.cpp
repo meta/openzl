@@ -27,8 +27,10 @@ StagedHostFrame::StagedHostFrame(std::string frame)
     }
     prepared_ = std::move(prepared).value();
     views_.reserve(prepared_.size());
+    chunks_d_.reserve(prepared_.size());
     for (PreparedGPUChunk& chunk : prepared_) {
         views_.push_back(viewOf(chunk));
+        chunks_d_.push_back(chunk.chunk.chunk_d);
     }
 }
 

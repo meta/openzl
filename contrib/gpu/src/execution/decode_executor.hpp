@@ -21,11 +21,15 @@ namespace openzl::gpu {
  * Everything a decode needs before it has device addresses.
  *
  * It holds no device address and reads no device memory, so a caller can keep
- * it and enqueue it more than once while the chunks it was planned from and
- * the device it was planned for stay valid.
+ * it and enqueue it more than once, on any copy of the chunks it was planned
+ * from. The codec headers in @c info point into those chunks' staged transform
+ * headers, which must stay valid, as must the device it was planned for.
  */
 struct PlannedDecode {
     DecodePlan plan;
+    /// The info of every codec run, from @c buildDecodeInfo. Binding, part 1,
+    /// reads it.
+    DecodeInfo info;
     /// The kernel and scratch of each batch, in wave order.
     std::vector<PlannedDecodeBatch> batches;
     /// The range of @c batches that each wave holds, in wave order.
@@ -68,19 +72,21 @@ Result<PlannedDecode> planDecodeExecution(
  * next wave (@c Stream::join).
  *
  * @param stream A stream of the device that @p decode was planned for.
- * @param chunks The chunks that @p decode was planned from. They and their
- * frame must stay valid until the enqueued work completes.
+ * @param chunks_d The device address of each chunk that @p decode was planned
+ * from, in plan order. The bytes must be the same as when it was planned, but
+ * they can be at other addresses, such as a second copy of the frame. They
+ * must stay valid until the enqueued work completes.
  * @param dst_d Device buffer for the decompressed output.
- * @returns The decompressed size; @c dstCapacity_tooSmall or
- * @c parameter_invalid (@p dst_d is not aligned as core requires for the
- * output) before anything is enqueued; or a device error, after which earlier
- * work may still be running, so the caller must synchronize @p stream before
- * it frees @p dst_d.
+ * @returns The decompressed size; @c parameter_invalid if @p chunks_d has the
+ * wrong number of chunks or @p dst_d is not aligned as core requires for the
+ * output, or @c dstCapacity_tooSmall, before anything is enqueued; or a device
+ * error, after which earlier work may still be running, so the caller must
+ * synchronize @p stream before it frees @p dst_d.
  */
 ZL_Report enqueueDecode(
         const Stream& stream,
         const PlannedDecode& decode,
-        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const void* const> chunks_d,
         void* dst_d,
         size_t dstCapacity);
 

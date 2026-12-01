@@ -319,7 +319,7 @@ TEST(DecodeExecutorTest, EnqueuesEachBatchInWaveOrder)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -358,7 +358,7 @@ TEST(DecodeExecutorTest, AllocatesAndFreesEveryWorkspaceArena)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -386,7 +386,7 @@ TEST(DecodeExecutorTest, GivesEachBatchItsScratch)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -424,7 +424,7 @@ TEST(DecodeExecutorTest, GivesEachVariantOfACodecItsOwnBatchAndScratch)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -464,7 +464,7 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -495,7 +495,7 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -574,13 +574,72 @@ TEST(DecodeExecutorTest, CopiesAStoredOutputIntoTheDestination)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(ZL_validResult(result), values.size());
     EXPECT_EQ(dst, values);
+}
+
+TEST(DecodeExecutorTest, DecodesACopyOfTheChunksAtOtherAddresses)
+{
+    // The plan holds offsets, not addresses. This fails if enqueue reads a
+    // stored stream from the chunks that were planned instead of the chunks
+    // it receives.
+    std::string values(5000, '\0');
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<char>(i * 31);
+    }
+    const StagedHostFrame frame{ makeStoredSerialFrame(values) };
+    RecordingDevice device;
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views()));
+
+    std::vector<std::byte> copy(frame.frame().begin(), frame.frame().end());
+    const auto* const valuesBegin =
+            reinterpret_cast<const std::byte*>(values.data());
+    const auto stored = std::search(
+            copy.begin(), copy.end(), valuesBegin, valuesBegin + values.size());
+    ASSERT_NE(stored, copy.end());
+    std::string changed(values.rbegin(), values.rend());
+    std::memcpy(&*stored, changed.data(), changed.size());
+    std::vector<const void*> copyChunks_d;
+    for (const void* chunk_d : frame.chunks_d()) {
+        copyChunks_d.push_back(
+                copy.data()
+                + (static_cast<const std::byte*>(chunk_d)
+                   - frame.frame().data()));
+    }
+    std::string dst(values.size(), '\0');
+
+    ZL_Report const result = enqueueDecode(
+            device.defaultStream(),
+            decode,
+            copyChunks_d,
+            dst.data(),
+            dst.size());
+
+    ASSERT_FALSE(ZL_isError(result));
+    EXPECT_EQ(dst, changed);
+}
+
+TEST(DecodeExecutorTest, RejectsTheWrongNumberOfChunkAddresses)
+{
+    // This fails if enqueue binds a chunk that has no address.
+    const std::string values(5000, 'x');
+    const StagedHostFrame frame{ makeStoredSerialFrame(values) };
+    RecordingDevice device;
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views()));
+    std::string dst(values.size(), '\0');
+
+    ZL_Report const result = enqueueDecode(
+            device.defaultStream(), decode, {}, dst.data(), dst.size());
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+    EXPECT_TRUE(device.events.empty());
 }
 
 TEST(DecodeExecutorTest, RejectsADestinationThatIsTooSmall)
@@ -596,7 +655,7 @@ TEST(DecodeExecutorTest, RejectsADestinationThatIsTooSmall)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data(),
             dst.size());
 
@@ -620,7 +679,7 @@ TEST(DecodeExecutorTest, RejectsAMisalignedDestination)
     ZL_Report const result = enqueueDecode(
             device.defaultStream(),
             decode,
-            frame.views(),
+            frame.chunks_d(),
             dst.data() + 1,
             dst.size() - 1);
 

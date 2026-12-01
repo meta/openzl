@@ -165,24 +165,22 @@ Result<std::vector<PlannedDecodeBatch>> planBatches(
 class Binder {
    public:
     Binder(const DecodePlan& plan,
+           const DecodeInfo& info,
            const ExecutionRequirements& requirements,
            const ArenaAddresses& arenas,
-           poly::span<const PreparedGpuChunkView> chunks,
+           poly::span<const void* const> chunks_d,
            poly::span<const PlannedDecodeBatch> batches)
             : plan_(plan),
+              info_(info),
               requirements_(requirements),
               arenas_(arenas),
-              chunks_(chunks),
+              chunks_d_(chunks_d),
               batches_(batches)
     {
     }
 
-    Result<BoundDecode> bind()
+    BoundDecode bind()
     {
-        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-        Result<DecodeInfo> info = buildInfo(plan_, chunks_);
-        ZL_ERR_IF_ERR(info.report());
-        bound_.info = std::move(info).value();
         resolveStreamData();
         bindBatches();
         addTerminalCopies();
@@ -192,24 +190,24 @@ class Binder {
    private:
     /**
      * The address of the bytes that @p stream owns: a @c Stored stream's bytes
-     * in the frame, which its chunk's DCtx finds, or else its data placement.
-     * A stream that is not @c Stored and has zero data bytes has no placement,
-     * so its address is nullptr. A @c StreamRef stream owns no bytes, so
-     * @c resolveStreamData never asks for its address.
+     * in its chunk, or else its data placement. A stream with zero data bytes
+     * has no bytes, so its address is nullptr. A @c StreamRef stream owns no
+     * bytes, so @c resolveStreamData never asks for its address.
      */
     std::byte* ownedData(PlannedStreamIndex stream) const
     {
         const PlannedStream& planned = plan_.streams.at(stream);
         if (planned.storageClass == StorageClass::Stored) {
+            if (planned.storageSize.dataBytes == 0) {
+                return nullptr;
+            }
             const size_t chunkIndex = plan_.chunkOf(stream);
-            ZL_ASSERT_LT(chunkIndex, chunks_.size());
-            const ZL_Data* const data = ZL_DCtx_getConstStream(
-                    chunks_[chunkIndex].dctx, plan_.slotOf(chunkIndex, stream));
-            ZL_ASSERT_NN(data);
+            ZL_ASSERT_LT(chunkIndex, chunks_d_.size());
             // Codecs never write frame bytes: the planner aliases an output
             // onto a stored stream only when no codec writes that output.
             return const_cast<std::byte*>(
-                    static_cast<const std::byte*>(ZL_Data_rPtr(data)));
+                    static_cast<const std::byte*>(chunks_d_[chunkIndex])
+                    + planned.storedOffset);
         }
         const std::optional<size_t> requirement =
                 requirements_.streamRequirements.at(stream).data;
@@ -256,8 +254,8 @@ class Binder {
         }
         // The spans below point into these arrays, so they must not grow
         // after this reservation. Each run is in at most one batch.
-        bound_.inputs.reserve(bound_.info.inputs.size());
-        bound_.outputs.reserve(bound_.info.outputs.size());
+        bound_.inputs.reserve(info_.inputs.size());
+        bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
         bound_.batches.reserve(batches_.size());
         for (size_t b = 0; b < batches_.size(); ++b) {
@@ -302,7 +300,7 @@ class Binder {
         const poly::span<const BoundOutputStream> outputs{ bound_.outputs };
         bound_.codecRuns.push_back(
                 {
-                        .info   = bound_.info.codecRuns.at(r),
+                        .info   = info_.codecRuns.at(r),
                         .inputs = inputs.subspan(firstInput, run.inputs.count),
                         .outputs =
                                 outputs.subspan(firstOutput, run.outputs.count),
@@ -341,9 +339,10 @@ class Binder {
     }
 
     const DecodePlan& plan_;
+    const DecodeInfo& info_;
     const ExecutionRequirements& requirements_;
     const ArenaAddresses& arenas_;
-    poly::span<const PreparedGpuChunkView> chunks_;
+    poly::span<const void* const> chunks_d_;
     poly::span<const PlannedDecodeBatch> batches_;
 
     /// The device address of each stream, indexed by stream.
@@ -407,14 +406,16 @@ void addScratchRequirements(
 
 Result<BoundDecode> bindDecode(
         const DecodePlan& plan,
+        const DecodeInfo& info,
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
-        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const void* const> chunks_d,
         poly::span<const PlannedDecodeBatch> batches)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return Binder{ plan, requirements, arenas, chunks, batches }.bind();
+        return Binder{ plan, info, requirements, arenas, chunks_d, batches }
+                .bind();
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
