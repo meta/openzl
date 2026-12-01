@@ -108,9 +108,24 @@ void consume(
     plan.streams.at(input).consumerCodecRun = codecRun;
 }
 
-/// Adds a chunk holding every stream added since the previous chunk.
+/// Starts a frame, whose chunks the next setChunk calls add.
+void startFrame(DecodePlan& plan)
+{
+    const size_t firstFinalOutput = plan.numFinalOutputs();
+    const size_t frameIndex       = plan.frames.size();
+    plan.frames.push_back(
+            { .chunks           = { .begin = plan.chunks.size(), .count = 0 },
+              .firstFinalOutput = firstFinalOutput,
+              .frameIndex       = frameIndex });
+}
+
+/// Adds a chunk holding every stream added since the previous chunk, to the
+/// last frame of @p plan. Starts frame 0 if @p plan has no frame.
 void setChunk(DecodePlan& plan, size_t numOutputs)
 {
+    if (plan.frames.empty()) {
+        startFrame(plan);
+    }
     const size_t begin = plan.chunks.empty() ? 0
                                              : plan.chunks.back().streams.begin
                     + plan.chunks.back().streams.count;
@@ -122,6 +137,7 @@ void setChunk(DecodePlan& plan, size_t numOutputs)
                     },
                     .numOutputs = numOutputs,
             });
+    ++plan.frames.back().chunks.count;
 }
 
 /// @returns The storage requirements of @p plan. Throws if derivation fails.
@@ -609,6 +625,34 @@ TEST(StorageRequirementsTest, OrdersDestinationsByFinalOutputThenChunk)
         finalOutputs.push_back(requirement.finalOutput);
     }
     EXPECT_EQ(finalOutputs, (std::vector<std::optional<size_t>>{ 0, 0, 1, 1 }));
+}
+
+TEST(StorageRequirementsTest, NumbersTheFinalOutputsOfEachFrame)
+{
+    // Each frame of a batch has its own output buffer. This fails if the
+    // second frame's output joins the first frame's buffer.
+    DecodePlan plan;
+    const PlannedStreamIndex frame0Chunk0 =
+            addStream(plan, StorageClass::Stored, std::nullopt, 10);
+    setChunk(plan, 1);
+    const PlannedStreamIndex frame0Chunk1 =
+            addStream(plan, StorageClass::Stored, std::nullopt, 20);
+    setChunk(plan, 1);
+    startFrame(plan);
+    const PlannedStreamIndex frame1Chunk0 =
+            addStream(plan, StorageClass::Stored, std::nullopt, 30);
+    setChunk(plan, 1);
+
+    const ExecutionRequirements requirements = storageRequirementsOrThrow(plan);
+
+    const auto finalOutputOf = [&](PlannedStreamIndex stream) {
+        return requirements.requirements
+                .at(*requirementOf(requirements, stream))
+                .finalOutput;
+    };
+    EXPECT_EQ(finalOutputOf(frame0Chunk0), 0);
+    EXPECT_EQ(finalOutputOf(frame0Chunk1), 0);
+    EXPECT_EQ(finalOutputOf(frame1Chunk0), 1);
 }
 
 TEST(StorageRequirementsTest, TiesStringLengthsToTheirFinalOutput)

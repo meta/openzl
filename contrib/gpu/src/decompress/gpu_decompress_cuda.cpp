@@ -42,19 +42,6 @@ ZL_Report withCurrentDeviceDCtx(Decode&& decode)
 } // namespace
 
 extern "C" ZL_Report ZL_CUDA_decompress(
-        void* dst_d,
-        size_t dstCapacity,
-        const void* src_d,
-        size_t srcSize,
-        cudaStream_t stream)
-{
-    return withCurrentDeviceDCtx([&](ZL_GPU_DCtx* dctx) {
-        return ZL_GPU_DCtx_decompress(
-                dctx, dst_d, dstCapacity, src_d, srcSize, stream);
-    });
-}
-
-extern "C" ZL_Report ZL_CUDA_decompressFrames(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
@@ -63,7 +50,7 @@ extern "C" ZL_Report ZL_CUDA_decompressFrames(
         cudaStream_t stream)
 {
     return withCurrentDeviceDCtx([&](ZL_GPU_DCtx* dctx) {
-        return ZL_GPU_DCtx_decompressFrames(
+        return ZL_GPU_DCtx_decompress(
                 dctx,
                 dsts_d,
                 dstCapacities,

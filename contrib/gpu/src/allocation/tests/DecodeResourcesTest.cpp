@@ -84,6 +84,12 @@ AllocationLayout makeLayout(size_t outputAlignment = 1)
     };
 }
 
+/// The buffers of a decode with one final output in @p output.
+DecodeBuffers buffersOf(const poly::span<std::byte>& output)
+{
+    return { .outputs = { &output, 1 } };
+}
+
 template <typename T>
 T valueOf(Result<T> result)
 {
@@ -103,8 +109,7 @@ TEST(DecodeResourcesTest, PlacesTheOutputInTheCallerBufferAndAllocatesWorkspace)
             valueOf(DecodeResources::create(
                     device.defaultStream(),
                     layout,
-                    { .output_d       = output.data(),
-                      .outputCapacity = output.size() }));
+                    buffersOf({ output.data(), output.size() })));
 
     const ArenaAddresses addresses = resources.addresses();
     EXPECT_EQ(addresses.addressOf(0), output.data());
@@ -129,8 +134,7 @@ TEST(DecodeResourcesTest, FreesEachAllocationOnceAfterAMove)
                     valueOf(DecodeResources::create(
                             device.defaultStream(),
                             layout,
-                            { .output_d       = output.data(),
-                              .outputCapacity = output.size() }));
+                            buffersOf({ output.data(), output.size() })));
             moved.emplace(std::move(resources));
         }
         EXPECT_EQ(device.frees, 0);
@@ -151,8 +155,7 @@ TEST(DecodeResourcesTest, KeepsItsAddressesAcrossAMove)
             valueOf(DecodeResources::create(
                     device.defaultStream(),
                     layout,
-                    { .output_d       = output.data(),
-                      .outputCapacity = output.size() })));
+                    buffersOf({ output.data(), output.size() }))));
     const ArenaAddresses view = source->addresses();
 
     const DecodeResources moved{ std::move(*source) };
@@ -174,7 +177,7 @@ TEST(DecodeResourcesTest, RejectsAnOutputThatIsTooSmallBeforeAllocating)
     const Result<DecodeResources> resources = DecodeResources::create(
             device.defaultStream(),
             layout,
-            { .output_d = output.data(), .outputCapacity = output.size() });
+            buffersOf({ output.data(), output.size() }));
 
     EXPECT_EQ(
             ZL_errorCode(resources.report()),
@@ -190,9 +193,7 @@ TEST(DecodeResourcesTest, RejectsAMisalignedOutputBeforeAllocating)
     std::byte* const misaligned = output.data() + 1;
 
     const Result<DecodeResources> resources = DecodeResources::create(
-            device.defaultStream(),
-            layout,
-            { .output_d = misaligned, .outputCapacity = 8 });
+            device.defaultStream(), layout, buffersOf({ misaligned, 8 }));
 
     EXPECT_EQ(ZL_errorCode(resources.report()), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(device.allocations, 0);
@@ -208,17 +209,44 @@ TEST(DecodeResourcesTest, RejectsANullOutputBeforeAllocating)
     const Result<DecodeResources> resources = DecodeResources::create(
             device.defaultStream(),
             layout,
-            { .output_d = nullptr, .outputCapacity = 8 });
+            buffersOf({ static_cast<std::byte*>(nullptr), 8 }));
 
     EXPECT_EQ(ZL_errorCode(resources.report()), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(device.allocations, 0);
 }
 
-TEST(DecodeResourcesTest, RejectsADestinationThatTheCallerCannotProvide)
+TEST(DecodeResourcesTest, PlacesEachFinalOutputInItsOwnBuffer)
 {
-    // DecodeBuffers holds only the data of the frame's first output. Without
-    // this check, another destination arena gets a null address, and the error
-    // appears later, when a kernel uses that address.
+    // A decode of several frames has one final output per frame. This fails if
+    // a second output arena gets the first caller buffer.
+    CountingDevice device;
+    AllocationLayout layout = makeLayout();
+    layout.arenas.push_back(
+            { .arenaClass  = ArenaClass::Destination,
+              .finalOutput = 1,
+              .size        = 4 });
+    layout.placements.push_back({ .arenaIndex = 3, .offset = 0 });
+    std::vector<std::byte> first(8);
+    std::vector<std::byte> second(4);
+    const poly::span<std::byte> outputs[] = {
+        { first.data(), first.size() },
+        { second.data(), second.size() },
+    };
+
+    const DecodeResources resources =
+            valueOf(DecodeResources::create(
+                    device.defaultStream(), layout, { .outputs = outputs }));
+
+    const ArenaAddresses addresses = resources.addresses();
+    EXPECT_EQ(addresses.addressOf(0), first.data());
+    EXPECT_EQ(addresses.addressOf(4), second.data());
+    EXPECT_EQ(device.allocations, 2);
+}
+
+TEST(DecodeResourcesTest, RejectsAFinalOutputWithoutABufferBeforeAllocating)
+{
+    // Without this check, the second output arena gets no address, and the
+    // error appears later, when a kernel writes through it.
     CountingDevice device;
     AllocationLayout layout = makeLayout();
     layout.arenas.push_back(
@@ -230,7 +258,28 @@ TEST(DecodeResourcesTest, RejectsADestinationThatTheCallerCannotProvide)
     const Result<DecodeResources> resources = DecodeResources::create(
             device.defaultStream(),
             layout,
-            { .output_d = output.data(), .outputCapacity = output.size() });
+            buffersOf({ output.data(), output.size() }));
+
+    EXPECT_EQ(ZL_errorCode(resources.report()), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(device.allocations, 0);
+}
+
+TEST(DecodeResourcesTest, RejectsStringLengthsInACallerBuffer)
+{
+    // DecodeBuffers holds the data of each final output only.
+    CountingDevice device;
+    AllocationLayout layout = makeLayout();
+    layout.arenas.push_back(
+            { .arenaClass  = ArenaClass::Destination,
+              .finalOutput = 0,
+              .region      = StreamRegion::StringLengths,
+              .size        = 4 });
+    std::vector<std::byte> output(8);
+
+    const Result<DecodeResources> resources = DecodeResources::create(
+            device.defaultStream(),
+            layout,
+            buffersOf({ output.data(), output.size() }));
 
     EXPECT_EQ(
             ZL_errorCode(resources.report()),
