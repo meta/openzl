@@ -207,7 +207,46 @@ Result<std::vector<PreparedGPUChunk>> createDctxsForChunks(
     return result;
 }
 
-ZL_Report copyTransformHeadersToHost(
+/// Sizes @p prepared's planning-byte buffers and adds one copy for each
+/// prefix and suffix of a stored stream that a planner reads.
+void addPlanningBytesCopies(
+        PreparedGPUChunk& prepared,
+        std::vector<DeviceToHostCopy>& copies)
+{
+    const std::vector<StoredPlanningBytes> found =
+            findStoredPlanningBytes(*prepared.dctx.get());
+    if (found.empty()) {
+        return;
+    }
+    size_t total = 0;
+    for (const StoredPlanningBytes& stored : found) {
+        total += stored.prefix_d.size() + stored.suffix_d.size();
+    }
+    // The spans below point into this buffer, so it must not grow later.
+    prepared.planningBytesStorage_h.resize(total);
+    prepared.streamPlanningBytes_h.assign(
+            ZL_DCtx_getNumStreams(prepared.dctx.get()), {});
+    size_t offset   = 0;
+    const auto copy = [&](poly::span<const std::byte> src_d) {
+        const poly::span<std::byte> dst_h{
+            prepared.planningBytesStorage_h.data() + offset, src_d.size()
+        };
+        offset += src_d.size();
+        if (!dst_h.empty()) {
+            copies.push_back({ .dst_h = dst_h, .src_d = src_d.data() });
+        }
+        return dst_h;
+    };
+    for (const StoredPlanningBytes& stored : found) {
+        StreamPlanningBytes& bytes =
+                prepared.streamPlanningBytes_h.at(stored.slot);
+        bytes.prefix_h = copy(stored.prefix_d);
+        bytes.suffix_h = copy(stored.suffix_d);
+    }
+}
+
+/// Copies every chunk's transform headers and planning bytes in one batch.
+ZL_Report copyTransformHeadersAndPlanningBytesToHost(
         const Stream& stream,
         poly::span<PreparedGPUChunk> preparedChunks)
 {
@@ -234,17 +273,17 @@ ZL_Report copyTransformHeadersToHost(
     std::vector<DeviceToHostCopy> copies;
     copies.reserve(preparedChunks.size());
     for (PreparedGPUChunk& prepared : preparedChunks) {
-        if (prepared.transformHeaders_h.empty()) {
-            continue;
+        if (!prepared.transformHeaders_h.empty()) {
+            const auto* const transformHeaders_d =
+                    static_cast<const std::byte*>(prepared.chunk.chunk_d)
+                    + prepared.chunk.chunkHeaderSize;
+            copies.push_back(
+                    {
+                            .dst_h = prepared.transformHeaders_h,
+                            .src_d = transformHeaders_d,
+                    });
         }
-        const auto* const transformHeaders_d =
-                static_cast<const std::byte*>(prepared.chunk.chunk_d)
-                + prepared.chunk.chunkHeaderSize;
-        copies.push_back(
-                {
-                        .dst_h = prepared.transformHeaders_h,
-                        .src_d = transformHeaders_d,
-                });
+        addPlanningBytesCopies(prepared, copies);
     }
     ZL_ERR_IF_ERR(stream.copyToHostAndSynchronize(copies));
     return ZL_returnSuccess();
@@ -288,16 +327,18 @@ Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
     if (result.isError()) {
         return result.report();
     }
-    ZL_ERR_IF_ERR(copyTransformHeadersToHost(stream, result.value()));
+    ZL_ERR_IF_ERR(
+            copyTransformHeadersAndPlanningBytesToHost(stream, result.value()));
     return result;
 }
 
 PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk)
 {
     return {
-        .dctx               = chunk.dctx.get(),
-        .transformHeaders_h = chunk.transformHeaders_h,
-        .frameIndex         = chunk.chunk.frameHeaderIdx,
+        .dctx                  = chunk.dctx.get(),
+        .transformHeaders_h    = chunk.transformHeaders_h,
+        .frameIndex            = chunk.chunk.frameHeaderIdx,
+        .streamPlanningBytes_h = chunk.streamPlanningBytes_h,
     };
 }
 

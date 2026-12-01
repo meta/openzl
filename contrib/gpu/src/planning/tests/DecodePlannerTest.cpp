@@ -560,6 +560,18 @@ TEST(DecodePlannerTest, RecordsCodecRunsInFrameExecutionOrder)
     }
 }
 
+TEST(DecodePlannerTest, FindsNoPlanningBytesForCodecsThatReadNone)
+{
+    // The float frame's nodes are float_deconstruct, constant, and conversion,
+    // whose planners read no planning bytes. This fails if the search finds
+    // bytes for a codec that did not ask for them.
+    PreparedHostFrame prepared{ makeFloatFrame() };
+
+    for (const PreparedGpuChunkView& chunk : prepared.views()) {
+        EXPECT_TRUE(findStoredPlanningBytes(*chunk.dctx).empty());
+    }
+}
+
 TEST(DecodePlannerTest, RejectsUnsupportedCodec)
 {
     // This fails if an unsupported codec returns the wrong error.
