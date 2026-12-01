@@ -13,16 +13,8 @@
 namespace openzl::gpu {
 namespace {
 
-/** One version-gated standard transform in the GPU decode registry. */
-struct RegistryEntry {
-    /// Oldest frame format version supported by this planner, inclusive.
-    uint32_t minFormatVersion = 0;
-    /// Static host planner, or nullptr when this transform is unsupported.
-    CodecDecodePlanningFn* planOutputs = nullptr;
-};
-
 constexpr auto kRegistry = [] {
-    std::array<RegistryEntry, ZL_StandardTransformID_end> registry{};
+    std::array<DecodeCodecPlanner, ZL_StandardTransformID_end> registry{};
     registry[ZL_StandardTransformID_convert_serial_to_struct] = {
         3, planConversionOutputs
     };
@@ -59,7 +51,7 @@ constexpr auto kRegistry = [] {
 
 } // namespace
 
-CodecDecodePlanningFn* findCodecDecodePlanner(
+const DecodeCodecPlanner* findDecodeCodecPlanner(
         PublicTransformInfo transform,
         uint32_t formatVersion)
 {
@@ -67,11 +59,12 @@ CodecDecodePlanningFn* findCodecDecodePlanner(
         return nullptr;
     }
 
-    const RegistryEntry& entry = kRegistry[transform.trid];
-    if (formatVersion < entry.minFormatVersion) {
+    const DecodeCodecPlanner& planner = kRegistry[transform.trid];
+    if (planner.planOutputs == nullptr
+        || formatVersion < planner.minFormatVersion) {
         return nullptr;
     }
-    return entry.planOutputs;
+    return &planner;
 }
 
 } // namespace openzl::gpu

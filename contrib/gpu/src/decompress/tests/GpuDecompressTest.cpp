@@ -91,6 +91,7 @@ TEST(GPUDecompressTest, ViewOfGivesThePlannerEveryFieldOfTheChunk)
         .chunk              = { .frameHeaderIdx = 2 },
         .transformHeaders_h = std::vector<std::byte>(3),
     };
+    chunk.streamPlanningBytes_h.resize(2);
 
     const gpu::PreparedGpuChunkView view = gpu::viewOf(chunk);
 
@@ -98,6 +99,36 @@ TEST(GPUDecompressTest, ViewOfGivesThePlannerEveryFieldOfTheChunk)
     EXPECT_EQ(view.transformHeaders_h.data(), chunk.transformHeaders_h.data());
     EXPECT_EQ(view.transformHeaders_h.size(), 3);
     EXPECT_EQ(view.frameIndex, 2);
+    EXPECT_EQ(
+            view.streamPlanningBytes_h.data(),
+            chunk.streamPlanningBytes_h.data());
+    EXPECT_EQ(view.streamPlanningBytes_h.size(), 2);
+}
+
+TEST(GPUDecompressTest, StagesNoPlanningBytesWithoutACodecThatReadsThem)
+{
+    // A stored stream needs no planning bytes when no codec planner reads it.
+    // This fails if preparation copies bytes that no planner asked for.
+    const std::string input(5000, 'x');
+    Compressor compressor;
+    compressor.selectStartingGraph(graphs::Store{}());
+    CCtx cctx;
+    cctx.refCompressor(compressor);
+    cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string frame = cctx.compressOne(Input::refSerial(input));
+    std::vector<gpu::GPUChunk> chunks;
+    std::vector<gpu::GPUFrameHeaderForChunks> frameHeaders;
+    ASSERT_FALSE(ZL_isError(
+            gpu::collectGPUChunks(
+                    hostStream(), bytes(frame), chunks, frameHeaders)));
+
+    gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+            gpu::prepareChunksForPlanning(hostStream(), frameHeaders, chunks);
+
+    ASSERT_FALSE(prepared.isError());
+    ASSERT_EQ(prepared.value().size(), 1);
+    EXPECT_TRUE(prepared.value()[0].planningBytesStorage_h.empty());
+    EXPECT_TRUE(prepared.value()[0].streamPlanningBytes_h.empty());
 }
 
 TEST(GPUDecompressTest, CollectGPUChunksFromFrameEnumeratesEveryChunk)

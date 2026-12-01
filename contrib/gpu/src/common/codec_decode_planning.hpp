@@ -48,14 +48,33 @@ struct StreamStorageSize {
  * Host-side metadata available for one decoder input during planning.
  *
  * Entries are supplied in decoder argument order. The planner can inspect the
- * logical shape and validate byte requirements against @c availableStorage,
- * but it cannot access the input allocation or payload through this type.
+ * logical shape and validate byte requirements against @c availableStorage.
+ * It cannot access the input allocation, and it sees payload only through
+ * @c planningPrefix_h and @c planningSuffix_h.
  */
 struct StreamPlanningInput {
     /// Logical type and element layout visible to the decoder.
     StreamShape shape{};
     /// Upper bounds on the input regions that a decoder may read.
     StreamStorageSize availableStorage{};
+    /**
+     * Host copy of the first bytes of a stored input, which the codec's
+     * planner reads to size its outputs, such as zstd's frame header. Holds
+     * @c DecodeCodecPlanner::planningPrefixBytes bytes, or fewer when the input
+     * is shorter, so the planner must check the size. Empty if the planner
+     * reads none, or if the input is not stored.
+     *
+     * The bytes stay valid for the planning call. A planner must not keep the
+     * span after the call. A codec whose output size depends on the values of
+     * a decoded input cannot use planning bytes.
+     */
+    poly::span<const std::byte> planningPrefix_h;
+    /**
+     * Host copy of the last bytes of a stored input, such as flatpack's
+     * padding byte. Holds @c DecodeCodecPlanner::planningSuffixBytes bytes, or
+     * fewer, as for @c planningPrefix_h, with the same lifetime.
+     */
+    poly::span<const std::byte> planningSuffix_h;
 };
 
 /**
@@ -103,7 +122,9 @@ struct CodecDecodePlanningContext {
 };
 
 /**
- * Plans every regenerated output of one codec node without reading payloads.
+ * Plans every regenerated output of one codec node. It reads no payload except
+ * each input's @c StreamPlanningInput::planningPrefix_h and
+ * @c StreamPlanningInput::planningSuffix_h.
  *
  * @param codec Wire metadata for the node being planned.
  * @param inputs Input metadata in decoder argument order.
