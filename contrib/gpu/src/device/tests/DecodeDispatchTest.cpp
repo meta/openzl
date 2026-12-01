@@ -19,14 +19,14 @@ namespace {
 constexpr ZL_IDType kSupportedTransform = 1;
 constexpr ZL_IDType kUnknownTransform   = 3;
 
-struct Enqueued {
+struct Launched {
     std::string kernel;
     std::vector<uint32_t> runIds;
     void* scratch_d     = nullptr;
     size_t scratchBytes = 0;
     void* stream        = nullptr;
 
-    bool operator==(const Enqueued& other) const
+    bool operator==(const Launched& other) const
     {
         return kernel == other.kernel && runIds == other.runIds
                 && scratch_d == other.scratch_d
@@ -34,9 +34,9 @@ struct Enqueued {
     }
 };
 
-std::vector<Enqueued>& enqueued()
+std::vector<Launched>& launched()
 {
-    static std::vector<Enqueued> calls;
+    static std::vector<Launched> calls;
     return calls;
 }
 
@@ -47,11 +47,11 @@ ZL_Report record(
         size_t scratchBytes,
         void* stream)
 {
-    Enqueued call{ kernel, {}, scratch_d, scratchBytes, stream };
+    Launched call{ kernel, {}, scratch_d, scratchBytes, stream };
     for (const BoundCodecRun& run : runs) {
         call.runIds.push_back(run.info.frameFormatVersion);
     }
-    enqueued().push_back(call);
+    launched().push_back(call);
     return ZL_returnSuccess();
 }
 
@@ -151,7 +151,7 @@ class DecodeDispatchTest : public ::testing::Test {
    protected:
     void SetUp() override
     {
-        enqueued().clear();
+        launched().clear();
     }
 };
 
@@ -251,10 +251,10 @@ TEST_F(DecodeDispatchTest, PassesTheScratchAndTheStreamToTheKernel)
             decodeBatchWith(kFast, runs, &marker[0], 64, &marker[1]);
 
     ASSERT_FALSE(ZL_isError(result));
-    const std::vector<Enqueued> expected{
+    const std::vector<Launched> expected{
         { "fast", { 0, 1 }, &marker[0], 64, &marker[1] },
     };
-    EXPECT_EQ(enqueued(), expected);
+    EXPECT_EQ(launched(), expected);
 }
 
 TEST_F(DecodeDispatchTest, ForwardsAKernelError)
@@ -281,14 +281,14 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
 }
 
-TEST_F(DecodeDispatchTest, EnqueuesNothingForAnEmptyBatch)
+TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
 {
     // This fails if an empty batch reaches a kernel.
     ZL_Report const result = decodeBatchWith(
             kFast, poly::span<const BoundCodecRun>{}, nullptr, 0, nullptr);
 
     ASSERT_FALSE(ZL_isError(result));
-    EXPECT_TRUE(enqueued().empty());
+    EXPECT_TRUE(launched().empty());
 }
 
 } // namespace

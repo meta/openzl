@@ -642,21 +642,57 @@ TEST(DecodePlannerTest, RejectsAnEmptyChunkList)
             ZL_ErrorCode_parameter_invalid);
 }
 
-TEST(DecodePlannerTest, RejectsChunksOfMoreThanOneFrame)
+TEST(DecodePlannerTest, PlansEachFrameWithItsOwnFinalOutputs)
 {
-    // This fails if chunks of two frames share one plan, where their final
-    // outputs would share output indexes and land in the same buffers.
+    // The frames have different output types and sizes. This fails if a
+    // frame's chunks are checked against another frame's header, or if two
+    // frames share a final output.
+    PreparedHostFrame floats{ makeFloatFrame() };
+    PreparedHostFrame serial{ makeStoredOutputFrame() };
+    PreparedHostFrame numeric{ makeReferencedOutputFrame() };
+    std::vector<PreparedGpuChunkView> chunks;
+    size_t frameIndex = 0;
+    for (const PreparedHostFrame* frame : { &floats, &serial, &numeric }) {
+        for (PreparedGpuChunkView view : frame->views()) {
+            view.frameIndex = frameIndex;
+            chunks.push_back(view);
+        }
+        ++frameIndex;
+    }
+
+    const DecodePlan plan = planOrThrow(chunks);
+
+    const size_t n = kChunkSizes.size();
+    const std::vector<PlannedFrame> expected{
+        { .chunks           = { .begin = 0, .count = n },
+          .firstFinalOutput = 0,
+          .frameIndex       = 0 },
+        { .chunks           = { .begin = n, .count = 1 },
+          .firstFinalOutput = 1,
+          .frameIndex       = 1 },
+        { .chunks           = { .begin = n + 1, .count = 1 },
+          .firstFinalOutput = 2,
+          .frameIndex       = 2 },
+    };
+    EXPECT_EQ(plan.frames, expected);
+    EXPECT_EQ(plan.numFinalOutputs(), 3);
+}
+
+TEST(DecodePlannerTest, RejectsFramesOutOfOrder)
+{
+    // A frame index that goes down could split the chunks of one frame, whose
+    // output must be one buffer with the chunks in order.
     PreparedHostFrame first{ makeStoredOutputFrame() };
     PreparedHostFrame second{ makeStoredOutputFrame() };
     std::vector<PreparedGpuChunkView> chunks{
         first.views().front(),
         second.views().front(),
     };
-    chunks.back().frameIndex = 1;
+    chunks.front().frameIndex = 1;
 
     EXPECT_EQ(
             ZL_errorCode(planDecode(chunks).report()),
-            ZL_ErrorCode_temporaryLibraryLimitation);
+            ZL_ErrorCode_parameter_invalid);
 }
 
 /// @returns The message of the error that planning @p chunks returns.

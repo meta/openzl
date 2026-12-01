@@ -66,6 +66,7 @@ cpp_library(
     header_namespace = "",
     deps = ["../../../..:zstronglib"],
     exported_deps = [
+        "../../../../cpp:openzl_cpp",
         "../common:result",
         "../device:device",
         ":arena_addresses",

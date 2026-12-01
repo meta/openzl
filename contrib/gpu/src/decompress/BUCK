@@ -81,6 +81,7 @@ cpp_unittest(
     srcs = ["tests/GpuDecompressTest.cpp"],
     network_access = network_access_utils.none(),
     deps = [
+        "../../testkit:host_frame",
         "../../testkit:host_memory_device",
         "../../testkit:testkit",
         "fbsource//third-party/googletest:gtest",
@@ -111,6 +112,7 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../testkit:host_frame",
         "../../testkit:testkit",
         "../common:cuda_raii",
         "../device:cuda_device",
@@ -141,6 +143,7 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../testkit:host_frame",
         "../../testkit:testkit_relative_headers",
         "../common:cuda_raii_relative_headers",
         "../device:cuda_device",

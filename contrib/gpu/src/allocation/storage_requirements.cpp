@@ -279,50 +279,57 @@ ExecutionRequirements buildRequirements(const DecodePlan& plan)
     // Step 2: The function reserves destination regions for the final outputs
     // during the whole decode. Core gives each final output its own buffer and
     // appends each chunk's contribution in chunk order, so the regions are
-    // ordered by final output and then by chunk. planDecode checks that every
-    // chunk has the same final outputs.
-    const size_t numFinalOutputs =
-            plan.chunks.empty() ? 0 : plan.chunks.front().numOutputs;
+    // ordered by final output and then by chunk. Each frame has its own final
+    // outputs, numbered across the batch in frame order. planDecode checks
+    // that every chunk of a frame has the frame's final outputs.
     std::vector<bool> isFinalOutput(plan.streams.size());
-    for (size_t outputIndex = 0; outputIndex < numFinalOutputs; ++outputIndex) {
-        for (size_t chunkIndex = 0; chunkIndex < plan.chunks.size();
-             ++chunkIndex) {
-            const PlannedStreamIndex outputStreamIndex =
-                    plan.finalOutputOf(chunkIndex, outputIndex);
-            const PlannedStream& outputStream =
-                    plan.streams.at(outputStreamIndex);
-            if (outputStream.storageClass == StorageClass::StreamRef) {
-                // The executor reads this alias during the final output copy.
-                streamLifetimes.at(outputStreamIndex).lastUse =
-                        DecodeExecutionStage::decodeEnd();
+    for (const PlannedFrame& frame : plan.frames) {
+        for (size_t outputIndex = 0;
+             outputIndex < plan.numFinalOutputsOf(frame.chunks.begin);
+             ++outputIndex) {
+            const size_t finalOutput = frame.firstFinalOutput + outputIndex;
+            for (size_t chunkIndex = frame.chunks.begin;
+                 chunkIndex < frame.chunks.begin + frame.chunks.count;
+                 ++chunkIndex) {
+                const PlannedStreamIndex outputStreamIndex =
+                        plan.finalOutputOf(chunkIndex, outputIndex);
+                const PlannedStream& outputStream =
+                        plan.streams.at(outputStreamIndex);
+                if (outputStream.storageClass == StorageClass::StreamRef) {
+                    // The executor reads this alias during the final output
+                    // copy.
+                    streamLifetimes.at(outputStreamIndex).lastUse =
+                            DecodeExecutionStage::decodeEnd();
+                }
+                // A string stream keeps its `uint32_t` lengths in a table
+                // separate from its data. Other streams have no table, so the
+                // second call adds nothing for them.
+                addStorageRequirement(
+                        requirements,
+                        outputStreamIndex,
+                        {
+                                .region      = StreamRegion::Data,
+                                .arena       = ArenaClass::Destination,
+                                .finalOutput = finalOutput,
+                                .lifetime    = wholeDecodeLifetime,
+                                .size      = outputStream.storageSize.dataBytes,
+                                .alignment = destinationDataAlignment(
+                                        outputStream.shape),
+                        });
+                addStorageRequirement(
+                        requirements,
+                        outputStreamIndex,
+                        {
+                                .region      = StreamRegion::StringLengths,
+                                .arena       = ArenaClass::Destination,
+                                .finalOutput = finalOutput,
+                                .lifetime    = wholeDecodeLifetime,
+                                .size        = outputStream.storageSize
+                                                .stringLengthsBytes,
+                                .alignment = alignof(uint32_t),
+                        });
+                isFinalOutput.at(outputStreamIndex) = true;
             }
-            // A string stream keeps its `uint32_t` lengths in a table separate
-            // from its data. Other streams have no table, so the second call
-            // adds nothing for them.
-            addStorageRequirement(
-                    requirements,
-                    outputStreamIndex,
-                    {
-                            .region      = StreamRegion::Data,
-                            .arena       = ArenaClass::Destination,
-                            .finalOutput = outputIndex,
-                            .lifetime    = wholeDecodeLifetime,
-                            .size        = outputStream.storageSize.dataBytes,
-                            .alignment   = destinationDataAlignment(
-                                    outputStream.shape),
-                    });
-            addStorageRequirement(
-                    requirements,
-                    outputStreamIndex,
-                    {
-                            .region      = StreamRegion::StringLengths,
-                            .arena       = ArenaClass::Destination,
-                            .finalOutput = outputIndex,
-                            .lifetime    = wholeDecodeLifetime,
-                            .size = outputStream.storageSize.stringLengthsBytes,
-                            .alignment = alignof(uint32_t),
-                    });
-            isFinalOutput.at(outputStreamIndex) = true;
         }
     }
 
