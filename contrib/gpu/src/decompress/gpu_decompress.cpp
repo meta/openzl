@@ -342,6 +342,12 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     DCtx dctx;
+    // The GPU decoder checks no checksum on the host. The check belongs on
+    // the device bytes that the kernels read (T297312590).
+    ZL_ERR_IF_ERR(ZL_DCtx_setParameter(
+            dctx.get(),
+            ZL_DParam_checkCompressedChecksum,
+            ZL_TernaryParam_disable));
     ZL_ERR_IF_ERR(DCTX_initFromFrameInfo(dctx.get(), frameInfo));
 
     std::vector<GPUChunk> collectedChunks;
