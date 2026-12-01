@@ -1,0 +1,37 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+
+#include "contrib/gpu/src/decompress/gpu_decompress.h"
+#include "openzl/zl_errors.h"
+
+namespace openzl::gpu::testkit {
+
+/**
+ * Copies @p frame to device memory, decodes it with ZL_CUDA_decompress into
+ * a device buffer of @p dstCapacity bytes, and returns the decoded bytes.
+ * Sets @p code to the error code, and returns nothing on an error.
+ */
+std::string decompressOnGpu(
+        const std::string& frame,
+        size_t dstCapacity,
+        ZL_ErrorCode& code);
+
+/// As decompressOnGpu, but decodes with ZL_GPU_DCtx_decompress and @p dctx.
+std::string decompressOnGpuWithDCtx(
+        ZL_GPU_DCtx* dctx,
+        const std::string& frame,
+        size_t dstCapacity,
+        ZL_ErrorCode& code);
+
+/// As decompressOnGpu, but decodes @p frame from pageable host memory with
+/// ZL_CUDA_decompressFrames and one frame that has only a host copy.
+std::string decompressHostFrameOnGpu(
+        const std::string& frame,
+        size_t dstCapacity,
+        ZL_ErrorCode& code);
+
+} // namespace openzl::gpu::testkit

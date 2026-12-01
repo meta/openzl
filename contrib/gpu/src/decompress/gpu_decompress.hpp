@@ -218,6 +218,20 @@ class DCtx {
             poly::span<const std::byte> src_d,
             void* stream);
 
+    /**
+     * Same as @c ZL_GPU_DCtx_decompressFrames.
+     *
+     * @param dsts_d The output buffer of each frame.
+     * @param dstSizes Receives the decompressed size of each frame, or is
+     * empty.
+     * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+     */
+    ZL_Report decompressFrames(
+            poly::span<const poly::span<std::byte>> dsts_d,
+            poly::span<size_t> dstSizes,
+            poly::span<const ZL_GPU_Frame> frames,
+            void* stream);
+
    private:
     Device* device_ = nullptr;
 };
