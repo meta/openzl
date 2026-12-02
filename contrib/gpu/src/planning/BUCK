@@ -29,6 +29,7 @@ cpp_library(
         "../codecs/constant:plan_constant_output",
         "../codecs/conversion:plan_conversion_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
+        "../codecs/zstd:plan_zstd_output",
     ],
     exported_deps = ["../common:codec_decode_planning"],
 )
