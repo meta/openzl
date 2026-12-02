@@ -27,11 +27,13 @@ cpp_library(
     },
     header_namespace = "",
     deps = [
+        "../allocation:decode_resources",
         "../execution:decode_executor",
     ],
     exported_deps = [
         "../../../..:zstronglib",
         "../../../../cpp:openzl_cpp",
+        "../common:executor",
         "../common:result",
         "../device:device",
         "../planning:decode_planner",
@@ -84,6 +86,7 @@ cpp_unittest(
         "../../testkit:host_frame",
         "../../testkit:host_memory_device",
         "../../testkit:testkit",
+        "../../testkit:thread_pool_executor",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
     ],
@@ -176,7 +179,7 @@ cpp_unittest(
     ),
     deps = [
         "../../testkit:testkit",
-        "../codecs/float_deconstruct:bf16_test_frames",
+        "../codecs/float_deconstruct:float_deconstruct_test_frames",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
         ":decompress_cuda",

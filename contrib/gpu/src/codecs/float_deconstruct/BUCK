@@ -13,13 +13,33 @@ load("../../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
 
-# bf16 run descriptor and element decode, free of CUDA headers so that host
+# The element range template that every float_deconstruct element type uses,
+# free of CUDA headers so that host code shares it with the kernels.
+cpp_library(
+    # @autodeps-skip
+    name = "float_deconstruct_element_range",
+    headers = relative_headers(["float_deconstruct_element_range.hpp"]),
+    header_namespace = "",
+)
+
+# bf16 element range and element decode, free of CUDA headers so that host
 # code shares them with the kernels.
 cpp_library(
     # @autodeps-skip
     name = "float_deconstruct_bf16",
     headers = relative_headers(["float_deconstruct_bf16.hpp"]),
     header_namespace = "",
+    exported_deps = [":float_deconstruct_element_range"],
+)
+
+# f32 element range and element decode, free of CUDA headers so that host code
+# shares them with the kernels.
+cpp_library(
+    # @autodeps-skip
+    name = "float_deconstruct_f32",
+    headers = relative_headers(["float_deconstruct_f32.hpp"]),
+    header_namespace = "",
+    exported_deps = [":float_deconstruct_element_range"],
 )
 
 # Checks whether a float_deconstruct codec run fits a kernel, and builds the
@@ -32,25 +52,60 @@ cpp_library(
     header_namespace = "",
     deps = ["../../../../..:zstronglib"],
     exported_deps = [
+        "../../../../..:zstronglib",
         "../../common:codec_decode_execution",
-        ":float_deconstruct_bf16",
     ],
+)
+
+# The float_deconstruct code that every kernel shares, on every runtime: the
+# element layouts, the element range, and the binding.
+cpp_library(
+    # @autodeps-skip
+    name = "float_deconstruct_codec",
+    headers = relative_headers(["float_deconstruct_codec.hpp"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../common:element_types",
+        ":decode_float_deconstruct_binding",
+        ":float_deconstruct_bf16",
+        ":float_deconstruct_element_range",
+        ":float_deconstruct_f32",
+    ],
+)
+
+# FloatDeconstructKernel<Elt> for the CUDA runtime, with one header for the
+# vector step of each element type.
+cpp_library(
+    # @autodeps-skip
+    name = "float_deconstruct_kernel",
+    headers = relative_headers([
+        "float_deconstruct_kernel.cuh",
+        "float_deconstruct_kernel_bf16.cuh",
+        "float_deconstruct_kernel_f32.cuh",
+    ]),
+    header_namespace = "",
+    exported_deps = [
+        "../../common:cuda_kernel",
+        "../../common:elementwise_kernel",
+        ":float_deconstruct_codec",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # The decode kernels of float_deconstruct for the CUDA runtime.
 cpp_library(
     # @autodeps-skip
     name = "decode_float_deconstruct_cuda",
-    srcs = ["decode_float_deconstruct_cuda.cpp"],
+    srcs = ["decode_float_deconstruct_cuda.cu"],
     headers = relative_headers(["decode_float_deconstruct_cuda.hpp"]),
     header_namespace = "",
-    deps = [
-        "../../../../..:zstronglib",
-        ":decode_float_deconstruct_bf16",
-        ":decode_float_deconstruct_binding",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [":float_deconstruct_kernel"],
+    exported_deps = [
+        "../../../../../cpp:openzl_cpp",
+        "../../common:codec_decode_execution",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
-    external_deps = [("cuda", None, "cuda-lazy")],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
@@ -73,28 +128,32 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../../testkit:launch_runs",
         "../../common:cuda_error",
         "../../common:cuda_raii",
         "../../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
-        ":bf16_test_frames",
         ":decode_float_deconstruct_cuda",
+        ":float_deconstruct_f32",
+        ":float_deconstruct_test_frames",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
-# Encoded bf16 float_deconstruct streams from real frames, for decoder tests.
+# Encoded bf16 and f32 float_deconstruct streams from real frames, for decoder
+# tests.
 cpp_library(
     # @autodeps-skip
-    name = "bf16_test_frames",
-    srcs = ["tests/bf16_test_frames.cpp"],
-    headers = relative_headers(["tests/bf16_test_frames.h"]),
+    name = "float_deconstruct_test_frames",
+    srcs = ["tests/float_deconstruct_test_frames.cpp"],
+    headers = relative_headers(["tests/float_deconstruct_test_frames.h"]),
     header_namespace = "",
     deps = [
         "../../../../..:zstronglib",
         "../../../../../cpp:openzl_cpp",
         "../../../testkit:testkit",
         "fbsource//third-party/googletest:gtest",
+        ":float_deconstruct_f32",
     ],
 )
 
@@ -106,29 +165,9 @@ cpp_unittest(
     deps = [
         "../../../../..:zstronglib",
         "fbsource//third-party/googletest:gtest",
-        ":bf16_test_frames",
-        ":decode_float_deconstruct_binding",
+        ":float_deconstruct_codec",
+        ":float_deconstruct_test_frames",
     ],
-)
-
-# GPU decode kernel for the bfloat16 float_deconstruct codec.
-cpp_library(
-    # @autodeps-skip
-    name = "decode_float_deconstruct_bf16",
-    srcs = ["decode_float_deconstruct_bf16.cu"],
-    headers = relative_headers(["decode_float_deconstruct_bf16.cuh"]),
-    header_namespace = "",
-    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
-    deps = [
-        "../../common:cuda_error",
-        "../../common:cuda_raii",
-    ],
-    exported_deps = [
-        "../../common:cuda_launch",
-        "../../common:slice_plan",
-        ":float_deconstruct_bf16",
-    ],
-    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # Header-only float_deconstruct-specific device staging shared by the benchmark
@@ -142,7 +181,7 @@ cpp_library(
     exported_deps = [
         "../../common:cuda_error",
         "../../common:cuda_raii",
-        ":decode_float_deconstruct_bf16",
+        ":float_deconstruct_bf16",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -159,7 +198,7 @@ cpp_binary(
         "../../bench:gpu_bench",
         "../../common:cuda_error",
         ":bf16_decon_element_ranges",
-        ":decode_float_deconstruct_bf16",
+        ":float_deconstruct_kernel",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -185,7 +224,7 @@ cpp_unittest(
         "../../common:cuda_error",
         "fbsource//third-party/googletest:gtest",
         ":bf16_decon_element_ranges",
-        ":decode_float_deconstruct_bf16",
+        ":float_deconstruct_kernel",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
