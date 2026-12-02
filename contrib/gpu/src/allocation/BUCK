@@ -68,7 +68,6 @@ cpp_library(
     exported_deps = [
         "../../../../cpp:openzl_cpp",
         "../common:result",
-        "../device:device",
         ":arena_addresses",
     ],
 )

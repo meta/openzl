@@ -2,11 +2,12 @@
 
 #include "contrib/gpu/src/allocation/decode_resources.hpp"
 
+#include <algorithm>
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 #include "openzl/common/errors_internal.h"
+#include "openzl/shared/overflow.h"
 
 namespace openzl::gpu {
 namespace {
@@ -19,7 +20,51 @@ bool isOutputArena(const AllocationArena& arena)
             && arena.region == StreamRegion::Data;
 }
 
+/// Bytes from @p offset to the next multiple of @p alignment, a power of two.
+size_t paddingTo(size_t offset, size_t alignment)
+{
+    return (-offset) & (alignment - 1);
+}
+
 } // namespace
+
+ZL_Report placeAligned(size_t size, size_t alignment, size_t& end)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    size_t offset = 0;
+    size_t newEnd = 0;
+    ZL_ERR_IF(
+            ZL_overflowAddST(end, paddingTo(end, alignment), &offset)
+                    || ZL_overflowAddST(offset, size, &newEnd),
+            integerOverflow,
+            "The end of %zu bytes does not fit in size_t",
+            size);
+    end = newEnd;
+    return ZL_returnValue(offset);
+}
+
+ZL_Report workspaceSizeOf(const AllocationLayout& layout)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    size_t size = 0;
+    for (const AllocationArena& arena : layout.arenas) {
+        if (arena.arenaClass == ArenaClass::StreamArena) {
+            ZL_ERR_IF_ERR(placeAligned(arena.size, arena.alignment, size));
+        }
+    }
+    return ZL_returnValue(size);
+}
+
+size_t workspaceAlignmentOf(const AllocationLayout& layout)
+{
+    size_t alignment = 1;
+    for (const AllocationArena& arena : layout.arenas) {
+        if (arena.arenaClass == ArenaClass::StreamArena) {
+            alignment = std::max(alignment, arena.alignment);
+        }
+    }
+    return alignment;
+}
 
 std::vector<size_t> outputSizesOf(
         const AllocationLayout& layout,
@@ -35,7 +80,6 @@ std::vector<size_t> outputSizesOf(
 }
 
 Result<DecodeResources> DecodeResources::create(
-        const Stream& stream,
         const AllocationLayout& layout,
         const DecodeBuffers& buffers)
 {
@@ -70,30 +114,31 @@ Result<DecodeResources> DecodeResources::create(
                 output,
                 arena.alignment);
     }
-    // On an error below, the destructor frees what was allocated.
-    DecodeResources resources{ stream, layout };
+    ZL_ERR_IF(
+            !buffers.workspace_d.empty()
+                    && buffers.workspace_d.data() == nullptr,
+            parameter_invalid,
+            "The workspace buffer must not be null");
+    ZL_TRY_LET_CONST(size_t, workspaceSize, workspaceSizeOf(layout));
+    const uintptr_t workspace =
+            reinterpret_cast<uintptr_t>(buffers.workspace_d.data());
+    ZL_ERR_IF(
+            buffers.workspace_d.size() < workspaceSize
+                    || paddingTo(workspace, workspaceAlignmentOf(layout)) != 0,
+            parameter_invalid,
+            "The workspace buffer does not hold the workspace arenas");
+    DecodeResources resources{ layout };
+    size_t workspaceEnd = 0;
     for (const AllocationArena& arena : layout.arenas) {
-        ZL_ERR_IF_ERR(resources.addArenaAddress(arena, buffers));
+        ZL_ERR_IF_ERR(resources.addArenaAddress(arena, buffers, workspaceEnd));
     }
-    return std::move(resources);
+    return resources;
 }
 
-DecodeResources::DecodeResources(
-        const Stream& stream,
-        const AllocationLayout& layout)
-        : stream_{ stream }, layout_{ &layout }
+DecodeResources::DecodeResources(const AllocationLayout& layout)
+        : layout_{ &layout }
 {
-    // addArenaAddress pushes after the memory exists, so these must not
-    // grow then.
     addresses_d_.reserve(layout.arenas.size());
-    owned_d_.reserve(layout.arenas.size());
-}
-
-DecodeResources::~DecodeResources()
-{
-    for (void* const ptr_d : owned_d_) {
-        stream_.deallocate(ptr_d);
-    }
 }
 
 ArenaAddresses DecodeResources::addresses() const noexcept
@@ -103,15 +148,19 @@ ArenaAddresses DecodeResources::addresses() const noexcept
 
 ZL_Report DecodeResources::addArenaAddress(
         const AllocationArena& arena,
-        const DecodeBuffers& buffers)
+        const DecodeBuffers& buffers,
+        size_t& workspaceEnd)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     if (arena.arenaClass == ArenaClass::StreamArena) {
-        void* allocated_d = nullptr;
-        ZL_ERR_IF_ERR(
-                stream_.allocate(arena.size, arena.alignment, allocated_d));
-        owned_d_.push_back(allocated_d);
-        addresses_d_.push_back(static_cast<std::byte*>(allocated_d));
+        // create checked that the workspace buffer holds workspaceSizeOf
+        // bytes. workspaceSizeOf places the arenas with placeAligned in the
+        // same order, so the arena ends inside the buffer.
+        ZL_TRY_LET_CONST(
+                size_t,
+                offset,
+                placeAligned(arena.size, arena.alignment, workspaceEnd));
+        addresses_d_.push_back(buffers.workspace_d.data() + offset);
     } else {
         // create checked that every destination arena has a caller buffer.
         addresses_d_.push_back(buffers.outputs[*arena.finalOutput].data());

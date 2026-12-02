@@ -263,6 +263,26 @@ class CudaDevice final : public Device {
     CudaDevice() : Device(cudaKernelTable()) {}
 
    protected:
+    bool doNamesOneStream(void* native) const override
+    {
+        return native != nullptr && native != cudaStreamLegacy
+                && native != cudaStreamPerThread;
+    }
+
+    bool doIsCapturing(void* native) const override
+    {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(native), &status)
+            != cudaSuccess) {
+            // Capture on another stream can make this query fail, for
+            // example for the legacy default stream. A failed query means
+            // that a capture is active.
+            clearLastError();
+            return true;
+        }
+        return status != cudaStreamCaptureStatusNone;
+    }
+
     ZL_Report doCheckStream(void* native) override
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -306,9 +326,10 @@ class CudaDevice final : public Device {
                 copies, static_cast<cudaStream_t>(native));
     }
 
-    ZL_Report doDecodeBatch(
+    ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* native) override
@@ -316,8 +337,13 @@ class CudaDevice final : public Device {
         // Clears only an error that the batch set. An error that the caller
         // left pending before the call stays for the caller.
         cudaError_t const pending = cudaPeekAtLastError();
-        ZL_Report const result    = Device::doDecodeBatch(
-                kernel, runs, scratch_d, scratchBytes, native);
+        ZL_Report const result    = Device::doLaunchBatch(
+                kernel,
+                choices,
+                descriptors_h,
+                scratch_d,
+                scratchBytes,
+                native);
         if (cudaPeekAtLastError() != pending) {
             clearLastError();
         }

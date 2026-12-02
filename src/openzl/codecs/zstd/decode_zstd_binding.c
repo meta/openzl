@@ -23,20 +23,27 @@ size_t DIZSTD_sizeofDCtx(const void* state)
     return state == NULL ? 0 : ZSTD_sizeof_DCtx((const ZSTD_DCtx*)state);
 }
 
-static bool useMagicless(ZL_Decoder const* dictx)
+ZL_RESULT_OF(DI_ZstdInputInfo)
+DI_zstd_readInputInfo(
+        const void* src,
+        size_t srcSize,
+        uint32_t formatVersion,
+        ZL_OperationContext* opCtx)
 {
-    return DI_getFrameFormatVersion(dictx) >= 9;
-}
+    ZL_RESULT_DECLARE_SCOPE(DI_ZstdInputInfo, opCtx);
+    uint8_t const* ptr       = (uint8_t const*)src;
+    uint8_t const* const end = ptr + srcSize;
 
-static ZL_RESULT_OF(uint64_t)
-        getFrameContentSize(ZL_Decoder* dictx, void const* src, size_t srcSize)
-{
-    ZL_RESULT_DECLARE_SCOPE(uint64_t, dictx);
+    ZL_TRY_LET(uint64_t, dstEltWidth, ZL_varintDecode(&ptr, end));
+    ZL_ERR_IF_EQ(dstEltWidth, 0, corruption);
+    size_t const frameOffset = (size_t)(ptr - (uint8_t const*)src);
+
+    // See encode_zstd_binding.c for the magicless format.
     ZSTD_format_e const format =
-            useMagicless(dictx) ? ZSTD_f_zstd1_magicless : ZSTD_f_zstd1;
+            formatVersion >= 9 ? ZSTD_f_zstd1_magicless : ZSTD_f_zstd1;
     ZSTD_frameHeader frameHeader;
-    size_t const ret =
-            ZSTD_getFrameHeader_advanced(&frameHeader, src, srcSize, format);
+    size_t const ret = ZSTD_getFrameHeader_advanced(
+            &frameHeader, ptr, srcSize - frameOffset, format);
     ZL_ERR_IF(
             ZSTD_isError(ret),
             corruption,
@@ -53,7 +60,20 @@ static ZL_RESULT_OF(uint64_t)
             ZSTD_CONTENTSIZE_UNKNOWN,
             corruption,
             "content size not present");
-    return ZL_RESULT_WRAP_VALUE(uint64_t, frameHeader.frameContentSize);
+    ZL_ERR_IF_NE(
+            frameHeader.frameContentSize % dstEltWidth,
+            0,
+            corruption,
+            "content size not multiple of element width");
+
+    DI_ZstdInputInfo const info = {
+        .dstEltWidth = (size_t)dstEltWidth,
+        .dstSize     = frameHeader.frameContentSize,
+        .frameOffset = frameOffset,
+        .dictID      = frameHeader.dictID,
+        .magicless   = format == ZSTD_f_zstd1_magicless,
+    };
+    return ZL_RESULT_WRAP_VALUE(DI_ZstdInputInfo, info);
 }
 
 ZL_Report DI_zstd(ZL_Decoder* dictx, ZL_Input const* ins[])
@@ -66,20 +86,20 @@ ZL_Report DI_zstd(ZL_Decoder* dictx, ZL_Input const* ins[])
     ZL_ASSERT_EQ(ZL_Input_type(in), ZL_Type_serial);
     ZL_ASSERT_EQ(ZL_Input_eltWidth(in), 1);
 
-    uint8_t const* src          = (uint8_t const*)ZL_Input_ptr(in);
-    uint8_t const* const srcEnd = src + ZL_Input_numElts(in);
-
-    ZL_TRY_LET(uint64_t, dstEltWidth, ZL_varintDecode(&src, srcEnd));
-    ZL_ERR_IF_EQ(dstEltWidth, 0, corruption);
-
-    size_t const srcSize = (size_t)(srcEnd - src);
-    ZL_TRY_LET(uint64_t, dstSize, getFrameContentSize(dictx, src, srcSize));
-    ZL_ERR_IF_NE(
-            dstSize % dstEltWidth,
-            0,
-            corruption,
-            "content size not multiple of element width");
-    size_t const dstNbElts = dstSize / dstEltWidth;
+    ZL_TRY_LET_CONST(
+            DI_ZstdInputInfo,
+            info,
+            DI_zstd_readInputInfo(
+                    ZL_Input_ptr(in),
+                    ZL_Input_numElts(in),
+                    DI_getFrameFormatVersion(dictx),
+                    ZL_GET_OPERATION_CONTEXT(dictx)));
+    uint8_t const* const src =
+            (uint8_t const*)ZL_Input_ptr(in) + info.frameOffset;
+    size_t const srcSize     = ZL_Input_numElts(in) - info.frameOffset;
+    size_t const dstEltWidth = info.dstEltWidth;
+    uint64_t const dstSize   = info.dstSize;
+    size_t const dstNbElts   = dstSize / dstEltWidth;
 
     ZL_Output* const out =
             ZL_Decoder_create1OutStream(dictx, dstNbElts, dstEltWidth);

@@ -11,11 +11,28 @@
 
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
-#include "openzl/shared/utils.h"
 #include "openzl/zl_data.h"
 
 namespace openzl::gpu {
 namespace {
+
+/// The planning bytes of @p stream, if it is stored and a planner reads them.
+StreamPlanningBytes planningBytesOf(
+        const DecodePlan& plan,
+        poly::span<const PreparedGpuChunkView> chunks,
+        PlannedStreamIndex stream)
+{
+    if (plan.streams.at(stream).storageClass != StorageClass::Stored) {
+        return {};
+    }
+    const size_t chunkIndex = plan.chunkOf(stream);
+    ZL_ASSERT_LT(chunkIndex, chunks.size());
+    const poly::span<const StreamPlanningBytes> planningBytes =
+            chunks[chunkIndex].streamPlanningBytes_h;
+    const size_t slot = plan.slotOf(chunkIndex, stream);
+    return slot < planningBytes.size() ? planningBytes[slot]
+                                       : StreamPlanningBytes{};
+}
 
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
@@ -66,10 +83,14 @@ Result<DecodeInfo> buildInfo(
         const size_t firstInput = info.inputs.size();
         for (const PlannedStreamIndex s : plan.inputsOf(run)) {
             const PlannedStream& stream = plan.streams.at(s);
+            const StreamPlanningBytes planningBytes =
+                    planningBytesOf(plan, chunks, s);
             info.inputs.push_back(
                     {
                             .shape            = stream.shape,
                             .availableStorage = stream.storageSize,
+                            .planningPrefix_h = planningBytes.prefix_h,
+                            .planningSuffix_h = planningBytes.suffix_h,
                     });
         }
         const size_t firstOutput = info.outputs.size();
@@ -143,14 +164,7 @@ Result<std::vector<PlannedDecodeBatch>> planBatches(
                 plannedBatch.codecRuns.push_back(waveRuns.at(i));
                 batchInfo.push_back(waveInfo.at(i));
             }
-            ZL_ERR_IF_ERR(kernel.scratchSize(batchInfo, plannedBatch.scratch));
-            ZL_ERR_IF(
-                    plannedBatch.scratch.alignment == 0
-                            || !ZL_isPow2(plannedBatch.scratch.alignment),
-                    logicError,
-                    "%s reported a scratch alignment that is not a power of "
-                    "two",
-                    kernel.name);
+            ZL_ERR_IF_ERR(kernel.measure(batchInfo, plannedBatch.measure));
             planned.push_back(std::move(plannedBatch));
         }
     }
@@ -243,8 +257,8 @@ class Binder {
     }
 
     /**
-     * Builds one @c BoundBatch for each batch: its runs, in the batch's order,
-     * with the addresses of their streams, and its scratch address.
+     * Binds the runs of each batch, in the batch's order, to the addresses of
+     * their streams.
      */
     void bindBatches()
     {
@@ -257,29 +271,15 @@ class Binder {
         bound_.inputs.reserve(info_.inputs.size());
         bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
-        bound_.batches.reserve(batches_.size());
-        for (size_t b = 0; b < batches_.size(); ++b) {
-            const PlannedDecodeBatch& batch = batches_[b];
-            const size_t firstRun           = bound_.codecRuns.size();
+        bound_.batchRuns.reserve(batches_.size());
+        for (const PlannedDecodeBatch& batch : batches_) {
+            const size_t firstRun = bound_.codecRuns.size();
             for (const PlannedCodecRunIndex r : batch.codecRuns) {
                 bindCodecRun(r);
             }
-            const std::optional<size_t> scratch =
-                    requirements_.batchScratch.at(b);
-            bound_.batches.push_back(
-                    {
-                            .kernel = batch.kernel,
-                            .runs =
-                                    poly::span<const BoundCodecRun>{
-                                            bound_.codecRuns }
-                                            .subspan(
-                                                    firstRun,
-                                                    batch.codecRuns.size()),
-                            .scratch_d    = scratch.has_value()
-                                       ? arenas_.addressOf(*scratch)
-                                       : nullptr,
-                            .scratchBytes = batch.scratch.bytes,
-                    });
+            bound_.batchRuns.push_back(
+                    poly::span<const BoundCodecRun>{ bound_.codecRuns }.subspan(
+                            firstRun, batch.codecRuns.size()));
         }
     }
 
@@ -376,31 +376,6 @@ Result<std::vector<PlannedDecodeBatch>> planDecodeBatches(
         return planBatches(device, schedule, info);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
-    }
-}
-
-void addScratchRequirements(
-        poly::span<const PlannedDecodeBatch> batches,
-        ExecutionRequirements& requirements)
-{
-    requirements.batchScratch.assign(batches.size(), std::nullopt);
-    for (size_t i = 0; i < batches.size(); ++i) {
-        const ScratchSize& scratch = batches[i].scratch;
-        if (scratch.bytes == 0) {
-            continue;
-        }
-        requirements.batchScratch.at(i) = requirements.requirements.size();
-        requirements.requirements.push_back(
-                {
-                        .content   = StorageContent::BatchScratch,
-                        .arena     = ArenaClass::StreamArena,
-                        .lifetime  = { .firstUse = DecodeExecutionStage::
-                                               decodeStart(),
-                                       .lastUse = DecodeExecutionStage::
-                                               decodeEnd() },
-                        .size      = scratch.bytes,
-                        .alignment = scratch.alignment,
-                });
     }
 }
 
