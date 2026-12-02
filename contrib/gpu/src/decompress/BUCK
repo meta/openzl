@@ -33,6 +33,7 @@ cpp_library(
     exported_deps = [
         "../../../..:zstronglib",
         "../../../../cpp:openzl_cpp",
+        "../common:executor",
         "../common:result",
         "../device:device",
         "../planning:decode_planner",
