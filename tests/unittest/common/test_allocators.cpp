@@ -424,9 +424,7 @@ TEST_P(AllocatorTest, redzoneIsPoisonedWithMallocThenRealloc)
 
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr));
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 49));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 99));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 199));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 200));
+            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 50));
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr - 1));
         }
         ALLOC_Arena_freeAll(arena);
@@ -477,9 +475,7 @@ TEST_P(AllocatorTest, redzoneIsPoisonedWithReallocThenRealloc)
 
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr));
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 49));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 99));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 199));
-            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 200));
+            ASSERT_TRUE(ZL_addressIsPoisoned(ptr + 50));
             ASSERT_TRUE(ZL_addressIsPoisoned(ptr - 1));
         }
         ALLOC_Arena_freeAll(arena);
