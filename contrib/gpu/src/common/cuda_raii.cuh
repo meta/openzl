@@ -10,8 +10,9 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 
 // Generic CUDA RAII helpers for GPU host code: owning device allocations, a
-// timing event, and stream-ordered scratch. Header-only, codec-agnostic; shared
-// by the device-staging harness, the benchmark driver, and the decode kernels.
+// timing event, a stream, and stream-ordered scratch. Header-only,
+// codec-agnostic; shared by the device-staging harness, the benchmark driver,
+// and the decode kernels.
 
 namespace openzl::gpu {
 
@@ -67,6 +68,32 @@ class CudaEvent {
 
    private:
     cudaEvent_t ev_{};
+};
+
+// A CUDA stream that the caller owns. A GPU decompression context rejects the
+// default streams, because their handles name a different stream on each GPU or
+// thread.
+class CudaStream {
+   public:
+    CudaStream()
+    {
+        ZL_CUDA_CHECK(cudaStreamCreate(&stream_));
+    }
+    ~CudaStream()
+    {
+        cudaStreamDestroy(stream_);
+    }
+
+    CudaStream(const CudaStream&)            = delete;
+    CudaStream& operator=(const CudaStream&) = delete;
+
+    cudaStream_t get() const
+    {
+        return stream_;
+    }
+
+   private:
+    cudaStream_t stream_{};
 };
 
 // Stream-ordered device scratch: frees on the same stream at scope exit, so an

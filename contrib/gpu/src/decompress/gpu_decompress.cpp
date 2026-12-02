@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -429,6 +430,108 @@ void DCtxPool::giveBack(poly::span<PreparedGPUChunk> chunks)
     }
 }
 
+DeviceMemoryBlock::DeviceMemoryBlock(DeviceMemoryBlock&& other) noexcept
+        : lifetime_{ other.lifetime_ },
+          stream_{ std::exchange(other.stream_, std::nullopt) },
+          block_d_{ std::exchange(other.block_d_, nullptr) },
+          size_{ std::exchange(other.size_, 0) },
+          alignment_{ std::exchange(other.alignment_, 1) }
+{
+}
+
+DeviceMemoryBlock& DeviceMemoryBlock::operator=(
+        DeviceMemoryBlock&& other) noexcept
+{
+    if (this != &other) {
+        reset();
+        lifetime_  = other.lifetime_;
+        stream_    = std::exchange(other.stream_, std::nullopt);
+        block_d_   = std::exchange(other.block_d_, nullptr);
+        size_      = std::exchange(other.size_, 0);
+        alignment_ = std::exchange(other.alignment_, 1);
+    }
+    return *this;
+}
+
+DeviceMemoryBlock::~DeviceMemoryBlock()
+{
+    reset();
+}
+
+ZL_Report DeviceMemoryBlock::checkStream(const Stream& stream) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (lifetime_ == Lifetime::oneCall) {
+        return ZL_returnSuccess();
+    }
+    ZL_ERR_IF(
+            !stream.device().namesOneStream(stream.native()),
+            parameter_invalid,
+            "Pass a stream that the caller created, not a default stream");
+    ZL_ERR_IF(
+            stream.device().isCapturing(stream.native()),
+            parameter_invalid,
+            "A context that keeps its device memory cannot decode on a stream "
+            "that is being captured into a graph");
+    return ZL_returnSuccess();
+}
+
+ZL_Report DeviceMemoryBlock::acquire(
+        const Stream& stream,
+        size_t size,
+        size_t alignment,
+        std::byte*& block_d)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            alignment == 0 || (alignment & (alignment - 1)) != 0,
+            parameter_invalid,
+            "The alignment %zu is not a power of two",
+            alignment);
+    ZL_ERR_IF_ERR(checkStream(stream));
+    const bool sameStream = stream_.has_value()
+            && &stream_->device() == &stream.device()
+            && stream_->native() == stream.native();
+    const bool aligned =
+            (reinterpret_cast<uintptr_t>(block_d_) & (alignment - 1)) == 0;
+    if (sameStream && size <= size_ && aligned) {
+        block_d = block_d_;
+        return ZL_returnSuccess();
+    }
+    const size_t newSize = sameStream ? std::max(size, size_) : size;
+    const size_t newAlignment =
+            sameStream ? std::max(alignment, alignment_) : alignment;
+    reset();
+    if (newSize != 0) {
+        void* allocated_d = nullptr;
+        ZL_ERR_IF_ERR(stream.allocate(newSize, newAlignment, allocated_d));
+        stream_.emplace(stream);
+        block_d_   = static_cast<std::byte*>(allocated_d);
+        size_      = newSize;
+        alignment_ = newAlignment;
+    }
+    block_d = block_d_;
+    return ZL_returnSuccess();
+}
+
+void DeviceMemoryBlock::release(const Stream&, std::byte*) noexcept
+{
+    if (lifetime_ == Lifetime::oneCall) {
+        reset();
+    }
+}
+
+void DeviceMemoryBlock::reset() noexcept
+{
+    if (block_d_ != nullptr) {
+        stream_->deallocate(block_d_);
+    }
+    stream_.reset();
+    block_d_   = nullptr;
+    size_      = 0;
+    alignment_ = 1;
+}
+
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
         const ParsedFrames& frames,
         DCtxPool& pool)
@@ -467,38 +570,6 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk)
 }
 
 namespace {
-
-/// Frees each device allocation in the order of the stream, after the work
-/// enqueued on it so far, including on an error path.
-class StreamOrderedAllocations {
-   public:
-    explicit StreamOrderedAllocations(const Stream& stream) : stream_(stream) {}
-    StreamOrderedAllocations(const StreamOrderedAllocations&) = delete;
-    StreamOrderedAllocations& operator=(const StreamOrderedAllocations&) =
-            delete;
-    StreamOrderedAllocations(StreamOrderedAllocations&&)            = delete;
-    StreamOrderedAllocations& operator=(StreamOrderedAllocations&&) = delete;
-    ~StreamOrderedAllocations()
-    {
-        for (void* const ptr_d : ptrs_d_) {
-            stream_.deallocate(ptr_d);
-        }
-    }
-
-    ZL_Report allocate(size_t size, size_t alignment, void*& ptr_d)
-    {
-        ptrs_d_.reserve(ptrs_d_.size() + 1);
-        ZL_Report const result = stream_.allocate(size, alignment, ptr_d);
-        if (!ZL_isError(result)) {
-            ptrs_d_.push_back(ptr_d);
-        }
-        return result;
-    }
-
-   private:
-    const Stream& stream_;
-    std::vector<void*> ptrs_d_;
-};
 
 /**
  * The plan for decompressing one @c ParsedFrames. It holds no device
@@ -626,9 +697,35 @@ ZL_Report placeFramesOnDevice(
 }
 
 /**
+ * Calls @c DeviceMemoryProvider::release when it goes out of scope, so every
+ * return after @c DeviceMemoryProvider::acquire releases the block.
+ */
+class ReleaseOnExit {
+   public:
+    ReleaseOnExit(
+            DeviceMemoryProvider& provider,
+            const Stream& stream,
+            std::byte* block_d) noexcept
+            : provider_{ provider }, stream_{ stream }, block_d_{ block_d }
+    {
+    }
+    ReleaseOnExit(const ReleaseOnExit&)            = delete;
+    ReleaseOnExit& operator=(const ReleaseOnExit&) = delete;
+    ~ReleaseOnExit()
+    {
+        provider_.release(stream_, block_d_);
+    }
+
+   private:
+    DeviceMemoryProvider& provider_;
+    const Stream& stream_;
+    std::byte* block_d_;
+};
+
+/**
  * Places @p frames on the device, then launches @p plan so that frame i decodes
- * into @c dsts_d[i]. The workspace and then the uploads take one block that it
- * allocates in the order of @p stream.
+ * into @c dsts_d[i]. The workspace and then the uploads take one block from
+ * @p deviceMemory.
  *
  * @param dstSizes Receives the decompressed size of each frame on success, and
  * 0 for a frame without chunks, or is empty.
@@ -638,7 +735,8 @@ ZL_Report launchDecompress(
         const ParsedFrames& frames,
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
-        poly::span<size_t> dstSizes)
+        poly::span<size_t> dstSizes,
+        DeviceMemoryProvider& deviceMemory)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const PlannedDecode& decode = plan.decode;
@@ -648,15 +746,10 @@ ZL_Report launchDecompress(
     ZL_ERR_IF(
             ZL_overflowAddST(workspaceSize, uploadSize, &blockSize),
             integerOverflow);
-    // Declared before the decode, so the free follows it on the stream.
-    StreamOrderedAllocations allocations{ stream };
     std::byte* block_d = nullptr;
-    if (blockSize != 0) {
-        void* allocated_d = nullptr;
-        ZL_ERR_IF_ERR(allocations.allocate(
-                blockSize, workspaceAlignmentOf(decode.layout), allocated_d));
-        block_d = static_cast<std::byte*>(allocated_d);
-    }
+    ZL_ERR_IF_ERR(deviceMemory.acquire(
+            stream, blockSize, workspaceAlignmentOf(decode.layout), block_d));
+    const ReleaseOnExit releaseBlock{ deviceMemory, stream, block_d };
     std::vector<const std::byte*> frames_d;
     ZL_ERR_IF_ERR(placeFramesOnDevice(
             stream, frames, block_d + workspaceSize, frames_d));
@@ -694,7 +787,8 @@ ZL_Report decompressChunks(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
         const ParsedFrames& frames,
-        DCtxPool& pool)
+        DCtxPool& pool,
+        DeviceMemoryProvider& deviceMemory)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const size_t numFrames = frames.frames.size();
@@ -711,8 +805,8 @@ ZL_Report decompressChunks(
     // a corrupt frame must fail in planning, before any upload starts.
     Result<DecompressPlan> plan = planDecompress(stream.device(), frames, pool);
     ZL_ERR_IF_ERR(plan.report());
-    const ZL_Report launched =
-            launchDecompress(stream, frames, plan.value(), dsts_d, dstSizes);
+    const ZL_Report launched = launchDecompress(
+            stream, frames, plan.value(), dsts_d, dstSizes, deviceMemory);
     // The launched decode reads no host state of the plan.
     pool.giveBack(plan.value().chunks);
     return launched;
@@ -914,9 +1008,13 @@ ZL_Report DCtx::decompress(
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    // Parsing can copy a frame on the stream and wait for it, so a stream that
+    // the block cannot serve fails first.
+    ZL_ERR_IF_ERR(deviceMemory_.checkStream(*gpuStream));
     ParsedFrames parsed;
     ZL_ERR_IF_ERR(parseFrames(*gpuStream, frames, parsed));
-    return decompressChunks(*gpuStream, dsts_d, dstSizes, parsed, dctxPool_);
+    return decompressChunks(
+            *gpuStream, dsts_d, dstSizes, parsed, dctxPool_, deviceMemory_);
 }
 
 } // namespace openzl::gpu
