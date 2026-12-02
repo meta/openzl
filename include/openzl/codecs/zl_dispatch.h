@@ -22,8 +22,9 @@ extern "C" {
 // Splitting instructions (sizes and tags) are provided by an External Parser
 // (necessarily).
 //
-// The External Parser is provided to the transform as a Generic Parameter,
-// using ID ZL_DISPATCH_PARSINGFN_PID.
+// The External Parser is provided to the transform as a Reference Parameter,
+// using ID ZL_DISPATCH_PARSINGFN_PID, and its opaque pointer using ID
+// ZL_DISPATCH_PARSING_OPAQUE_PTR_PID.
 // The declaration logic is abstracted behind
 // ZL_Compressor_registerDispatchNode().
 //
@@ -92,6 +93,7 @@ typedef ZL_DispatchInstructions (
         *ZL_DispatchParserFn)(ZL_DispatchState* state, const ZL_Input* in);
 
 #define ZL_DISPATCH_PARSINGFN_PID 519
+#define ZL_DISPATCH_PARSING_OPAQUE_PTR_PID 521
 
 ZL_NodeID ZL_Compressor_registerDispatchNode(
         ZL_Compressor* cgraph,

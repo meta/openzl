@@ -7,6 +7,7 @@
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h" // ZL_DLOG
 #include "openzl/compress/enc_interface.h" // eictx, ENC_refTypedStream, ZL_Encoder_getScratchSpace
+#include "openzl/compress/localparams.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/shared/varint.h"
 #include "openzl/zl_data.h"      // ZS2_Data_*
@@ -30,29 +31,19 @@ typedef struct {
 ZL_RESULT_DECLARE_TYPE(ZL_SplitInstructions);
 
 /**
- * Gets the external parser by checking through the local parameters for a
- * matching refParam. The reason why we cannot directly use
- * ZL_Encoder_getLocalCopyParam is function pointers are not serializable,
- * therefore we only check for refParams to ensure a deserialized compressor
- * cannot contain this parameter.
+ * Reads the external parser from the refParams. Function pointers are only
+ * meaningful in the process that registered them, so they travel as refParams,
+ * which serialization refuses to transport.
  */
 static SplitN_ExtParser_s getExtParser(ZL_Encoder const* eictx)
 {
     SplitN_ExtParser_s extParser = { NULL, NULL };
     const ZL_LocalParams* lp     = ZL_Encoder_getLocalParams(eictx);
-    for (size_t n = 0; n < lp->refParams.nbRefParams; n++) {
-        if (lp->refParams.refParams[n].paramId == ZL_SPLITN_PARSINGF_PID) {
-            // We use memcpy here to avoid compiler warnings about casting a
-            // const pointer to a function pointer.
-            memcpy(&extParser.f,
-                   &lp->refParams.refParams[n].paramRef,
-                   sizeof(extParser.f));
-        }
-        if (lp->refParams.refParams[n].paramId
-            == ZL_SPLITN_PARSING_OPAQUE_PTR_PID) {
-            extParser.opaque = lp->refParams.refParams[n].paramRef;
-        }
-    }
+    ZL_RefParam const fn = LP_getRefParamOnly(lp, ZL_SPLITN_PARSINGF_PID);
+    // memcpy avoids casting an object pointer to a function pointer.
+    memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
+    extParser.opaque =
+            LP_getRefParamOnly(lp, ZL_SPLITN_PARSING_OPAQUE_PTR_PID).paramRef;
     return extParser;
 }
 
