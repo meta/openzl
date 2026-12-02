@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_codec.hpp"
-#include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
+#include "contrib/gpu/src/codecs/float_deconstruct/tests/float_deconstruct_test_frames.h"
 #include "openzl/codecs/float_deconstruct/common_float_deconstruct_binding.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/zl_version.h"
@@ -20,30 +20,46 @@ namespace openzl::gpu {
 namespace {
 
 using Bf16Codec = FloatDeconstructCodec<BFloat16>;
+using F32Codec  = FloatDeconstructCodec<Float32>;
 
 /**
- * The encoded streams of one bf16 float_deconstruct frame, which are the
- * decoder's inputs, and storage for its output, bound into a codec run.
- * Not movable, because the run points into its own members.
+ * The encoded streams of one float_deconstruct frame of @p Word elements
+ * (bf16 or f32), which are the decoder's inputs, and storage for its output,
+ * bound into a codec run. Not movable, because the run points into its own
+ * members.
  */
-struct Bf16RunFixture {
-    explicit Bf16RunFixture(const std::vector<uint16_t>& values)
+template <typename Word>
+struct RunFixture {
+    static constexpr bool kIsBf16          = sizeof(Word) == sizeof(uint16_t);
+    static constexpr size_t kSignFracWidth = kIsBf16 ? 1 : kF32SignFracBytes;
+
+    explicit RunFixture(const std::vector<Word>& values)
     {
-        test::Bf16Streams streams = test::encodeBf16(values);
-        signFrac                  = std::move(streams.signFrac);
-        exponent                  = std::move(streams.exponent);
+        test::FloatDeconStreams streams = encode(values);
+        signFrac                        = std::move(streams.signFrac);
+        exponent                        = std::move(streams.exponent);
         output.resize(values.size());
         bind();
     }
 
-    Bf16RunFixture(const Bf16RunFixture&)            = delete;
-    Bf16RunFixture& operator=(const Bf16RunFixture&) = delete;
+    RunFixture(const RunFixture&)            = delete;
+    RunFixture& operator=(const RunFixture&) = delete;
+
+    static test::FloatDeconStreams encode(const std::vector<uint16_t>& values)
+    {
+        return test::encodeBf16(values);
+    }
+
+    static test::FloatDeconStreams encode(const std::vector<uint32_t>& values)
+    {
+        return test::encodeF32(values);
+    }
 
     void bind()
     {
         const size_t numElts = exponent.size();
         inputInfo[0]         = {
-                    .shape            = { ZL_Type_struct, numElts, 1 },
+                    .shape            = { ZL_Type_struct, numElts, kSignFracWidth },
                     .availableStorage = { signFrac.size(), 0 },
         };
         inputInfo[1] = {
@@ -51,8 +67,8 @@ struct Bf16RunFixture {
             .availableStorage = { exponent.size(), 0 },
         };
         outputInfo[0] = {
-            .shape       = { ZL_Type_numeric, numElts, sizeof(uint16_t) },
-            .storageSize = { output.size() * sizeof(uint16_t), 0 },
+            .shape       = { ZL_Type_numeric, numElts, sizeof(Word) },
+            .storageSize = { output.size() * sizeof(Word), 0 },
         };
         inputs[0]  = { .data_d = signFrac.data() };
         inputs[1]  = { .data_d = exponent.data() };
@@ -61,7 +77,9 @@ struct Bf16RunFixture {
                    .info    = { .transform          = { trt_standard,
                                                         ZL_StandardTransformID_float_deconstruct },
                                 .frameFormatVersion = ZL_MAX_FORMAT_VERSION,
-                                .codecHeader_h      = test::kBf16Header,
+                                .codecHeader_h      = kIsBf16
+                                             ? poly::span<const std::byte>{ test::kBf16Header }
+                                             : poly::span<const std::byte>{ test::kF32Header },
                                 .inputs             = inputInfo,
                                 .outputs            = outputInfo },
                    .inputs  = inputs,
@@ -71,13 +89,16 @@ struct Bf16RunFixture {
 
     std::vector<uint8_t> signFrac;
     std::vector<uint8_t> exponent;
-    std::vector<uint16_t> output;
+    std::vector<Word> output;
     std::array<InputStreamInfo, 2> inputInfo{};
     std::array<OutputStreamInfo, 1> outputInfo{};
     std::array<BoundInputStream, 2> inputs{};
     std::array<BoundOutputStream, 1> outputs{};
     BoundCodecRun run{};
 };
+
+using Bf16RunFixture = RunFixture<uint16_t>;
+using F32RunFixture  = RunFixture<uint32_t>;
 
 TEST(DecodeFloatDeconstructBindingTest, DescribesBoundBf16Run)
 {
@@ -225,6 +246,72 @@ TEST(DecodeFloatDeconstructBindingTest, AcceptsAnEmptyRunWithNullAddresses)
 
     ASSERT_TRUE(range.has_value());
     EXPECT_EQ(range->nbElts, 0);
+}
+
+TEST(DecodeFloatDeconstructBindingTest, DescribesBoundF32Run)
+{
+    // This fails if a valid f32 run is rejected, or if its descriptor swaps the
+    // two inputs or takes the wrong element count.
+    const std::vector<uint32_t> values = test::makeF32Values(1000, 5);
+    F32RunFixture fixture{ values };
+    ASSERT_EQ(fixture.signFrac.size(), values.size() * kF32SignFracBytes);
+
+    const std::optional<F32DeconElementRange> range =
+            F32Codec::asRange(fixture.run);
+
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->exponent, fixture.exponent.data());
+    EXPECT_EQ(range->signFrac, fixture.signFrac.data());
+    EXPECT_EQ(range->dst, fixture.output.data());
+    EXPECT_EQ(range->nbElts, values.size());
+}
+
+TEST(DecodeFloatDeconstructBindingTest, TellsBf16AndF32RunsApart)
+{
+    // Each element type has its own kernel, so each run must match exactly one
+    // check. This fails if a run matches the other type's check.
+    const Bf16RunFixture bf16{ test::makeBf16Values(1000, 6) };
+    const F32RunFixture f32{ test::makeF32Values(1000, 7) };
+
+    EXPECT_TRUE(Bf16Codec::accepts(bf16.run.info));
+    EXPECT_FALSE(F32Codec::accepts(bf16.run.info));
+    EXPECT_TRUE(F32Codec::accepts(f32.run.info));
+    EXPECT_FALSE(Bf16Codec::accepts(f32.run.info));
+}
+
+TEST(DecodeFloatDeconstructBindingTest, RejectsF32RunsItCannotDecode)
+{
+    // The f32 check uses the f32 widths. This fails if a run with bf16 widths
+    // or too little signFrac storage is described as an f32 run.
+    const std::vector<uint32_t> values = test::makeF32Values(1000, 8);
+    const std::vector<
+            std::pair<const char*, std::function<void(F32RunFixture&)>>>
+            cases{
+                { "bf16 header",
+                  [](F32RunFixture& f) {
+                      f.run.info.codecHeader_h = test::kBf16Header;
+                  } },
+                { "1-byte signFrac",
+                  [](F32RunFixture& f) { f.inputInfo[0].shape.eltWidth = 1; } },
+                { "2-byte output",
+                  [](F32RunFixture& f) {
+                      f.outputInfo[0].shape.eltWidth = 2;
+                  } },
+                { "short signFrac",
+                  [](F32RunFixture& f) {
+                      f.inputInfo[0].availableStorage.dataBytes -= 1;
+                  } },
+                { "short output",
+                  [](F32RunFixture& f) {
+                      f.outputInfo[0].storageSize.dataBytes -= 1;
+                  } },
+            };
+
+    for (const auto& [name, breakRun] : cases) {
+        F32RunFixture fixture{ values };
+        breakRun(fixture);
+        EXPECT_FALSE(F32Codec::asRange(fixture.run).has_value()) << name;
+    }
 }
 
 } // namespace

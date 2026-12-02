@@ -13,6 +13,7 @@
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_binding.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_bf16.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_element_range.hpp"
+#include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_f32.hpp"
 #include "contrib/gpu/src/common/element_types.hpp"
 
 namespace openzl::gpu {
@@ -36,6 +37,20 @@ struct FloatDeconstructLayout<BFloat16> {
             const uint8_t* signFrac)
     {
         return decodeBf16Elt(exponent, signFrac[0]);
+    }
+};
+
+template <>
+struct FloatDeconstructLayout<Float32> {
+    static constexpr FLTDECON_ElementType_e kElementType =
+            FLTDECON_ElementType_float32;
+    static constexpr size_t kSignFracBytes = kF32SignFracBytes;
+
+    ZL_GPU_HOST_DEVICE_INLINE static uint32_t decodeElt(
+            uint8_t exponent,
+            const uint8_t* signFrac)
+    {
+        return decodeF32Elt(exponent, readF32SignFrac(signFrac));
     }
 };
 

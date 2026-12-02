@@ -14,7 +14,7 @@
 #include <cuda_runtime.h>
 #include <unistd.h>
 
-#include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
+#include "contrib/gpu/src/codecs/float_deconstruct/tests/float_deconstruct_test_frames.h"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
@@ -90,6 +90,33 @@ TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)
             << ZL_ErrorCode_toString(hostCode);
 }
 
+TEST(GpuDecompressEndToEndTest, DecodesF32FloatDeconstructInTwoChunks)
+{
+    // The f32 kernel decodes both chunks in one batch. This fails if the f32
+    // runs do not reach the f32 kernel, or decode to wrong bytes.
+    const std::vector<uint32_t> values = test::makeF32Values(150000, 13);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID f32 = compressor.buildStaticGraph(
+            nodes::Float32Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    const GraphID graph     = nodes::ConvertSerialToNumLE32{}(compressor, f32);
+    const std::string frame = testkit::makeMultiChunkFrame(
+            compressor,
+            {
+                    testkit::ChunkSpec{ 50000 * sizeof(uint32_t), graph },
+                    testkit::ChunkSpec{ 100000 * sizeof(uint32_t), graph },
+            },
+            Input::refSerial(values.data(), values.size() * sizeof(uint32_t)));
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::string decoded = testkit::decompressOnGpu(
+            frame, values.size() * sizeof(uint32_t), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, bytesOf(values));
+}
+
 TEST(GpuDecompressEndToEndTest, CopiesAStoredFrame)
 {
     // No codec runs. This fails if the terminal copy of a stored output does
@@ -115,21 +142,23 @@ TEST(GpuDecompressEndToEndTest, CopiesAStoredFrame)
 
 TEST(GpuDecompressEndToEndTest, ReportsACodecWithoutAGpuKernel)
 {
-    // The planner sizes float32 float_deconstruct, but no CUDA kernel decodes
-    // it. This fails if the decode starts anyway or reports success.
-    std::vector<float> values(20000);
-    for (size_t i = 0; i < values.size(); ++i) {
-        values[i] = static_cast<float>(i) * 0.5F;
-    }
+    // The planner sizes fp16 float_deconstruct, but no CUDA kernel decodes it.
+    // This fails if the decode starts anyway or reports success.
+    const std::vector<uint16_t> values = test::makeBf16Values(20000, 12);
     Compressor compressor;
     compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
-    const std::string frame = testkit::makeFrameNodeToStore(
+    const GraphID fp16 = compressor.buildStaticGraph(
+            nodes::Float16Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    // A serial output keeps the missing kernel as the only reason to fail.
+    const std::string frame = testkit::makeFrameWithGraph(
             compressor,
-            nodes::Float32Deconstruct::node,
-            Input::refNumeric<float>(values.data(), values.size()));
+            nodes::ConvertSerialToNumLE16{}(compressor, fp16),
+            Input::refSerial(values.data(), values.size() * sizeof(uint16_t)));
     ZL_ErrorCode code = ZL_ErrorCode_no_error;
 
-    (void)testkit::decompressOnGpu(frame, values.size() * sizeof(float), code);
+    (void)testkit::decompressOnGpu(
+            frame, values.size() * sizeof(uint16_t), code);
 
     EXPECT_EQ(code, ZL_ErrorCode_temporaryLibraryLimitation);
 }
