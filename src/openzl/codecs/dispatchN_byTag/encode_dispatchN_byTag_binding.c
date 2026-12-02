@@ -3,7 +3,8 @@
 #include "openzl/codecs/dispatchN_byTag/encode_dispatchN_byTag_binding.h"
 #include "openzl/codecs/dispatchN_byTag/encode_dispatchN_byTag_kernel.h"
 #include "openzl/common/assertion.h"
-#include "openzl/common/logging.h"            // ZL_DLOG
+#include "openzl/common/logging.h" // ZL_DLOG
+#include "openzl/compress/localparams.h"
 #include "openzl/shared/mem.h"                // ZL_memset
 #include "openzl/shared/numeric_operations.h" // NUMOP_*
 #include "openzl/zl_graph_api.h"
@@ -45,16 +46,21 @@ typedef struct {
 
 ZL_RESULT_DECLARE_TYPE(ZL_DispatchInstructions);
 
-static DispatchNBT_ExtParser_s const* getExtParser(ZL_Encoder const* eictx)
+/**
+ * Reads the external parser from the refParams. Function pointers are only
+ * meaningful in the process that registered them, so they travel as refParams,
+ * which serialization refuses to transport.
+ */
+static DispatchNBT_ExtParser_s getExtParser(ZL_Encoder const* eictx)
 {
-    ZL_CopyParam const gpParsef =
-            ZL_Encoder_getLocalCopyParam(eictx, ZL_DISPATCH_PARSINGFN_PID);
-
-    if (gpParsef.paramId != ZL_DISPATCH_PARSINGFN_PID) {
-        return NULL;
-    }
-
-    return (const DispatchNBT_ExtParser_s*)gpParsef.paramPtr;
+    DispatchNBT_ExtParser_s extParser = { NULL, NULL };
+    const ZL_LocalParams* const lp    = ZL_Encoder_getLocalParams(eictx);
+    ZL_RefParam const fn = LP_getRefParamOnly(lp, ZL_DISPATCH_PARSINGFN_PID);
+    // memcpy avoids casting an object pointer to a function pointer.
+    memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
+    extParser.opaque =
+            LP_getRefParamOnly(lp, ZL_DISPATCH_PARSING_OPAQUE_PTR_PID).paramRef;
+    return extParser;
 }
 
 static ZL_RESULT_OF(ZL_DispatchInstructions)
@@ -69,8 +75,10 @@ static ZL_RESULT_OF(ZL_DispatchInstructions)
         return ZL_RESULT_WRAP_VALUE(ZL_DispatchInstructions, si);
     }
 
-    ZL_RefParam const param =
-            ZL_Encoder_getLocalParam(eictx, ZL_DISPATCH_INSTRUCTIONS_PID);
+    // Reference parameters only: the instructions hold pointers, so a
+    // caller-supplied copy parameter must not be able to stand in for them.
+    ZL_RefParam const param = LP_getRefParamOnly(
+            ZL_Encoder_getLocalParams(eictx), ZL_DISPATCH_INSTRUCTIONS_PID);
     if (param.paramRef != NULL) {
         ZL_DispatchInstructions const* instructions =
                 (ZL_DispatchInstructions const*)param.paramRef;
@@ -79,10 +87,9 @@ static ZL_RESULT_OF(ZL_DispatchInstructions)
 
     ZL_DispatchState state = { eictx, NULL };
 
-    DispatchNBT_ExtParser_s const* s = getExtParser(eictx);
-    ZL_ERR_IF_NULL(s, nodeParameter_invalid, "dispatchN parser not provided");
-    ZL_DispatchParserFn f      = s->f;
-    ZL_DispatchInstructions si = f(&state, in);
+    DispatchNBT_ExtParser_s const s = getExtParser(eictx);
+    ZL_ERR_IF_NULL(s.f, nodeParameter_invalid, "dispatchN parser not provided");
+    ZL_DispatchInstructions si = s.f(&state, in);
     if (si.segmentSizes == NULL) {
         if (state.message != NULL) {
             ZL_ERR(nodeParameter_invalid,
@@ -206,13 +213,12 @@ ZL_NodeID ZL_Compressor_registerDispatchNode(
         void const* opaque)
 {
     ZL_DLOG(SEQ, "ZL_Compressor_registerDispatchNode");
-    DispatchNBT_ExtParser_s const s = { f, opaque };
-    ZL_CopyParam const ssp          = { .paramId   = ZL_DISPATCH_PARSINGFN_PID,
-                                        .paramPtr  = &s,
-                                        .paramSize = sizeof(s) };
-
-    ZL_LocalCopyParams const lgp = { &ssp, 1 };
-    ZL_LocalParams const lParams = { .copyParams = lgp };
+    ZL_RefParam const refParams[2] = {
+        { .paramId = ZL_DISPATCH_PARSINGFN_PID, .paramRef = (void const*)f },
+        { .paramId = ZL_DISPATCH_PARSING_OPAQUE_PTR_PID, .paramRef = opaque }
+    };
+    ZL_LocalRefParams const lrp  = { refParams, 2 };
+    ZL_LocalParams const lParams = { .refParams = lrp };
     return ZL_Compressor_registerParameterizedNode(
             cgraph,
             &(const ZL_ParameterizedNodeDesc){
@@ -228,11 +234,7 @@ void* ZL_DispatchState_malloc(ZL_DispatchState* state, size_t size)
 
 void const* ZL_DispatchState_getOpaquePtr(ZL_DispatchState const* state)
 {
-    DispatchNBT_ExtParser_s const* s = getExtParser(state->eictx);
-    if (s == NULL) {
-        return NULL;
-    }
-    return s->opaque;
+    return getExtParser(state->eictx).opaque;
 }
 
 ZL_DispatchInstructions ZL_DispatchState_returnError(

@@ -5,6 +5,7 @@
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h"            // ZL_DLOG
 #include "openzl/compress/enc_interface.h"    // ENC_*
+#include "openzl/compress/localparams.h"      // LP_getRefParamOnly
 #include "openzl/compress/private_nodes.h"    // ZL_NODE_SETSTRINGLENS
 #include "openzl/shared/mem.h"                // ZL_memcpy
 #include "openzl/shared/numeric_operations.h" // NUMOP_*
@@ -25,16 +26,23 @@ typedef struct {
     void const* opaque;
 } SetStringLens_Parser_s;
 
-static SetStringLens_Parser_s const* getExtParser(ZL_Encoder const* eictx)
+/**
+ * Reads the external parser from the refParams. Function pointers are only
+ * meaningful in the process that registered them, so they travel as refParams,
+ * which serialization refuses to transport.
+ */
+static SetStringLens_Parser_s getExtParser(ZL_Encoder const* eictx)
 {
-    ZL_CopyParam const gpParsef =
-            ZL_Encoder_getLocalCopyParam(eictx, ZL_SETSTRINGLENS_PARSINGF_PID);
-
-    if (gpParsef.paramId != ZL_SETSTRINGLENS_PARSINGF_PID) {
-        return NULL;
-    }
-
-    return (const SetStringLens_Parser_s*)gpParsef.paramPtr;
+    SetStringLens_Parser_s extParser = { NULL, NULL };
+    const ZL_LocalParams* const lp   = ZL_Encoder_getLocalParams(eictx);
+    ZL_RefParam const fn =
+            LP_getRefParamOnly(lp, ZL_SETSTRINGLENS_PARSINGF_PID);
+    // memcpy avoids casting an object pointer to a function pointer.
+    memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
+    extParser.opaque =
+            LP_getRefParamOnly(lp, ZL_SETSTRINGLENS_PARSING_OPAQUE_PTR_PID)
+                    .paramRef;
+    return extParser;
 }
 
 static ZL_SetStringLensInstructions getStringLens(
@@ -54,15 +62,14 @@ static ZL_SetStringLensInstructions getStringLens(
     }
 
     // Generate lengths via a parser function
-    const SetStringLens_Parser_s* s = getExtParser(eictx);
-    if (s == NULL) {
+    const SetStringLens_Parser_s s = getExtParser(eictx);
+    if (s.f == NULL) {
         ZL_DLOG(ERROR, "setStringLens parser not provided");
         return (ZL_SetStringLensInstructions){ NULL, (size_t)(-1) };
     }
 
-    ZL_SetStringLensParserFn f       = s->f;
     ZL_SetStringLensState allocState = { eictx };
-    return f(&allocState, in);
+    return s.f(&allocState, in);
 }
 
 ZL_Report
@@ -118,8 +125,7 @@ void* ZL_SetStringLensState_malloc(ZL_SetStringLensState* state, size_t size)
 const void* ZL_SetStringLensState_getOpaquePtr(
         const ZL_SetStringLensState* state)
 {
-    const SetStringLens_Parser_s* s = getExtParser(state->eictx);
-    return s->opaque;
+    return getExtParser(state->eictx).opaque;
 }
 
 ZL_NodeID ZL_Compressor_registerConvertSerialToStringNode(
@@ -128,13 +134,14 @@ ZL_NodeID ZL_Compressor_registerConvertSerialToStringNode(
         void const* opaque)
 {
     ZL_DLOG(SEQ, "ZL_Compressor_registerConvertSerialToStringNode");
-    SetStringLens_Parser_s const s = { f, opaque };
-    ZL_CopyParam const ssp         = { .paramId   = ZL_SETSTRINGLENS_PARSINGF_PID,
-                                       .paramPtr  = &s,
-                                       .paramSize = sizeof(s) };
-
-    ZL_LocalCopyParams const lgp = { &ssp, 1 };
-    ZL_LocalParams const lParams = { .copyParams = lgp };
+    ZL_RefParam const refParams[2] = {
+        { .paramId  = ZL_SETSTRINGLENS_PARSINGF_PID,
+          .paramRef = (void const*)f },
+        { .paramId  = ZL_SETSTRINGLENS_PARSING_OPAQUE_PTR_PID,
+          .paramRef = opaque }
+    };
+    ZL_LocalRefParams const lrp  = { refParams, 2 };
+    ZL_LocalParams const lParams = { .refParams = lrp };
     return ZL_Compressor_registerParameterizedNode(
             cgraph,
             &(const ZL_ParameterizedNodeDesc){

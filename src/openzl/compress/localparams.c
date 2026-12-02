@@ -160,6 +160,21 @@ ZL_RefParam LP_getLocalRefParam(const ZL_LocalParams* lp, int refParamId)
                           .paramSize = 0 };
 }
 
+ZL_RefParam LP_getRefParamOnly(const ZL_LocalParams* lp, int refParamId)
+{
+    ZL_DLOG(TRANSFORM, "LP_getRefParamOnly (refParamId=%i)", refParamId);
+    ZL_ASSERT_NN(lp);
+    ZL_LocalRefParams const lrp = lp->refParams;
+    for (size_t n = 0; n < lrp.nbRefParams; n++) {
+        if (lrp.refParams[n].paramId == refParamId) {
+            return lrp.refParams[n];
+        }
+    }
+    return (ZL_RefParam){ .paramId   = ZL_LP_INVALID_PARAMID,
+                          .paramRef  = NULL,
+                          .paramSize = 0 };
+}
+
 #define HASH_RESET(hs)                                 \
     do {                                               \
         const bool _xxh_error = XXH3_64bits_reset(hs); \

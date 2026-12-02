@@ -163,6 +163,7 @@ EI_setStringLens(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns);
 
 #define ZL_SETSTRINGLENS_PARSINGF_PID 520
 #define ZL_SETSTRINGLENS_ARRAY_PID 521
+#define ZL_SETSTRINGLENS_PARSING_OPAQUE_PTR_PID 522
 
 #define EI_SETSTRINGLENS(id)                          \
     { .gd          = CONVERT_SERIAL_STRING_GRAPH(id), \

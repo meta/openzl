@@ -15,10 +15,12 @@
 #include "openzl/compress/gcparams.h"       // GCParams
 #include "openzl/compress/graph_registry.h" // GR_staticGraphWrapper
 #include "openzl/compress/graphmgr.h"       // Graphs_manager
-#include "openzl/compress/nodemgr.h"        // Nodes_manager
-#include "openzl/dict/dict_constants.h"     // ZL_DICT_INDEX_NONE
-#include "openzl/zl_compress.h"             // ZL_Compressor*
-#include "openzl/zl_compressor.h"           // ZS2_declare*_*
+#include "openzl/compress/localparams.h"
+#include "openzl/compress/nodemgr.h" // Nodes_manager
+#include "openzl/compress/selector.h"
+#include "openzl/dict/dict_constants.h" // ZL_DICT_INDEX_NONE
+#include "openzl/zl_compress.h"         // ZL_Compressor*
+#include "openzl/zl_compressor.h"       // ZS2_declare*_*
 #include "openzl/zl_ctransform.h"
 #include "openzl/zl_data.h"
 #include "openzl/zl_errors.h"
@@ -604,13 +606,21 @@ static ZL_GraphID CGraph_simpleToTyped_selector(
     ZL_ASSERT_NN(in);
     ZL_ASSERT_EQ(ZL_Input_type(in), ZL_Type_serial);
     ZL_ASSERT_NN(selCtx);
-    ZL_CopyParam const gp = ZL_Selector_getLocalCopyParam(
-            selCtx, cgraph_gpid_simpleToTypes_selector);
-    ZL_ASSERT_EQ(gp.paramId, cgraph_gpid_simpleToTypes_selector);
-    ZL_ASSERT_EQ(gp.paramSize, sizeof(ZL_SerialSelectorDesc));
-    const ZL_SerialSelectorDesc* const selectorDesc = gp.paramPtr;
+    // The selector function travels as a refParam: a function pointer is only
+    // meaningful in the process that registered it, and refParams are not
+    // serialized. LP_getRefParamOnly() is used rather than the general
+    // accessor, which also reports a copy parameter of the same ID.
+    ZL_SerialSelectorFn selector_f = NULL;
+    ZL_ASSERT_NN(selCtx->lparams);
+    ZL_RefParam const rp = LP_getRefParamOnly(
+            selCtx->lparams, cgraph_gpid_simpleToTypes_selector);
+    // memcpy avoids casting an object pointer to a function pointer.
+    memcpy(&selector_f, &rp.paramRef, sizeof(selector_f));
+    if (selector_f == NULL) {
+        return ZL_GRAPH_ILLEGAL;
+    }
 
-    return selectorDesc->selector_f(
+    return selector_f(
             ZL_Input_ptr(in),
             ZL_Input_numElts(in),
             customGraphs,
@@ -623,14 +633,13 @@ ZL_GraphID ZL_Compressor_registerSerialSelectorGraph(
 {
     ZL_DLOG(BLOCK, "ZL_Compressor_registerSerialSelectorGraph");
 
-    ZL_CopyParam const gp = {
-        .paramId   = cgraph_gpid_simpleToTypes_selector,
-        .paramPtr  = csd,
-        .paramSize = sizeof(*csd),
+    ZL_RefParam const rp = {
+        .paramId  = cgraph_gpid_simpleToTypes_selector,
+        .paramRef = (void const*)csd->selector_f,
     };
 
     ZL_LocalParams const lp = {
-        .copyParams = { &gp, 1 },
+        .refParams = { &rp, 1 },
     };
 
     ZL_SelectorDesc const tselDesc = {

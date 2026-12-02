@@ -68,6 +68,13 @@ extern "C" {
  *     functions, be pre-registered with the same explicit name on the
  *     destination compressor.
  *
+ *     This covers the nodes built by
+ *     `ZL_Compressor_registerDispatchNode()`,
+ *     `ZL_Compressor_registerConvertSerialToStringNode()` and
+ *     `ZL_Compressor_registerCustomTokenizeGraph()`: each carries a callback
+ *     the caller supplied, so serializing a compressor that contains one
+ *     fails with `graph_nonserializable`.
+ *
  *     Note that an otherwise serializable graph component which has exactly
  *     the same `ZL_LocalRefParams` as the component from which it was created
  *     is still serializable. (That is, graph components' `ZL_LocalRefParams`

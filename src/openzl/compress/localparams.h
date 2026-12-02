@@ -22,6 +22,18 @@ ZL_IntParam LP_getLocalIntParam(const ZL_LocalParams* lp, int intParamId);
 ZL_RefParam LP_getLocalRefParam(const ZL_LocalParams* lp, int refParamId);
 
 /**
+ * Like LP_getLocalRefParam(), but looks only at @p lp's reference parameters.
+ *
+ * LP_getLocalRefParam() also reports a copy parameter of the same ID, so a
+ * caller-supplied buffer can stand in for a value the component expects to
+ * have set itself. Components whose parameter holds pointers must use this
+ * function: a copy parameter's contents come from the caller, and may be
+ * shorter than what the component reads, or come from a deserialized
+ * compressor, where any pointer it holds is meaningless.
+ */
+ZL_RefParam LP_getRefParamOnly(const ZL_LocalParams* lp, int refParamId);
+
+/**
  * These functions return whether the given param sets are logically equal.
  *
  * This is somewhat more complicated than a strict equality check, since the

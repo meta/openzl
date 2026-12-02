@@ -2,9 +2,17 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <iomanip>
+#include <vector>
 
+#include "openzl/codecs/zl_conversion.h"
+#include "openzl/codecs/zl_dispatch.h"
+#include "openzl/codecs/zl_store.h"
+#include "openzl/codecs/zl_tokenize.h"
+#include "openzl/zl_compress.h"
 #include "openzl/zl_compressor_serialization.h"
+#include "openzl/zl_selector.h"
 #include "openzl/zl_version.h"
 
 #include "openzl/common/a1cbor_helpers.h"
@@ -60,6 +68,20 @@ struct ZL_CompressorSerializer_Deleter {
     void operator()(ZL_CompressorSerializer* serializer)
     {
         ZL_CompressorSerializer_free(serializer);
+    }
+};
+
+struct ZS2_TypedRef_Deleter {
+    void operator()(ZL_TypedRef* ref)
+    {
+        ZL_TypedRef_free(ref);
+    }
+};
+
+struct ZS2_CCtx_Deleter {
+    void operator()(ZL_CCtx* cctx)
+    {
+        ZL_CCtx_free(cctx);
     }
 };
 
@@ -522,6 +544,417 @@ TEST_F(CompressorSerializationTest, RejectPrivateStoreAsParameterizedBase)
                 }
             },
             openzl::Exception);
+}
+
+/**
+ * External parsers and tokenizers are function pointers, which are only
+ * meaningful within the process that registered them. The nodes that take one
+ * must therefore keep it in a reference parameter, which makes the compressor
+ * unserializable, rather than in a copy parameter, which would be written into
+ * the serialized form and read back as a pointer in another process.
+ */
+TEST_F(CompressorSerializationTest, ExternalParserNodesAreNotSerializable)
+{
+    const auto expectUnserializable = [](ZL_Compressor* compressor,
+                                         ZL_GraphID graph) {
+        ASSERT_FALSE(ZL_isError(
+                ZL_Compressor_selectStartingGraphID(compressor, graph)));
+        std::unique_ptr<
+                ZL_CompressorSerializer,
+                ZL_CompressorSerializer_Deleter>
+                serializer{ ZL_CompressorSerializer_create() };
+        void* ptr         = nullptr;
+        size_t size       = 0;
+        const auto report = ZL_CompressorSerializer_serialize(
+                serializer.get(), compressor, &ptr, &size);
+        ASSERT_TRUE(ZL_isError(report));
+        EXPECT_EQ(ZL_errorCode(report), ZL_ErrorCode_graph_nonserializable);
+    };
+
+    {
+        const ZL_NodeID node = ZL_Compressor_registerDispatchNode(
+                compressor_.get(),
+                [](ZL_DispatchState*, const ZL_Input*) {
+                    return ZL_DispatchInstructions{};
+                },
+                nullptr);
+        const ZL_GraphID successors[] = { ZL_GRAPH_STORE,
+                                          ZL_GRAPH_STORE,
+                                          ZL_GRAPH_STORE };
+        expectUnserializable(
+                compressor_.get(),
+                ZL_Compressor_registerStaticGraph_fromNode(
+                        compressor_.get(), node, successors, 3));
+    }
+    {
+        auto compressor =
+                std::unique_ptr<ZL_Compressor, ZS2_Compressor_Deleter>{
+                    ZL_Compressor_create()
+                };
+        expectUnserializable(
+                compressor.get(),
+                ZL_Compressor_registerCustomTokenizeGraph(
+                        compressor.get(),
+                        ZL_Type_struct,
+                        [](ZL_CustomTokenizeState*, const ZL_Input*) {
+                            return ZL_returnSuccess();
+                        },
+                        nullptr,
+                        ZL_GRAPH_STORE,
+                        ZL_GRAPH_STORE));
+    }
+    {
+        const ZL_NodeID node = ZL_Compressor_registerConvertSerialToStringNode(
+                materialized_.get(),
+                [](ZL_SetStringLensState*, const ZL_Input*) {
+                    return ZL_SetStringLensInstructions{ nullptr, 0 };
+                },
+                nullptr);
+        expectUnserializable(
+                materialized_.get(),
+                ZL_Compressor_registerStaticGraph_fromNode1o(
+                        materialized_.get(), node, ZL_GRAPH_STORE));
+    }
+}
+
+/**
+ * A compressor serialized before these callbacks moved to reference
+ * parameters carries them as copy parameters, and a caller can set a copy
+ * parameter of the same ID directly. Neither may be read back as a pointer:
+ * the component must ignore it rather than cast and dereference it.
+ */
+TEST_F(CompressorSerializationTest, LegacyCopyParamIsNotReadAsPointer)
+{
+    struct Case {
+        const char* name;
+        ZL_NodeID node;
+        int paramId;
+        size_t nbSuccessors;
+        // Sized as the descriptor this component used to cast the parameter
+        // to, so that a size check alone would still admit the parameter and
+        // hand its contents to the component.
+        std::vector<uint8_t> param;
+        bool compressMustFail;
+    };
+
+    // A parser or tokenizer descriptor: a function pointer and an opaque
+    // pointer, both pointing nowhere valid.
+    const auto parserDescriptor = [] {
+        const uint64_t words[] = { 0x4141414141414141ULL,
+                                   0x4242424242424242ULL };
+        const auto* bytes      = reinterpret_cast<const uint8_t*>(words);
+        return std::vector<uint8_t>(bytes, bytes + sizeof(words));
+    };
+    // A ZL_DispatchInstructions: two array pointers, then the counts those
+    // arrays are read with.
+    const auto dispatchInstructions = [] {
+        ZL_DispatchInstructions instructions;
+        memset(&instructions, 0, sizeof(instructions));
+        const uintptr_t segmentSizes = 0x4141414141414141ULL;
+        const uintptr_t tags         = 0x4242424242424242ULL;
+        memcpy(&instructions.segmentSizes, &segmentSizes, sizeof(segmentSizes));
+        memcpy(&instructions.tags, &tags, sizeof(tags));
+        instructions.nbSegments = 4;
+        instructions.nbTags     = 4;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&instructions);
+        return std::vector<uint8_t>(bytes, bytes + sizeof(instructions));
+    };
+
+    // The tokenize node falls back to its built-in tokenizer, so compression
+    // succeeds; the parser nodes have no fallback and report the error.
+    const Case cases[] = {
+        { "setStringLens parser",
+          ZL_NODE_SETSTRINGLENS,
+          520,
+          1,
+          parserDescriptor(),
+          true },
+        { "dispatchN parser",
+          ZL_NODE_DISPATCH,
+          519,
+          3,
+          parserDescriptor(),
+          true },
+        { "dispatchN instructions",
+          ZL_NODE_DISPATCH,
+          520,
+          3,
+          dispatchInstructions(),
+          true },
+        { "tokenize tokenizer",
+          ZL_NODE_TOKENIZE_STRUCT,
+          1,
+          2,
+          parserDescriptor(),
+          false },
+        { "splitN parser",
+          ZL_MAKE_NODE_ID(ZL_PrivateStandardNodeID_splitN),
+          436,
+          1,
+          parserDescriptor(),
+          true },
+    };
+
+    for (const auto& testCase : cases) {
+        SCOPED_TRACE(testCase.name);
+        // Build the node as a compressor serialized before these callbacks
+        // moved would carry it: the standard node holding only the copy
+        // parameter, with no reference parameter to recover it from.
+        std::unique_ptr<ZL_Compressor, ZS2_Compressor_Deleter> compressor{
+            ZL_Compressor_create()
+        };
+
+        const ZL_CopyParam copyParam     = { .paramId   = testCase.paramId,
+                                             .paramPtr  = testCase.param.data(),
+                                             .paramSize = testCase.param.size() };
+        const ZL_LocalParams localParams = {
+            .copyParams = { .copyParams = &copyParam, .nbCopyParams = 1 }
+        };
+        const ZL_ParameterizedNodeDesc desc = { .node        = testCase.node,
+                                                .localParams = &localParams };
+        const ZL_NodeID node = ZL_Compressor_registerParameterizedNode(
+                compressor.get(), &desc);
+        ASSERT_NE(node.nid, ZL_NODE_ILLEGAL.nid);
+        const std::vector<ZL_GraphID> successors(
+                testCase.nbSuccessors, ZL_GRAPH_STORE);
+        ASSERT_FALSE(ZL_isError(ZL_Compressor_selectStartingGraphID(
+                compressor.get(),
+                ZL_Compressor_registerStaticGraph_fromNode(
+                        compressor.get(),
+                        node,
+                        successors.data(),
+                        successors.size()))));
+
+        // Round-trip it, so the parameter reaches the component from a blob
+        // rather than through direct parameterization.
+        const auto serialized = serialize(compressor.get());
+        std::unique_ptr<ZL_Compressor, ZS2_Compressor_Deleter> loaded{
+            ZL_Compressor_create()
+        };
+        deserialize(serialized, loaded.get());
+        ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+                loaded.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+
+        const std::string input(512, 'x');
+        std::string output(ZL_compressBound(input.size()) + 4096, '\0');
+        std::unique_ptr<ZL_CCtx, ZS2_CCtx_Deleter> cctx{ ZL_CCtx_create() };
+        ASSERT_FALSE(
+                ZL_isError(ZL_CCtx_refCompressor(cctx.get(), loaded.get())));
+        ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+                cctx.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+        // The tokenize node takes struct input; the others take serial.
+        std::unique_ptr<ZL_TypedRef, ZS2_TypedRef_Deleter> typedRef{
+            testCase.node.nid == ZL_NODE_TOKENIZE_STRUCT.nid
+                    ? ZL_TypedRef_createStruct(
+                              input.data(), 2, input.size() / 2)
+                    : ZL_TypedRef_createSerial(input.data(), input.size())
+        };
+        ASSERT_NE(typedRef.get(), nullptr);
+        const auto report = ZL_CCtx_compressTypedRef(
+                cctx.get(), output.data(), output.size(), typedRef.get());
+        if (testCase.compressMustFail) {
+            ASSERT_TRUE(ZL_isError(report));
+            EXPECT_EQ(ZL_errorCode(report), ZL_ErrorCode_nodeParameter_invalid);
+        } else {
+            EXPECT_FALSE(ZL_isError(report));
+        }
+    }
+}
+
+namespace {
+ZL_GraphID
+customSerialSelector(const void*, size_t, const ZL_GraphID*, size_t) noexcept
+{
+    return ZL_GRAPH_STORE;
+}
+} // namespace
+
+/**
+ * A serial selector's function pointer must not reach the serialized form,
+ * and must not be read back out of a copy parameter. A custom selector graph
+ * stays serializable: the deserializing compressor re-registers the selector
+ * by name, so the graph refers to a live function rather than to bytes from
+ * the blob.
+ */
+TEST_F(CompressorSerializationTest, SerialSelectorPointerIsNotTakenFromParams)
+{
+    const auto registerSelector = [](ZL_Compressor* compressor) {
+        const ZL_SerialSelectorDesc desc = {
+            .selector_f = customSerialSelector,
+            .name       = "custom_serial_selector",
+        };
+        return ZL_Compressor_registerSerialSelectorGraph(compressor, &desc);
+    };
+
+    const ZL_GraphID base = registerSelector(compressor_.get());
+    ASSERT_TRUE(ZL_GraphID_isValid(base));
+
+    // Derive a graph so the selector's own parameters are serialized with it.
+    const ZL_GraphID successors[]               = { ZL_GRAPH_STORE };
+    const ZL_ParameterizedGraphDesc derivedDesc = { .graph        = base,
+                                                    .customGraphs = successors,
+                                                    .nbCustomGraphs = 1 };
+    const ZL_GraphID derived = ZL_Compressor_registerParameterizedGraph(
+            compressor_.get(), &derivedDesc);
+    ASSERT_TRUE(ZL_GraphID_isValid(derived));
+    ASSERT_FALSE(ZL_isError(
+            ZL_Compressor_selectStartingGraphID(compressor_.get(), derived)));
+
+    const auto serialized = serialize(compressor_.get());
+    uintptr_t pointerValue;
+    const ZL_SerialSelectorFn fn = customSerialSelector;
+    memcpy(&pointerValue, &fn, sizeof(pointerValue));
+    const std::string_view pointerBytes(
+            reinterpret_cast<const char*>(&pointerValue), sizeof(pointerValue));
+    EXPECT_EQ(serialized->find(pointerBytes), std::string_view::npos);
+
+    // The derived graph round-trips into a compressor that has the selector
+    // registered under the same name, and compresses.
+    ASSERT_TRUE(ZL_GraphID_isValid(registerSelector(materialized_.get())));
+    std::unique_ptr<
+            ZL_CompressorDeserializer,
+            ZL_CompressorDeserializer_Deleter>
+            deserializer{ ZL_CompressorDeserializer_create() };
+    ASSERT_FALSE(ZL_isError(ZL_CompressorDeserializer_deserialize(
+            deserializer.get(),
+            materialized_.get(),
+            serialized->data(),
+            serialized->size(),
+            nullptr,
+            0)));
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            materialized_.get(),
+            ZL_CParam_formatVersion,
+            ZL_MAX_FORMAT_VERSION)));
+    const std::string input(512, 'q');
+    std::string output(ZL_compressBound(input.size()) + 4096, '\0');
+    std::unique_ptr<ZL_CCtx, ZS2_CCtx_Deleter> cctx{ ZL_CCtx_create() };
+    ASSERT_FALSE(
+            ZL_isError(ZL_CCtx_refCompressor(cctx.get(), materialized_.get())));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            cctx.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    EXPECT_FALSE(ZL_isError(ZL_CCtx_compress(
+            cctx.get(),
+            output.data(),
+            output.size(),
+            input.data(),
+            input.size())));
+
+    // A copy parameter under the selector's own ID must not be used as the
+    // selector function.
+    std::unique_ptr<ZL_Compressor, ZS2_Compressor_Deleter> third{
+        ZL_Compressor_create()
+    };
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            third.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    const ZL_GraphID thirdBase       = registerSelector(third.get());
+    uint64_t foreign[4]              = { 0x4141414141414141ULL, 0, 0, 0 };
+    const ZL_CopyParam copyParam     = { .paramId   = 33011,
+                                         .paramPtr  = foreign,
+                                         .paramSize = sizeof(foreign) };
+    const ZL_LocalParams localParams = {
+        .copyParams = { .copyParams = &copyParam, .nbCopyParams = 1 }
+    };
+    const ZL_ParameterizedGraphDesc foreignDesc = { .graph = thirdBase,
+                                                    .localParams =
+                                                            &localParams };
+    const ZL_GraphID parameterized =
+            ZL_Compressor_registerParameterizedGraph(third.get(), &foreignDesc);
+    ASSERT_TRUE(ZL_GraphID_isValid(parameterized));
+    ASSERT_FALSE(ZL_isError(
+            ZL_Compressor_selectStartingGraphID(third.get(), parameterized)));
+    std::unique_ptr<ZL_CCtx, ZS2_CCtx_Deleter> thirdCctx{ ZL_CCtx_create() };
+    ASSERT_FALSE(
+            ZL_isError(ZL_CCtx_refCompressor(thirdCctx.get(), third.get())));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            thirdCctx.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    // Overriding the selector's parameters drops the reference parameter that
+    // carries the function, so the graph reports an error instead of calling
+    // anything the copy parameter points at.
+    const auto foreignReport = ZL_CCtx_compress(
+            thirdCctx.get(),
+            output.data(),
+            output.size(),
+            input.data(),
+            input.size());
+    ASSERT_TRUE(ZL_isError(foreignReport));
+    EXPECT_EQ(ZL_errorCode(foreignReport), ZL_ErrorCode_graph_invalid);
+}
+
+/**
+ * The blob path for the selector: a derived graph keeps the base's reference
+ * parameter, which is not serialized, and the blob supplies only int and copy
+ * parameters. A legacy copy parameter under the selector's ID must therefore
+ * be ignored in favour of the selector the loading compressor registered
+ * under the same name.
+ */
+TEST_F(CompressorSerializationTest,
+       SerialSelectorFromBlobRunsRegisteredSelector)
+{
+    const auto registerSelector = [](ZL_Compressor* compressor) {
+        const ZL_SerialSelectorDesc desc = {
+            .selector_f = customSerialSelector,
+            .name       = "custom_serial_selector",
+        };
+        return ZL_Compressor_registerSerialSelectorGraph(compressor, &desc);
+    };
+
+    const ZL_GraphID base = registerSelector(compressor_.get());
+    ASSERT_TRUE(ZL_GraphID_isValid(base));
+
+    // The derived graph keeps the base's reference parameter, which is how
+    // the loading compressor resolves the selector, and adds a legacy copy
+    // parameter under the same ID, which is what a blob carries.
+    uint64_t foreign[4]          = { 0x4141414141414141ULL, 0, 0, 0 };
+    const ZL_CopyParam copyParam = { .paramId   = 33011,
+                                     .paramPtr  = foreign,
+                                     .paramSize = sizeof(foreign) };
+    const ZL_RefParam refParam   = {
+          .paramId  = 33011,
+          .paramRef = (void const*)customSerialSelector,
+    };
+    const ZL_LocalParams localParams = {
+        .copyParams = { .copyParams = &copyParam, .nbCopyParams = 1 },
+        .refParams  = { .refParams = &refParam, .nbRefParams = 1 },
+    };
+    const ZL_GraphID successors[]               = { ZL_GRAPH_STORE };
+    const ZL_ParameterizedGraphDesc derivedDesc = {
+        .graph          = base,
+        .customGraphs   = successors,
+        .nbCustomGraphs = 1,
+        .localParams    = &localParams,
+    };
+    const ZL_GraphID derived = ZL_Compressor_registerParameterizedGraph(
+            compressor_.get(), &derivedDesc);
+    ASSERT_TRUE(ZL_GraphID_isValid(derived));
+    ASSERT_FALSE(ZL_isError(
+            ZL_Compressor_selectStartingGraphID(compressor_.get(), derived)));
+
+    const auto serialized = serialize(compressor_.get());
+
+    // The loading compressor has the selector under the same name, so the
+    // graph resolves to a live function; the blob's copy parameter must not
+    // be used in its place.
+    ASSERT_TRUE(ZL_GraphID_isValid(registerSelector(materialized_.get())));
+    deserialize(serialized, materialized_.get());
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            materialized_.get(),
+            ZL_CParam_formatVersion,
+            ZL_MAX_FORMAT_VERSION)));
+
+    const std::string input(512, 'q');
+    std::string output(ZL_compressBound(input.size()) + 4096, '\0');
+    std::unique_ptr<ZL_CCtx, ZS2_CCtx_Deleter> cctx{ ZL_CCtx_create() };
+    ASSERT_FALSE(
+            ZL_isError(ZL_CCtx_refCompressor(cctx.get(), materialized_.get())));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            cctx.get(), ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    EXPECT_FALSE(ZL_isError(ZL_CCtx_compress(
+            cctx.get(),
+            output.data(),
+            output.size(),
+            input.data(),
+            input.size())));
 }
 
 } // namespace tests
