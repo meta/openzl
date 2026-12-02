@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "contrib/gpu/src/allocation/monotonic_layout.hpp"
-#include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
+#include "contrib/gpu/src/codecs/float_deconstruct/tests/float_deconstruct_test_frames.h"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/execution/decode_binding.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
@@ -127,8 +127,8 @@ TEST(DecodeBindingTest, BindsFloatDeconstructToTheFrameAndTheDestination)
 {
     // This fails if a stored input is bound to the wrong frame bytes, or the
     // output to anything but the caller's destination.
-    const std::vector<uint16_t> values = test::makeBf16Values(1000, 1);
-    const test::Bf16Streams encoded    = test::encodeBf16(values);
+    const std::vector<uint16_t> values    = test::makeBf16Values(1000, 1);
+    const test::FloatDeconStreams encoded = test::encodeBf16(values);
     Compressor compressor;
     compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
     const PlannedHostFrame frame{ testkit::makeFrameNodeToStore(
