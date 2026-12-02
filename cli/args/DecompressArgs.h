@@ -76,7 +76,11 @@ class DecompressArgs : GlobalArgs {
                 std::move(outputPath).value());
 
         if (parsed.cmdHasFlag(cmd(), kTrace)) {
-            auto path   = parsed.cmdFlag(cmd(), kTrace).value();
+            auto path = parsed.cmdFlag(cmd(), kTrace).value();
+            checkTraceOutput(
+                    path,
+                    std::string(input->name()),
+                    std::string(output->name()));
             traceOutput = std::make_shared<tools::io::OutputFile>(path);
         }
 
