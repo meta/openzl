@@ -53,10 +53,7 @@ Result<DecodeInfo> buildDecodeInfo(
         const DecodePlan& plan,
         poly::span<const PreparedGpuChunkView> chunks);
 
-/**
- * Codec runs of one wave that one kernel decodes together, and the scratch that
- * they need.
- */
+/** Codec runs of one wave that one kernel decodes together. */
 struct PlannedDecodeBatch {
     /// Index of the batch's wave in @c WorkSchedule::waves.
     size_t wave = 0;
@@ -64,12 +61,13 @@ struct PlannedDecodeBatch {
     const DecodeKernel* kernel = nullptr;
     /// The batch's codec runs, in their order in the wave.
     std::vector<PlannedCodecRunIndex> codecRuns;
-    ScratchSize scratch;
+    /// What the kernel's @c DecodeKernel::measure found in the batch's runs.
+    BatchMeasure measure;
 };
 
 /**
  * Binding, part 1: chooses a kernel for every codec run that a wave of
- * @p schedule runs, and sizes the scratch of each batch.
+ * @p schedule runs, and measures each batch with its kernel.
  *
  * Within each wave, runs that choose the same kernel form one batch, as
  * @c Device::chooseDecodeBatches groups them. Allocates no device memory, so a
@@ -78,7 +76,7 @@ struct PlannedDecodeBatch {
  * @param info Info from @c buildDecodeInfo, for the plan that @p schedule
  * schedules.
  * @returns The batches in wave order; @c temporaryLibraryLimitation if no
- * kernel accepts a run; a kernel's @c scratchSize error; or @c allocation if an
+ * kernel accepts a run; a kernel's @c measure error; or @c allocation if an
  * allocation fails.
  */
 Result<std::vector<PlannedDecodeBatch>> planDecodeBatches(
@@ -87,37 +85,9 @@ Result<std::vector<PlannedDecodeBatch>> planDecodeBatches(
         const DecodeInfo& info);
 
 /**
- * Adds one @c StorageContent::BatchScratch requirement to @p requirements for
- * each batch that needs scratch, in the workspace arena, and records its index
- * in @c ExecutionRequirements::batchScratch.
- *
- * The runs of a batch use its scratch at the same time, and the dependency
- * graph orders none of them before another, so no interval of codec-run
- * stages covers them. The scratch therefore lives for the whole decode, as
- * storage shared by independent uses does.
- *
- * @throws std::bad_alloc if an allocation fails.
- */
-void addScratchRequirements(
-        poly::span<const PlannedDecodeBatch> batches,
-        ExecutionRequirements& requirements);
-
-/** One batch with addresses: everything that @c Stream::decodeBatch takes. */
-struct BoundBatch {
-    /// Kernel in the device's table. It lives as long as the device.
-    const DecodeKernel* kernel = nullptr;
-    /// The batch's runs with addresses, in the batch's order.
-    poly::span<const BoundCodecRun> runs;
-    /// The batch's scratch, or null if the batch needs none.
-    std::byte* scratch_d = nullptr;
-    /// Bytes at @c scratch_d.
-    size_t scratchBytes = 0;
-};
-
-/**
  * Device addresses for every batch of a planned decode.
  *
- * The spans in @c batches point into @c codecRuns, and the runs point into
+ * The spans in @c batchRuns point into @c codecRuns, and the runs point into
  * @c inputs, @c outputs, and the @c DecodeInfo that @c bindDecode received,
  * which must outlive this. A move keeps them valid. A copy would point into
  * the original, so copying is deleted.
@@ -130,9 +100,10 @@ struct BoundDecode {
     BoundDecode& operator=(const BoundDecode&) = delete;
     ~BoundDecode()                             = default;
 
-    /// One entry per batch, in batch order.
-    std::vector<BoundBatch> batches;
-    /// Storage for the run spans of @c batches, in batch order. A run that no
+    /// The runs of each batch with addresses, in batch order, and in each
+    /// batch in the batch's order.
+    std::vector<poly::span<const BoundCodecRun>> batchRuns;
+    /// Storage for the runs of @c batchRuns, in batch order. A run that no
     /// batch holds, such as an aliasing run, has no entry.
     std::vector<BoundCodecRun> codecRuns;
     /**
@@ -147,19 +118,19 @@ struct BoundDecode {
 };
 
 /**
- * Binding, part 2: gives every stream of @p plan, and every run and scratch of
+ * Binding, part 2: gives every stream of @p plan, and every run of
  * @p batches, its device address.
  *
  * A @c Stored stream uses its chunk's address plus its offset in the chunk. A
- * @c Destination or @c StreamArena stream, and a batch's scratch, use the base
- * address of their arena plus their offset in the layout. A @c StreamRef uses
- * its backing stream's address plus its offset.
+ * @c Destination or @c StreamArena stream uses the base address of its arena
+ * plus its offset in the layout. A @c StreamRef uses its backing stream's
+ * address plus its offset.
  *
  * @param plan Decode graph from @c planDecode.
  * @param info Info from @c buildDecodeInfo of @p plan. It must outlive the
  * result.
  * @param requirements Requirements from @c buildDecodeStorageRequirements of
- * @p plan, with @c addScratchRequirements of @p batches.
+ * @p plan.
  * @param arenas The layout of @p requirements, with an address for each
  * arena.
  * @param chunks_d The device address of each chunk of @p plan, in plan

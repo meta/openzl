@@ -17,8 +17,9 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/device/cuda_device.hpp"
-#include "openzl/common/errors_internal.h"
+#include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/common/wire_format.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_version.h"
 
 namespace openzl::gpu {
@@ -131,24 +132,16 @@ const DecodeKernel& kernelNamed(const std::string& name)
 }
 
 /**
- * Decodes @p runs as one batch with @p kernel on the default stream, with
- * scratch of the size that @c DecodeKernel::scratchSize reports, and waits.
+ * Decodes @p runs as one batch with @p kernel on the default stream of the
+ * current device, and waits.
  */
 ZL_Report decodeBatch(
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs)
 {
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    std::vector<CodecRunInfo> info;
-    for (const BoundCodecRun& run : runs) {
-        info.push_back(run.info);
-    }
-    ScratchSize size;
-    ZL_ERR_IF_ERR(kernel.scratchSize(info, size));
-    // cudaMalloc aligns to 256 bytes, which covers every scratch alignment.
-    const DevicePtr<std::byte> scratch_d = deviceAlloc<std::byte>(size.bytes);
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ZL_Report const result =
-            kernel.decode(runs, scratch_d.get(), size.bytes, nullptr);
+            testkit::launchRuns(device->defaultStream(), kernel, runs);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     return result;
 }
@@ -250,20 +243,17 @@ TEST(DecodeFloatDeconstructCudaTest,
 
 TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
 {
-    // This fails if the decode reports an error that the caller left pending
+    // This fails if the launch reports an error that the caller left pending
     // as its own, or clears it. A dev build links a separate CUDA runtime, with
     // its own pending error, into each library, so only a build with one
     // runtime, such as opt, can catch that.
     const DecodeKernel& kernel = kernelNamed("float_deconstruct.bf16.cuda");
     const RunBatch batch{ { 1000 }, { 0 }, 0 };
-    ScratchSize size;
-    ASSERT_FALSE(
-            ZL_isError(kernel.scratchSize({ &batch.runs[0].info, 1 }, size)));
-    const DevicePtr<std::byte> scratch_d = deviceAlloc<std::byte>(size.bytes);
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
     ZL_Report const result =
-            kernel.decode(batch.runs, scratch_d.get(), size.bytes, nullptr);
+            testkit::launchRuns(device->defaultStream(), kernel, batch.runs);
 
     EXPECT_FALSE(ZL_isError(result));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);

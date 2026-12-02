@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -19,55 +20,75 @@
 namespace openzl::gpu {
 namespace {
 
+constexpr const char* kName = "float_deconstruct.bf16.cuda";
+
 bool acceptsRun(const CodecRunInfo& run)
 {
     return isBf16CodecRun(run);
 }
 
-ZL_Report scratchSizeOfRuns(
+/// One descriptor for each slice of @p runs, at the default slice size.
+ZL_Report measureRuns(
         poly::span<const CodecRunInfo> runs,
-        ScratchSize& size)
+        BatchMeasure& measure)
 {
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_GT(runs.size(), std::numeric_limits<uint32_t>::max(), allocation);
-    std::vector<size_t> numElts;
-    numElts.reserve(runs.size());
     for (const CodecRunInfo& run : runs) {
-        numElts.push_back(run.inputs[1].shape.numElts);
+        measure.scratch.numDescriptors += sliceCount(
+                run.inputs[1].shape.numElts, kBf16DefaultMaxSliceElts);
     }
-    size = {
-        .bytes = bf16DeconDecodeScratchBytes(
-                numElts.data(),
-                static_cast<uint32_t>(numElts.size()),
-                kBf16DefaultMaxSliceElts),
-        .alignment = alignof(Bf16DeconElementRange),
-    };
+    return ZL_returnSuccess();
+}
+
+ZL_Report chooseLaunch(poly::span<const BatchMeasure>, BatchChoices& choices)
+{
+    choices = { .descriptorSize = sizeof(Bf16DeconElementRange),
+                .alignment      = alignof(Bf16DeconElementRange) };
     return ZL_returnSuccess();
 }
 
 /**
- * The host descriptors of @p runs, or no value if a run has an address
- * that the kernel cannot use.
+ * Writes the slices of @p runs to @p descriptors_h.
  *
  * The kernel stores bf16 values with 2-byte stores. The layout aligns every
  * destination for them, so an odd destination is a caller's bug.
- * @throws std::bad_alloc if an allocation fails.
  */
-std::optional<std::vector<Bf16DeconElementRange>> elementRangesOf(
-        poly::span<const BoundCodecRun> runs)
+ZL_Report describeRuns(
+        const BatchChoices&,
+        poly::span<const BoundCodecRun> runs,
+        poly::span<std::byte> descriptors_h)
 {
-    std::vector<Bf16DeconElementRange> ranges;
-    ranges.reserve(runs.size());
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    size_t offset = 0;
     for (const BoundCodecRun& run : runs) {
         const std::optional<Bf16DeconElementRange> range = asBf16CodecRun(run);
-        if (!range.has_value()
-            || reinterpret_cast<uintptr_t>(range->dst) % alignof(uint16_t)
-                    != 0) {
-            return std::nullopt;
+        ZL_ERR_IF(
+                !range.has_value()
+                        || reinterpret_cast<uintptr_t>(range->dst)
+                                        % alignof(uint16_t)
+                                != 0,
+                parameter_invalid,
+                "%s: a run has a null or odd address",
+                kName);
+        for (Bf16DeconElementRange rest = *range; rest.nbElts > 0;) {
+            ZL_ERR_IF_LT(
+                    descriptors_h.size() - offset,
+                    sizeof(rest),
+                    logicError,
+                    "%s: the runs have more slices than measured",
+                    kName);
+            const Bf16DeconElementRange slice =
+                    rest.peel(kBf16DefaultMaxSliceElts);
+            std::memcpy(descriptors_h.data() + offset, &slice, sizeof(slice));
+            offset += sizeof(slice);
         }
-        ranges.push_back(*range);
     }
-    return ranges;
+    ZL_ERR_IF_NE(
+            offset,
+            descriptors_h.size(),
+            logicError,
+            "%s: the runs have fewer slices than measured",
+            kName);
+    return ZL_returnSuccess();
 }
 
 /**
@@ -75,41 +96,40 @@ std::optional<std::vector<Bf16DeconElementRange>> elementRangesOf(
  * reports what it throws.
  */
 template <typename Launch>
-ZL_Report reportLaunch(const char* kernel, Launch&& launch)
+ZL_Report reportLaunch(Launch&& launch)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
         launch();
     } catch (const std::bad_alloc&) {
-        ZL_ERR(allocation, "%s: allocation failed", kernel);
+        ZL_ERR(allocation, "%s: allocation failed", kName);
     } catch (const std::exception& e) {
-        ZL_ERR(transform_executionFailure, "%s: %s", kernel, e.what());
+        ZL_ERR(transform_executionFailure, "%s: %s", kName, e.what());
     }
     return ZL_returnSuccess();
 }
 
-ZL_Report decodeRuns(
-        poly::span<const BoundCodecRun> runs,
+/**
+ * Decodes the slices in @p descriptors_h. @c bf16DeconDecode splits its ranges
+ * into slices of at most @c kBf16DefaultMaxSliceElts elements, so each slice
+ * stays one slice.
+ */
+ZL_Report launchSlices(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_GT(runs.size(), std::numeric_limits<uint32_t>::max(), allocation);
-    std::optional<std::vector<Bf16DeconElementRange>> ranges;
-    try {
-        ranges = elementRangesOf(runs);
-    } catch (const std::bad_alloc&) {
-        ZL_ERR(allocation, "float_deconstruct.bf16.cuda: allocation failed");
-    }
-    ZL_ERR_IF(
-            !ranges.has_value(),
-            parameter_invalid,
-            "float_deconstruct.bf16.cuda: a run has a null or odd address");
-    return reportLaunch("float_deconstruct.bf16.cuda", [&] {
+    const size_t numSlices =
+            descriptors_h.size() / sizeof(Bf16DeconElementRange);
+    ZL_ERR_IF_GT(numSlices, std::numeric_limits<uint32_t>::max(), allocation);
+    return reportLaunch([&] {
         bf16DeconDecode(
-                ranges->data(),
-                static_cast<uint32_t>(ranges->size()),
+                reinterpret_cast<const Bf16DeconElementRange*>(
+                        descriptors_h.data()),
+                static_cast<uint32_t>(numSlices),
                 kBf16DefaultMaxSliceElts,
                 scratch_d,
                 scratchBytes,
@@ -122,10 +142,12 @@ ZL_Report decodeRuns(
 poly::span<const DecodeKernel> floatDeconstructCudaKernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        { "float_deconstruct.bf16.cuda",
-          acceptsRun,
-          scratchSizeOfRuns,
-          decodeRuns },
+        { .name     = kName,
+          .accepts  = acceptsRun,
+          .measure  = measureRuns,
+          .choose   = chooseLaunch,
+          .describe = describeRuns,
+          .launch   = launchSlices },
     };
     return kKernels;
 }
