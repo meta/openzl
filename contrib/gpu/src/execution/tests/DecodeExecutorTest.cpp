@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/allocation/decode_resources.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
@@ -27,7 +28,34 @@
 namespace openzl::gpu {
 namespace {
 
-/// Launches @p decode, whose one final output goes to @p dst_d.
+/// Host memory with an alignment, which a recording device decodes into.
+class AlignedBuffer {
+   public:
+    AlignedBuffer(size_t size, size_t alignment)
+            : size_(size),
+              data_(static_cast<std::byte*>(std::aligned_alloc(
+                            alignment,
+                            (std::max<size_t>(size, 1) + alignment - 1)
+                                    / alignment * alignment)),
+                    std::free)
+    {
+    }
+
+    poly::span<std::byte> span() const
+    {
+        return { data_.get(), size_ };
+    }
+
+   private:
+    size_t size_;
+    std::unique_ptr<std::byte, decltype(&std::free)> data_;
+};
+
+/**
+ * Launches @p decode, whose one final output goes to @p dst_d, with a
+ * workspace in host memory. A recording device runs each batch before it
+ * returns, so the workspace can be freed when this returns.
+ */
 ZL_Report launchDecodeInto(
         const Stream& stream,
         const PlannedDecode& decode,
@@ -35,9 +63,14 @@ ZL_Report launchDecodeInto(
         void* dst_d,
         size_t dstCapacity)
 {
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const poly::span<std::byte> output{ static_cast<std::byte*>(dst_d),
                                         dstCapacity };
-    return launchDecode(stream, decode, chunks_d, { &output, 1 });
+    ZL_TRY_LET_CONST(size_t, workspaceSize, workspaceSizeOf(decode.layout));
+    const AlignedBuffer workspace{ workspaceSize,
+                                   workspaceAlignmentOf(decode.layout) };
+    return launchDecode(
+            stream, decode, chunks_d, { &output, 1 }, workspace.span());
 }
 
 std::vector<std::string>& recordedEvents()
@@ -326,8 +359,8 @@ TEST(DecodeExecutorTest, ChoosesEveryKernelWhilePlanning)
 
 TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
 {
-    // This fails if the batches change order, or if the workspace outlives
-    // them.
+    // This fails if the batches change order, if the executor allocates device
+    // memory, or if the copies run before the last wave.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -350,44 +383,11 @@ TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
     const std::string floatDeconstruct =
             std::to_string(ZL_StandardTransformID_float_deconstruct);
     const std::vector<std::string> expected{
-        "allocate",
         "decode " + constant + " " + constant,
         "decode " + floatDeconstruct + " " + floatDeconstruct,
         "copy 0",
-        "deallocate",
     };
     EXPECT_EQ(device.events, expected);
-}
-
-TEST(DecodeExecutorTest, AllocatesAndFreesEveryWorkspaceArena)
-{
-    // Another allocator can lay out more than one workspace arena. This adds
-    // an arena that no requirement uses. It fails if launchDecode allocates
-    // only one workspace arena, or frees fewer than it allocated.
-    std::vector<float> values;
-    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
-    RecordingDevice device;
-    PlannedDecode decode = valueOf(planDecodeExecution(device, frame.views()));
-    decode.layout.arenas.push_back(
-            { .arenaClass = ArenaClass::StreamArena,
-              .size       = 64,
-              .alignment  = 256 });
-    std::vector<std::byte> dst(values.size() * sizeof(float));
-    device.events.clear();
-
-    ZL_Report const result = launchDecodeInto(
-            device.defaultStream(),
-            decode,
-            frame.chunks_d(),
-            dst.data(),
-            dst.size());
-
-    ASSERT_FALSE(ZL_isError(result));
-    const auto count = [&](const std::string& event) {
-        return std::count(device.events.begin(), device.events.end(), event);
-    };
-    EXPECT_EQ(count("allocate"), 2);
-    EXPECT_EQ(count("deallocate"), 2);
 }
 
 TEST(DecodeExecutorTest, GivesEachBatchItsScratch)
@@ -416,11 +416,9 @@ TEST(DecodeExecutorTest, GivesEachBatchItsScratch)
     const std::string floatDeconstruct =
             std::to_string(ZL_StandardTransformID_float_deconstruct);
     const std::vector<std::string> expected{
-        "allocate",
         "decode " + constant + " " + constant + " with scratch",
         "decode " + floatDeconstruct + " " + floatDeconstruct + " with scratch",
         "copy 0",
-        "deallocate",
     };
     EXPECT_EQ(device.events, expected);
 }
@@ -454,14 +452,12 @@ TEST(DecodeExecutorTest, GivesEachVariantOfACodecItsOwnBatchAndScratch)
     const std::string floatDeconstruct =
             std::to_string(ZL_StandardTransformID_float_deconstruct);
     const std::vector<std::string> expected{
-        "allocate",
         "fork 2",
         "decode small " + constant + " with scratch on branch 0",
         "decode " + constant + " with scratch on branch 1",
         "join 2",
         "decode " + floatDeconstruct + " " + floatDeconstruct + " with scratch",
         "copy 0",
-        "deallocate",
     };
     EXPECT_EQ(device.events, expected);
     ASSERT_EQ(recordingAnswers().scratch_d.size(), 3);
@@ -471,7 +467,8 @@ TEST(DecodeExecutorTest, GivesEachVariantOfACodecItsOwnBatchAndScratch)
 TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
 {
     // A kernel's decode can throw. This fails if the exception skips the
-    // join, so the workspace is freed while branch work can still run.
+    // join, so branch work can still run after the caller frees the
+    // workspace.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
@@ -490,10 +487,8 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_allocation);
     const std::vector<std::string> expected{
-        "allocate",
         "fork 2",
         "join 2",
-        "deallocate",
     };
     EXPECT_EQ(device.events, expected);
 }
@@ -501,8 +496,8 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
 TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
 {
     // The first batch of a two-batch wave fails. This fails if the executor
-    // returns, or frees the workspace, before it joins the branches, or if it
-    // launches more work after the failure.
+    // returns before it joins the branches, or if it launches more work after
+    // the failure.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
@@ -521,10 +516,8 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     const std::vector<std::string> expected{
-        "allocate",
         "fork 2",
         "join 2",
-        "deallocate",
     };
     EXPECT_EQ(device.events, expected);
 }

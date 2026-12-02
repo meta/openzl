@@ -73,8 +73,8 @@ Result<PlannedDecode> planDecodeExecution(
 /**
  * Launches @p decode on @p stream and returns without waiting for the device.
  *
- * Allocates the workspace on the device of @p stream and binds every codec
- * run and batch scratch to an address (binding, part 2). It then launches the
+ * Places the workspace arenas in @p workspace_d and binds every codec run and
+ * batch scratch to an address (binding, part 2). It then launches the
  * batches in wave order, and last the copies of final outputs that the frame
  * stores or that refer to another stream. The batches of one wave are
  * independent: when a wave has several, each runs on its own branch of
@@ -88,17 +88,22 @@ Result<PlannedDecode> planDecodeExecution(
  * must stay valid until the decode completes.
  * @param outputs One device buffer for each final output, in final-output
  * order.
+ * @param workspace_d One device buffer for every workspace arena of
+ * @c decode.layout, aligned and sized as @c workspaceAlignmentOf and
+ * @c workspaceSizeOf give. It must stay valid until the decode completes.
  * @returns The decompressed size of every output together; before anything is
  * launched, @c dstCapacity_tooSmall, or @c parameter_invalid if @p chunks_d
  * has the wrong number of chunks, if @p outputs does not hold one buffer per
- * final output, or if a buffer is not aligned as core requires for its output;
- * or a device error, after which earlier work may still be running, so the
- * caller must synchronize @p stream before it frees the buffers.
+ * final output, if a buffer is not aligned as core requires for its output, or
+ * if @p workspace_d does not hold the workspace arenas; or a device error,
+ * after which earlier work may still be running, so the caller must
+ * synchronize @p stream before it frees the buffers.
  */
 ZL_Report launchDecode(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        poly::span<const poly::span<std::byte>> outputs);
+        poly::span<const poly::span<std::byte>> outputs,
+        poly::span<std::byte> workspace_d);
 
 } // namespace openzl::gpu
