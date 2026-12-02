@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -32,6 +33,29 @@ namespace openzl::gpu {
 inline size_t sliceCount(size_t nbElts, size_t maxSliceElts)
 {
     return nbElts / maxSliceElts + (nbElts % maxSliceElts != 0 ? 1 : 0);
+}
+
+// A batch with fewer elements than kTargetSlices full slices would leave SMs
+// idle, so its slices shrink. One frame decode is often such a batch.
+constexpr size_t kTargetSlices = 512;
+
+// The slice size for a batch of totalElts elements: about totalElts /
+// kTargetSlices, at least minSliceElts, at most maxSliceElts, and a multiple
+// of vec. The maximum wins when it is below the minimum. maxSliceElts must be
+// a multiple of vec.
+inline size_t sliceEltsForBatch(
+        size_t totalElts,
+        size_t minSliceElts,
+        size_t maxSliceElts,
+        size_t vec)
+{
+    const size_t want = std::min(
+            std::max(
+                    totalElts / kTargetSlices
+                            + (totalElts % kTargetSlices != 0 ? 1 : 0),
+                    minSliceElts),
+            maxSliceElts);
+    return std::min((want + vec - 1) / vec * vec, maxSliceElts);
 }
 
 // Splits each range into slices of at most maxSliceElts.
