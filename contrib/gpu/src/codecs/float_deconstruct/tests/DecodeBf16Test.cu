@@ -4,7 +4,7 @@
 //
 // Mints real OpenZL bf16 float_deconstruct frames (via contrib/gpu/testkit,
 // which drives the actual encoder), reflects out the codec's two encoded
-// streams (the decoder's inputs), feeds them to bf16DeconDecode on the GPU, and
+// streams (the decoder's inputs), feeds them to the bf16 kernel on the GPU, and
 // checks that the result reproduces the original values (and that OpenZL's own
 // decoder round-trips the frame, via testkit::decompressedEquals).
 
@@ -24,12 +24,14 @@
 #include "openzl/zl_reflection.h"
 
 #include "contrib/gpu/src/codecs/float_deconstruct/bf16_decon_element_ranges.cuh"
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_bf16.cuh"
+#include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_kernel_bf16.cuh"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/testkit/frame_factory.h"
 
 namespace openzl::gpu {
 namespace {
+
+using Bf16Kernel = FloatDeconstructKernel<BFloat16>;
 
 // float_deconstruct standard codec wire id (from the OpenZL transform table).
 constexpr uint32_t kFloatDeconstructCodecId = 33;
@@ -106,7 +108,7 @@ OwnedHostBf16DeconElementRange extractBf16ElementRange(const std::string& frame)
     return out;
 }
 
-// Stages the ranges at `offsets`, decodes them with bf16DeconDecode, and
+// Stages the ranges at `offsets`, decodes them with Bf16Kernel::decode, and
 // returns each range's host output.
 std::vector<std::vector<uint16_t>> gpuDecode(
         const std::vector<OwnedHostBf16DeconElementRange>& ranges,
@@ -114,7 +116,7 @@ std::vector<std::vector<uint16_t>> gpuDecode(
         ElementRangeOffsets offsets = {})
 {
     DeviceBf16DeconElementRanges dev(toHostElementRanges(ranges), offsets);
-    bf16DeconDecode(dev.ranges().data(), dev.numRanges(), maxSliceElts, 0);
+    Bf16Kernel::decode(dev.ranges().data(), dev.numRanges(), maxSliceElts, 0);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<std::vector<uint16_t>> outs(dev.numRanges());
@@ -205,7 +207,7 @@ TEST(DecodeBf16Test, DefaultSliceSizeMatchesOpenZLDecoder)
 {
     const Bf16Frames frames({ 300000 }, 4);
 
-    frames.expectDecoded(gpuDecode(frames.ranges, kBf16DefaultMaxSliceElts));
+    frames.expectDecoded(gpuDecode(frames.ranges, Bf16Kernel::kMaxSliceElts));
 }
 
 // Inputs stored in a frame start at any offset, and a later chunk's output can
@@ -246,8 +248,8 @@ TEST(DecodeBf16Test, EachMisalignedAddressTakesTheElementPath)
 // array.
 TEST(DecodeBf16Test, EmptyBatchLaunchesNothing)
 {
-    bf16DeconDecode(nullptr, 0, 4096, 0);
-    const Bf16DecodePlan plan(nullptr, 0, 4096);
+    Bf16Kernel::decode(nullptr, 0, 4096, 0);
+    const Bf16Kernel::Plan plan(nullptr, 0, 4096);
     plan.launch(0);
 
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
@@ -277,7 +279,7 @@ TEST(DecodeBf16Test, PlanDecodesAgainOnASecondLaunch)
 {
     const Bf16Frames frames(kUnevenSizes, 60);
     const DeviceBf16DeconElementRanges dev(toHostElementRanges(frames.ranges));
-    const Bf16DecodePlan plan(dev.ranges().data(), dev.numRanges(), 4096);
+    const Bf16Kernel::Plan plan(dev.ranges().data(), dev.numRanges(), 4096);
     plan.launch(0);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     for (const Bf16DeconElementRange& range : dev.ranges()) {

@@ -26,7 +26,7 @@
 
 #include "contrib/gpu/src/bench/gpu_bench.cuh"
 #include "contrib/gpu/src/codecs/float_deconstruct/bf16_decon_element_ranges.cuh"
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_bf16.cuh"
+#include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_kernel_bf16.cuh"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 
 // Forward-declared instead of including its header, which pulls in SIMD
@@ -37,6 +37,7 @@ extern "C" void FLTDECON_bfloat16_deconstruct_decode(
         const uint8_t* signFrac,
         size_t nbElts);
 
+using Bf16Kernel = openzl::gpu::FloatDeconstructKernel<openzl::gpu::BFloat16>;
 using openzl::gpu::DeviceBf16DeconElementRanges;
 using openzl::gpu::ElementRangeOffsets;
 using openzl::gpu::OwnedHostBf16DeconElementRange;
@@ -149,7 +150,7 @@ class Bf16DecodeCase : public KernelCase {
     }
     void setup() override
     {
-        plan_ = std::make_unique<openzl::gpu::Bf16DecodePlan>(
+        plan_ = std::make_unique<Bf16Kernel::Plan>(
                 dev_.ranges().data(), dev_.numRanges(), maxSliceElts_);
     }
     void launch(cudaStream_t stream) override
@@ -166,11 +167,11 @@ class Bf16DecodeCase : public KernelCase {
     }
     int blockSize() const override
     {
-        return openzl::gpu::bf16DeconDecodeLaunchInfo().blockSize;
+        return Bf16Kernel::launchInfo().blockSize;
     }
     int maxActiveBlocksPerSM() const override
     {
-        return openzl::gpu::bf16DeconDecodeLaunchInfo().maxActiveBlocksPerSM;
+        return Bf16Kernel::launchInfo().maxActiveBlocksPerSM;
     }
 
    private:
@@ -178,7 +179,7 @@ class Bf16DecodeCase : public KernelCase {
     size_t maxSliceElts_;
     const HostData& hd_;
     const DeviceBf16DeconElementRanges& dev_;
-    std::unique_ptr<openzl::gpu::Bf16DecodePlan> plan_;
+    std::unique_ptr<Bf16Kernel::Plan> plan_;
 };
 
 std::vector<size_t> jaggedShape(
@@ -211,16 +212,10 @@ void runShape(
     std::vector<std::unique_ptr<KernelCase>> cases;
     cases.push_back(
             std::make_unique<Bf16DecodeCase>(
-                    "aligned",
-                    openzl::gpu::kBf16DefaultMaxSliceElts,
-                    hd,
-                    aligned));
+                    "aligned", Bf16Kernel::kMaxSliceElts, hd, aligned));
     cases.push_back(
             std::make_unique<Bf16DecodeCase>(
-                    "misaligned",
-                    openzl::gpu::kBf16DefaultMaxSliceElts,
-                    hd,
-                    misaligned));
+                    "misaligned", Bf16Kernel::kMaxSliceElts, hd, misaligned));
 
     const std::vector<openzl::gpu::bench::BenchResult> results =
             runKernelBench(cases);
