@@ -36,8 +36,8 @@ cpp_library(
 )
 
 # Splits element ranges into equal slices on the host and stages the slice
-# descriptors on the device, for element-wise decode kernels. Codec-agnostic:
-# templated on the element range descriptor.
+# descriptors on the device, for element-wise kernels. Codec-agnostic:
+# templated on the element range.
 cpp_library(
     name = "slice_plan",
     headers = relative_headers(["slice_plan.cuh"]),
@@ -45,6 +45,48 @@ cpp_library(
     exported_deps = [
         ":cuda_error",
         ":cuda_raii",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Element type tags (BFloat16, Float32) that kernel templates take as their
+# parameter. Free of CUDA headers.
+cpp_library(
+    # @autodeps-skip
+    name = "element_types",
+    headers = relative_headers(["element_types.hpp"]),
+    header_namespace = "",
+)
+
+# The element-wise execution shape: slice split, descriptor staging, kernel
+# loop, and launch, as a mixin that element-wise kernels inherit.
+cpp_library(
+    # @autodeps-skip
+    name = "elementwise_kernel",
+    headers = relative_headers(["elementwise_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
+        ":cuda_error",
+        ":cuda_launch",
+        ":cuda_raii",
+        ":slice_plan",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The CUDA runtime mixin: builds a kernel's DecodeKernel entry and turns what
+# the kernel throws into a ZL_Report.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_kernel",
+    headers = relative_headers(["cuda_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../..:zstronglib",
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -95,6 +137,16 @@ cpp_library(
     headers = relative_headers(["result.hpp"]),
     header_namespace = "",
     exported_deps = ["../../../..:zstronglib"],
+)
+
+cpp_unittest(
+    name = "slice_plan_test",
+    srcs = ["tests/SlicePlanTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":slice_plan",
+    ],
 )
 
 cpp_unittest(

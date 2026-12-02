@@ -9,16 +9,16 @@
 
 #include <cuda_runtime.h>
 
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_bf16.cuh"
+#include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_bf16.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 
 // Staging for the bf16 benchmark and the differential test, which call
-// bf16DeconDecode directly. DeviceBf16DeconElementRanges copies host element
-// ranges to the device, owns the device memory, and gives one
-// Bf16DeconElementRange for each. Header-only; nvcc compiles both consumers.
-// Generic CUDA RAII helpers (DevicePtr, deviceAlloc, CudaEvent) live in
-// common/cuda_raii.cuh.
+// FloatDeconstructKernel<BFloat16> directly. DeviceBf16DeconElementRanges
+// copies host element ranges to the device, owns the device memory, and gives
+// one Bf16DeconElementRange for each. Header-only; nvcc compiles both
+// consumers. Generic CUDA RAII helpers (DevicePtr, deviceAlloc, CudaEvent)
+// live in common/cuda_raii.cuh.
 
 namespace openzl::gpu {
 
@@ -125,7 +125,8 @@ class DeviceBf16DeconElementRanges {
     }
 
     // Host-side descriptor array (device pointers + sizes), which
-    // bf16DeconDecode and Bf16DecodePlan split into slices on the host.
+    // FloatDeconstructKernel<BFloat16>::decode and its Plan split into slices
+    // on the host.
     const std::vector<Bf16DeconElementRange>& ranges() const
     {
         return ranges_;
