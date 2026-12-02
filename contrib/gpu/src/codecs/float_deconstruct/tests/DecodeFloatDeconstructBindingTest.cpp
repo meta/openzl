@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_binding.hpp"
+#include "contrib/gpu/src/codecs/float_deconstruct/float_deconstruct_codec.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
 #include "openzl/codecs/float_deconstruct/common_float_deconstruct_binding.h"
 #include "openzl/common/wire_format.h"
@@ -18,6 +18,8 @@
 
 namespace openzl::gpu {
 namespace {
+
+using Bf16Codec = FloatDeconstructCodec<BFloat16>;
 
 /**
  * The encoded streams of one bf16 float_deconstruct frame, which are the
@@ -86,7 +88,7 @@ TEST(DecodeFloatDeconstructBindingTest, DescribesBoundBf16Run)
     ASSERT_EQ(fixture.exponent.size(), values.size());
 
     const std::optional<Bf16DeconElementRange> range =
-            asBf16CodecRun(fixture.run);
+            Bf16Codec::asRange(fixture.run);
 
     ASSERT_TRUE(range.has_value());
     EXPECT_EQ(range->exponent, fixture.exponent.data());
@@ -187,7 +189,7 @@ TEST(DecodeFloatDeconstructBindingTest, RejectsRunsItCannotDecode)
     for (const auto& [name, breakRun] : cases) {
         Bf16RunFixture fixture{ values };
         breakRun(fixture);
-        EXPECT_FALSE(asBf16CodecRun(fixture.run).has_value()) << name;
+        EXPECT_FALSE(Bf16Codec::asRange(fixture.run).has_value()) << name;
     }
 }
 
@@ -200,8 +202,8 @@ TEST(DecodeFloatDeconstructBindingTest, ChecksTheRunInfoWithoutAddresses)
     fixture.inputs[1].data_d  = nullptr;
     fixture.outputs[0].data_d = nullptr;
 
-    EXPECT_TRUE(isBf16CodecRun(fixture.run.info));
-    EXPECT_FALSE(asBf16CodecRun(fixture.run).has_value());
+    EXPECT_TRUE(Bf16Codec::accepts(fixture.run.info));
+    EXPECT_FALSE(Bf16Codec::asRange(fixture.run).has_value());
 }
 
 TEST(DecodeFloatDeconstructBindingTest, AcceptsAnEmptyRunWithNullAddresses)
@@ -219,7 +221,7 @@ TEST(DecodeFloatDeconstructBindingTest, AcceptsAnEmptyRunWithNullAddresses)
     fixture.outputs[0].data_d           = nullptr;
 
     const std::optional<Bf16DeconElementRange> range =
-            asBf16CodecRun(fixture.run);
+            Bf16Codec::asRange(fixture.run);
 
     ASSERT_TRUE(range.has_value());
     EXPECT_EQ(range->nbElts, 0);

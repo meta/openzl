@@ -6,63 +6,72 @@
 #include <cstdint>
 #include <optional>
 
-#include "openzl/codecs/float_deconstruct/common_float_deconstruct_binding.h"
 #include "openzl/common/wire_format.h"
 
 namespace openzl::gpu {
 namespace {
 
-bool isBf16FloatDeconstruct(const CodecRunInfo& run)
+bool isFloatDeconstructOf(
+        const CodecRunInfo& run,
+        const FloatDeconstructLayoutInfo& layout)
 {
     return run.transform.trt == trt_standard
             && run.transform.trid == ZL_StandardTransformID_float_deconstruct
             && run.codecHeader_h.size() == 1
             && std::to_integer<unsigned>(run.codecHeader_h.front())
-            == static_cast<unsigned>(FLTDECON_ElementType_bfloat16)
+            == static_cast<unsigned>(layout.type)
             && run.inputs.size() == 2 && run.outputs.size() == 1;
 }
 
-bool hasBf16Shapes(
+bool hasShapes(
         const InputStreamInfo& signFrac,
         const InputStreamInfo& exponent,
-        const OutputStreamInfo& output)
+        const OutputStreamInfo& output,
+        const FloatDeconstructLayoutInfo& layout)
 {
     const size_t numElts = exponent.shape.numElts;
-    return signFrac.shape.type == ZL_Type_struct && signFrac.shape.eltWidth == 1
+    return signFrac.shape.type == ZL_Type_struct
+            && signFrac.shape.eltWidth == layout.signFracWidth
             && signFrac.shape.numElts == numElts
             && exponent.shape.type == ZL_Type_serial
             && exponent.shape.eltWidth == 1
             && output.shape.type == ZL_Type_numeric
-            && output.shape.eltWidth == sizeof(uint16_t)
+            && output.shape.eltWidth == layout.eltWidth
             && output.shape.numElts == numElts;
 }
 
-bool hasBf16Storage(
+bool hasStorage(
         const InputStreamInfo& signFrac,
         const InputStreamInfo& exponent,
-        const OutputStreamInfo& output)
+        const OutputStreamInfo& output,
+        const FloatDeconstructLayoutInfo& layout)
 {
     const size_t numElts = exponent.shape.numElts;
-    if (numElts > SIZE_MAX / sizeof(uint16_t)) {
+    if (numElts > SIZE_MAX / layout.eltWidth
+        || numElts > SIZE_MAX / layout.signFracWidth) {
         return false;
     }
-    return signFrac.availableStorage.dataBytes >= numElts
+    return signFrac.availableStorage.dataBytes >= numElts * layout.signFracWidth
             && exponent.availableStorage.dataBytes >= numElts
-            && output.storageSize.dataBytes >= numElts * sizeof(uint16_t);
+            && output.storageSize.dataBytes >= numElts * layout.eltWidth;
 }
 
 } // namespace
 
-bool isBf16CodecRun(const CodecRunInfo& run)
+bool isFloatDeconstructRun(
+        const CodecRunInfo& run,
+        const FloatDeconstructLayoutInfo& layout)
 {
-    return isBf16FloatDeconstruct(run)
-            && hasBf16Shapes(run.inputs[0], run.inputs[1], run.outputs[0])
-            && hasBf16Storage(run.inputs[0], run.inputs[1], run.outputs[0]);
+    return isFloatDeconstructOf(run, layout)
+            && hasShapes(run.inputs[0], run.inputs[1], run.outputs[0], layout)
+            && hasStorage(run.inputs[0], run.inputs[1], run.outputs[0], layout);
 }
 
-std::optional<Bf16DeconElementRange> asBf16CodecRun(const BoundCodecRun& run)
+std::optional<FloatDeconstructStreams> floatDeconstructStreamsOf(
+        const BoundCodecRun& run,
+        const FloatDeconstructLayoutInfo& layout)
 {
-    if (!isBf16CodecRun(run.info) || run.inputs.size() != 2
+    if (!isFloatDeconstructRun(run.info, layout) || run.inputs.size() != 2
         || run.outputs.size() != 1) {
         return std::nullopt;
     }
@@ -75,11 +84,11 @@ std::optional<Bf16DeconElementRange> asBf16CodecRun(const BoundCodecRun& run)
             || output.data_d == nullptr)) {
         return std::nullopt;
     }
-    return Bf16DeconElementRange{
-        .exponent = static_cast<const uint8_t*>(exponent.data_d),
-        .signFrac = static_cast<const uint8_t*>(signFrac.data_d),
-        .dst      = static_cast<uint16_t*>(output.data_d),
-        .nbElts   = numElts,
+    return FloatDeconstructStreams{
+        .exponent_d = static_cast<const uint8_t*>(exponent.data_d),
+        .signFrac_d = static_cast<const uint8_t*>(signFrac.data_d),
+        .dst_d      = output.data_d,
+        .nbElts     = numElts,
     };
 }
 
