@@ -1,0 +1,82 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// Frame descriptors and per-frame status codes of the CUDA zstd decoder. This
+// header has no CUDA or OpenZL dependency, so host code, tests, and kernels
+// share it.
+
+namespace openzl::gpu {
+
+/**
+ * One zstd frame to decode on the device.
+ *
+ * The decoder reads exactly @c srcSize bytes at @c src_d and writes exactly
+ * @c dstSize bytes at @c dst_d. The source and destination must not overlap,
+ * and destinations of different frames must not overlap.
+ */
+struct ZstdFrame {
+    /// First byte of the zstd frame: the magic number, or the frame header
+    /// when @c magicless is set. For an OpenZL zstd stream, this is the byte
+    /// after the element-width varint.
+    const uint8_t* src_d;
+    /// Size of the frame in bytes. The frame must end exactly here.
+    size_t srcSize;
+    /// Destination of the decompressed content.
+    uint8_t* dst_d;
+    /// Frame content size from the frame header. The decoder checks it.
+    size_t dstSize;
+    /// Whether the frame omits the 4-byte magic number
+    /// (`ZSTD_f_zstd1_magicless`), as OpenZL frame format version 9 and later
+    /// produce.
+    bool magicless;
+};
+
+/// Decode result of one frame, written by the device.
+enum class ZstdFrameStatus : uint32_t {
+    ok = 0,
+    /// The frame is malformed, or it decodes to a size other than @c dstSize.
+    corruption = 1,
+    /// The frame header names a dictionary. The GPU decoder has no
+    /// dictionaries.
+    unsupportedDictionary = 2,
+    /// The input is a skippable frame.
+    unsupportedSkippableFrame = 3,
+    /// The frame header has no content size.
+    unsupportedUnknownContentSize = 4,
+    /// The window size is larger than libzstd accepts (window log above 31).
+    unsupportedWindowSize = 5,
+    /// The frame content size differs from @c dstSize.
+    contentSizeMismatch = 6,
+    /// The input has bytes after the end of the frame.
+    trailingBytes = 7,
+};
+
+/// Stable name of @p status for logs and test output.
+inline const char* zstdFrameStatusName(ZstdFrameStatus status)
+{
+    switch (status) {
+        case ZstdFrameStatus::ok:
+            return "ok";
+        case ZstdFrameStatus::corruption:
+            return "corruption";
+        case ZstdFrameStatus::unsupportedDictionary:
+            return "unsupportedDictionary";
+        case ZstdFrameStatus::unsupportedSkippableFrame:
+            return "unsupportedSkippableFrame";
+        case ZstdFrameStatus::unsupportedUnknownContentSize:
+            return "unsupportedUnknownContentSize";
+        case ZstdFrameStatus::unsupportedWindowSize:
+            return "unsupportedWindowSize";
+        case ZstdFrameStatus::contentSizeMismatch:
+            return "contentSizeMismatch";
+        case ZstdFrameStatus::trailingBytes:
+            return "trailingBytes";
+    }
+    return "unknown";
+}
+
+} // namespace openzl::gpu
