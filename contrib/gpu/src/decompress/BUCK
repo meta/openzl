@@ -87,6 +87,7 @@ cpp_unittest(
         "../../testkit:host_memory_device",
         "../../testkit:testkit",
         "../../testkit:thread_pool_executor",
+        "../codecs/zstd:zstd_test_frames",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
     ],
