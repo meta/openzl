@@ -181,6 +181,8 @@ cpp_unittest(
     deps = [
         "../../testkit:testkit",
         "../codecs/float_deconstruct:float_deconstruct_test_frames",
+        "../codecs/zstd:zstd_test_frames",
+        "../common:cuda_error",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
         ":decompress_cuda",

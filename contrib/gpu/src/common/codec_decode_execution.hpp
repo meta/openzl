@@ -20,6 +20,13 @@ struct InputStreamInfo {
     StreamShape shape{};
     /// Bytes readable in the input's data and string-length regions.
     StreamStorageSize availableStorage{};
+    /// The first bytes of the input, as in
+    /// @c StreamPlanningInput::planningPrefix_h. A kernel's @c accepts,
+    /// @c measure, and @c count can read them.
+    poly::span<const std::byte> planningPrefix_h;
+    /// The last bytes of the input, as in
+    /// @c StreamPlanningInput::planningSuffix_h, with the same use.
+    poly::span<const std::byte> planningSuffix_h;
 };
 
 /** One decoder output, as a kernel sees it before it has an address. */

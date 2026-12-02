@@ -16,6 +16,24 @@
 namespace openzl::gpu {
 namespace {
 
+/// The planning bytes of @p stream, if it is stored and a planner reads them.
+StreamPlanningBytes planningBytesOf(
+        const DecodePlan& plan,
+        poly::span<const PreparedGpuChunkView> chunks,
+        PlannedStreamIndex stream)
+{
+    if (plan.streams.at(stream).storageClass != StorageClass::Stored) {
+        return {};
+    }
+    const size_t chunkIndex = plan.chunkOf(stream);
+    ZL_ASSERT_LT(chunkIndex, chunks.size());
+    const poly::span<const StreamPlanningBytes> planningBytes =
+            chunks[chunkIndex].streamPlanningBytes_h;
+    const size_t slot = plan.slotOf(chunkIndex, stream);
+    return slot < planningBytes.size() ? planningBytes[slot]
+                                       : StreamPlanningBytes{};
+}
+
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
  * codec run, with the shape and storage size of each of its streams, its codec
@@ -65,10 +83,14 @@ Result<DecodeInfo> buildInfo(
         const size_t firstInput = info.inputs.size();
         for (const PlannedStreamIndex s : plan.inputsOf(run)) {
             const PlannedStream& stream = plan.streams.at(s);
+            const StreamPlanningBytes planningBytes =
+                    planningBytesOf(plan, chunks, s);
             info.inputs.push_back(
                     {
                             .shape            = stream.shape,
                             .availableStorage = stream.storageSize,
+                            .planningPrefix_h = planningBytes.prefix_h,
+                            .planningSuffix_h = planningBytes.suffix_h,
                     });
         }
         const size_t firstOutput = info.outputs.size();

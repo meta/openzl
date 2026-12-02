@@ -30,6 +30,20 @@ cpp_library(
     header_namespace = "",
 )
 
+# Describes a bound codec run as a zstd frame, for every runtime's decoders.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_zstd_binding",
+    srcs = ["decode_zstd_binding.cpp"],
+    headers = relative_headers(["decode_zstd_binding.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":zstd_frame",
+    ],
+)
+
 # Kernels of the CUDA zstd decoder.
 cpp_library(
     # @autodeps-skip
@@ -70,6 +84,21 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+cpp_library(
+    # @autodeps-skip
+    name = "decode_zstd_cuda",
+    srcs = ["decode_zstd_cuda.cpp"],
+    headers = relative_headers(["decode_zstd_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_zstd_binding",
+        ":zstd_decode_cuda",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Real zstd streams from OpenZL frames, for decoder tests.
 cpp_library(
     # @autodeps-skip
@@ -96,6 +125,53 @@ cpp_unittest(
         ":plan_zstd_output",
         ":zstd_test_frames",
     ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_zstd_binding_test",
+    srcs = ["tests/DecodeZstdBindingTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_zstd_binding",
+        ":plan_zstd_output",
+        ":zstd_test_frames",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_zstd_cuda_test",
+    srcs = ["tests/DecodeZstdCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../testkit:launch_runs",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../device:cuda_device",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_zstd_cuda",
+        ":plan_zstd_output",
+        ":zstd_test_frames",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # zstd frames for decoder tests and benchmarks: plain libzstd frames, the zstd

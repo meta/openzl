@@ -15,11 +15,14 @@
 #include <unistd.h>
 
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/float_deconstruct_test_frames.h"
+#include "contrib/gpu/src/codecs/zstd/tests/zstd_test_frames.h"
+#include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "openzl/cpp/codecs/Zstd.hpp"
 #include "openzl/openzl.hpp"
 
 namespace openzl::gpu {
@@ -140,6 +143,70 @@ TEST(GpuDecompressEndToEndTest, CopiesAStoredFrame)
     EXPECT_EQ(decoded, values);
 }
 
+TEST(GpuDecompressEndToEndTest, DecodesAZstdFrame)
+{
+    // This fails if the zstd output size is not planned from the staged frame
+    // header, or the frame does not reach the decoder intact.
+    const std::string values = test::makeCompressibleBytes(1 << 20, 21);
+    ZL_ErrorCode code        = ZL_ErrorCode_no_error;
+
+    const std::string decoded = testkit::decompressOnGpu(
+            test::makeZstdFrame(values), values.size(), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesZstdChunksInOneBatch)
+{
+    // Each chunk has its own zstd frame. This fails if a chunk's output lands
+    // anywhere but after the previous chunk's output.
+    const std::string values = test::makeCompressibleBytes(600000, 22);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID zstd      = graphs::Zstd{ 3 }(compressor);
+    const std::string frame = testkit::makeMultiChunkFrame(
+            compressor,
+            {
+                    testkit::ChunkSpec{ 200000, zstd },
+                    testkit::ChunkSpec{ 400000, zstd },
+            },
+            Input::refSerial(values.data(), values.size()));
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::string decoded =
+            testkit::decompressOnGpu(frame, values.size(), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, values);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructBehindZstd)
+{
+    // zstd decodes both float_deconstruct streams into the workspace, then
+    // float_deconstruct reads them. This fails if a wave reads its inputs
+    // before the previous wave writes them.
+    const std::vector<uint16_t> values = test::makeBf16Values(300001, 23);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID zstd  = graphs::Zstd{ 3 }(compressor);
+    const GraphID graph = nodes::ConvertSerialToNumLE16{}(
+            compressor,
+            compressor.buildStaticGraph(
+                    nodes::BFloat16Deconstruct::node, { zstd, zstd }));
+    const std::string frame = testkit::makeFrameWithGraph(
+            compressor,
+            graph,
+            Input::refSerial(values.data(), values.size() * sizeof(uint16_t)));
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::string decoded = testkit::decompressOnGpu(
+            frame, values.size() * sizeof(uint16_t), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, bytesOf(values));
+}
+
 TEST(GpuDecompressEndToEndTest, ReportsACodecWithoutAGpuKernel)
 {
     // The planner sizes fp16 float_deconstruct, but no CUDA kernel decodes it.
@@ -166,8 +233,8 @@ TEST(GpuDecompressEndToEndTest, ReportsACodecWithoutAGpuKernel)
 TEST(GpuDecompressEndToEndTest, DecodesHostFramesLikeDeviceFrames)
 {
     // Planning reads the frame, chunk, and transform headers from the host
-    // frame. This fails if a staged read takes the wrong offset of the host
-    // frame.
+    // frame, and zstd's planning bytes. This fails if a staged read takes the
+    // wrong offset of the host frame.
     const std::vector<uint16_t> values = test::makeBf16Values(300000, 23);
     Compressor compressor;
     compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
@@ -178,6 +245,8 @@ TEST(GpuDecompressEndToEndTest, DecodesHostFramesLikeDeviceFrames)
                     { graphs::Store{}(), graphs::Store{}() }));
     const Input input =
             Input::refSerial(values.data(), values.size() * sizeof(uint16_t));
+    const std::string bytes = test::makeCompressibleBytes(600000, 23);
+    const GraphID zstd      = graphs::Zstd{ 3 }(compressor);
     const std::vector<std::string> frames{
         testkit::makeMultiChunkFrame(
                 compressor,
@@ -187,16 +256,24 @@ TEST(GpuDecompressEndToEndTest, DecodesHostFramesLikeDeviceFrames)
                 },
                 input),
         testkit::makeFrameWithGraph(compressor, graphs::Store{}(), input),
+        testkit::makeMultiChunkFrame(
+                compressor,
+                {
+                        testkit::ChunkSpec{ 200000, zstd },
+                        testkit::ChunkSpec{ 400000, zstd },
+                },
+                Input::refSerial(bytes.data(), bytes.size())),
     };
-    const size_t size = values.size() * sizeof(uint16_t);
+    const size_t valuesSize = values.size() * sizeof(uint16_t);
+    const size_t sizes[]    = { valuesSize, valuesSize, bytes.size() };
     for (size_t i = 0; i < frames.size(); ++i) {
         ZL_ErrorCode deviceCode = ZL_ErrorCode_no_error;
         ZL_ErrorCode hostCode   = ZL_ErrorCode_no_error;
 
         const std::string fromDevice =
-                testkit::decompressOnGpu(frames[i], size, deviceCode);
-        const std::string fromHost =
-                testkit::decompressHostFrameOnGpu(frames[i], size, hostCode);
+                testkit::decompressOnGpu(frames[i], sizes[i], deviceCode);
+        const std::string fromHost = testkit::decompressHostFrameOnGpu(
+                frames[i], sizes[i], hostCode);
 
         ASSERT_EQ(hostCode, ZL_ErrorCode_no_error)
                 << "frame " << i << ": " << ZL_ErrorCode_toString(hostCode);
@@ -398,7 +475,7 @@ TEST(GpuDecompressEndToEndTest, DCtxKeepsItsBlockAcrossCallsAndStreams)
     ZL_GPU_Device_free(device);
 }
 
-/// Frames of three kinds, with different codecs and output sizes, and the
+/// Frames of four kinds, with different codecs and output sizes, and the
 /// bytes that each one decodes to.
 struct MixedFrames {
     std::vector<std::string> frames;
@@ -431,6 +508,18 @@ MixedFrames makeMixedFrames()
     mixed.expected.emplace_back(
             reinterpret_cast<const char*>(bf16.data()),
             bf16.size() * sizeof(uint16_t));
+    // zstd in two chunks, which needs planning bytes.
+    const std::string bytes = test::makeCompressibleBytes(600000, 23);
+    const GraphID zstd      = graphs::Zstd{ 3 }(compressor);
+    mixed.frames.push_back(
+            testkit::makeMultiChunkFrame(
+                    compressor,
+                    {
+                            testkit::ChunkSpec{ 200000, zstd },
+                            testkit::ChunkSpec{ 400000, zstd },
+                    },
+                    Input::refSerial(bytes.data(), bytes.size())));
+    mixed.expected.push_back(bytes);
     // Stored 32-bit values in two chunks, which the executor copies.
     std::vector<uint32_t> ints(60000);
     for (size_t i = 0; i < ints.size(); ++i) {
