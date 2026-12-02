@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/host_memory_device.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "contrib/gpu/testkit/thread_pool_executor.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/operation_context.h"
 #include "openzl/cpp/poly/Span.hpp"
@@ -1209,6 +1211,224 @@ TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
     EXPECT_EQ(secondDecoded, secondValues);
     EXPECT_EQ(ZL_errorCode(empty), ZL_ErrorCode_parameter_invalid);
     ZL_GPU_DCtx_free(dctx);
+}
+
+TEST(GPUDecompressTest, DCtxDecodesOnTheCallersExecutor)
+{
+    // The executor parses the 100 frames and plans their two planning tasks
+    // at the same time, twice. This fails if a frame is parsed or prepared
+    // from another frame's bytes, or if a task sends a frame to another
+    // frame's output.
+    std::vector<std::string> values;
+    std::vector<std::string> frames;
+    std::vector<ZL_GPU_Frame> sources;
+    for (size_t i = 0; i < 100; ++i) {
+        values.push_back(patternOf(100 * (i + 1), 3 + 2 * i));
+        frames.push_back(makeStoredFrame(values.back()));
+    }
+    for (const std::string& frame : frames) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frame.data(),
+                  .srcSize = frame.size() });
+    }
+    const gpu::testkit::ThreadPoolExecutor pool{ 4 };
+    ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
+    ZL_GPU_DCtx_refDevice(dctx, &device);
+    ZL_GPU_DCtx_refExecutor(dctx, pool.executor());
+
+    for (int call = 0; call < 2; ++call) {
+        std::vector<std::string> decoded;
+        std::vector<void*> dsts_d;
+        std::vector<size_t> dstCapacities;
+        for (const std::string& value : values) {
+            decoded.emplace_back(value.size(), '\0');
+        }
+        for (std::string& output : decoded) {
+            dsts_d.push_back(output.data());
+            dstCapacities.push_back(output.size());
+        }
+
+        ZL_Report const result = ZL_GPU_DCtx_decompress(
+                dctx,
+                dsts_d.data(),
+                dstCapacities.data(),
+                nullptr,
+                sources.data(),
+                sources.size(),
+                nullptr);
+
+        ASSERT_FALSE(ZL_isError(result))
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+        EXPECT_EQ(decoded, values);
+    }
+    ZL_GPU_DCtx_free(dctx);
+}
+
+TEST(GPUDecompressTest, PlanningTasksTakeWholeFramesUpToTheChunkLimit)
+{
+    // This fails if a task splits a frame, goes past the limit with a frame
+    // that could start a new task, or starts a task without chunks.
+    const std::vector<size_t> chunksPerFrame{ 20, 20, 24, 1, 100, 0, 3 };
+    gpu::ParsedFrames frames;
+    for (size_t f = 0; f < chunksPerFrame.size(); ++f) {
+        frames.frames.emplace_back();
+        for (size_t c = 0; c < chunksPerFrame[f]; ++c) {
+            frames.chunks.push_back({ .frameIdx = f });
+        }
+    }
+    const std::vector<gpu::PlanningTask> expected{
+        { .firstFrame = 0, .numFrames = 3, .firstChunk = 0, .numChunks = 64 },
+        { .firstFrame = 3, .numFrames = 1, .firstChunk = 64, .numChunks = 1 },
+        { .firstFrame = 4, .numFrames = 2, .firstChunk = 65, .numChunks = 100 },
+        { .firstFrame = 6, .numFrames = 1, .firstChunk = 165, .numChunks = 3 },
+    };
+
+    gpu::Result<std::vector<gpu::PlanningTask>> const tasks =
+            gpu::planningTasksOf(frames);
+
+    ASSERT_FALSE(tasks.isError());
+    EXPECT_EQ(tasks.value(), expected);
+}
+
+TEST(GPUDecompressTest, PlanningTasksRejectChunksOutOfFrameOrder)
+{
+    // A task holds consecutive chunks, so this fails if two chunks of one
+    // frame that are apart go to different tasks.
+    gpu::ParsedFrames frames;
+    frames.frames.resize(2);
+    frames.chunks = { { .frameIdx = 0 }, { .frameIdx = 1 }, { .frameIdx = 0 } };
+
+    gpu::Result<std::vector<gpu::PlanningTask>> const tasks =
+            gpu::planningTasksOf(frames);
+
+    EXPECT_EQ(ZL_errorCode(tasks.report()), ZL_ErrorCode_parameter_invalid);
+}
+
+TEST(GPUDecompressTest, DecompressChunksReturnsTheErrorOfTheFirstTaskThatFails)
+{
+    // Frame 10, in the first planning task, has a chunk that the device
+    // cannot plan. No host range holds all of the chunk of frame 100, in the
+    // second task, so that task fails sooner. This fails if the error depends
+    // on the executor, or comes from a later task.
+    std::vector<std::string> frames;
+    for (size_t f = 0; f < 128; ++f) {
+        frames.push_back(
+                f == 10 ? makeTwoChunkFrameWithMultiCodecChunk()
+                        : makeStoredFrame(patternOf(100, 3)));
+    }
+    std::vector<ZL_GPU_Frame> sources;
+    for (const std::string& frame : frames) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frame.data(),
+                  .srcSize = frame.size() });
+    }
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(gpu::parseFrames(hostStream(), sources, parsed)));
+    const auto chunk = std::find_if(
+            parsed.chunks.begin(),
+            parsed.chunks.end(),
+            [](const gpu::GPUChunk& c) { return c.frameIdx == 100; });
+    ASSERT_NE(chunk, parsed.chunks.end());
+    const size_t split = chunk->chunkOffset + chunk->chunkSize - 1;
+    const poly::span<const std::byte> frame_h =
+            parsed.frames[100].ranges_h.at(0).bytes_h;
+    parsed.frames[100].ranges_h = {
+        { .offset = 0, .bytes_h = frame_h.subspan(0, split) },
+        { .offset = split, .bytes_h = frame_h.subspan(split) },
+    };
+    const std::vector<poly::span<std::byte>> dsts_d(frames.size());
+    const gpu::testkit::ThreadPoolExecutor threads{ 4 };
+
+    for (const gpu::Executor& executor :
+         { gpu::Executor{}, gpu::Executor{ threads.executor() } }) {
+        gpu::DCtxPool pool;
+        gpu::DeviceMemoryBlock deviceMemory;
+
+        ZL_Report const result = gpu::decompressChunks(
+                hostStream(), dsts_d, {}, parsed, pool, deviceMemory, executor);
+
+        EXPECT_EQ(
+                ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
+    }
+}
+
+TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
+{
+    // 200 one-chunk frames of different sizes make four planning tasks. This
+    // fails if a task decodes a frame into another frame's output, or reports
+    // another frame's size.
+    std::vector<std::string> values;
+    std::vector<std::string> frames;
+    for (size_t f = 0; f < 200; ++f) {
+        values.push_back(patternOf(100 + f, 3 + 2 * f));
+        frames.push_back(makeStoredFrame(values.back()));
+    }
+    std::vector<ZL_GPU_Frame> sources;
+    for (const std::string& frame : frames) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frame.data(),
+                  .srcSize = frame.size() });
+    }
+    std::vector<std::string> decoded;
+    std::vector<size_t> expectedSizes;
+    size_t totalSize = 0;
+    for (const std::string& value : values) {
+        decoded.emplace_back(value.size(), '\0');
+        expectedSizes.push_back(value.size());
+        totalSize += value.size();
+    }
+    std::vector<poly::span<std::byte>> dsts_d;
+    for (std::string& output : decoded) {
+        dsts_d.push_back(
+                { reinterpret_cast<std::byte*>(output.data()), output.size() });
+    }
+    std::vector<size_t> sizes(values.size());
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+
+    ZL_Report const result = dctx.decompress(dsts_d, sizes, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(ZL_validResult(result), totalSize);
+    EXPECT_EQ(decoded, values);
+    EXPECT_EQ(sizes, expectedSizes);
+}
+
+TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
+{
+    // 200 adjacent host frames make four planning tasks. This fails if each
+    // task takes its own device memory or uploads its own frames.
+    const std::string frame = makeStoredFrame(patternOf(100, 3));
+    std::string frames_h;
+    for (size_t f = 0; f < 200; ++f) {
+        frames_h += frame;
+    }
+    std::vector<ZL_GPU_Frame> sources;
+    std::vector<std::byte> output(200 * 100);
+    std::vector<poly::span<std::byte>> dsts_d;
+    for (size_t f = 0; f < 200; ++f) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frames_h.data() + f * frame.size(),
+                  .srcSize = frame.size() });
+        dsts_d.push_back(poly::span<std::byte>{ output }.subspan(100 * f, 100));
+    }
+    CountingDevice device;
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    ZL_Report const result = dctx.decompress(dsts_d, {}, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(device.allocations, 1u);
+    EXPECT_EQ(device.uploads, 1u);
 }
 
 TEST(GPUDecompressTest, DCtxWithoutADeviceRejectsTheFrame)
