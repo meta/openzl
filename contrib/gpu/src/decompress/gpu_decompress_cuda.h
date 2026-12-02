@@ -32,10 +32,13 @@ ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
  * a new context and a device from `ZL_GPU_Device_createCuda`. Each frame can
  * be in CUDA device memory, in host memory, or in both. The decode runs on the
  * CUDA device that is current on the calling thread, is enqueued on @p stream,
- * and may still run when this function returns.
+ * and may still run when this function returns. The context frees its device
+ * memory in the order of @p stream before this function returns, so it keeps
+ * nothing for a later call.
  *
  * @param stream CUDA stream of the current device, or NULL for the default
- * stream.
+ * stream. Unlike `ZL_GPU_DCtx_decompress`, this function accepts NULL,
+ * `cudaStreamLegacy`, and `cudaStreamPerThread`.
  * @returns The decompressed size of every frame together, or an error, as
  * `ZL_GPU_DCtx_decompress` returns them.
  */

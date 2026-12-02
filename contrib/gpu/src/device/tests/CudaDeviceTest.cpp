@@ -341,5 +341,44 @@ TEST(CudaDeviceTest, WrapsTheSpecialDefaultStreams)
     }
 }
 
+TEST(CudaDeviceTest, NamesOneStreamOnlyForAStreamThatTheCallerCreated)
+{
+    // NULL, cudaStreamLegacy, and cudaStreamPerThread name a different stream
+    // on each GPU or thread. This fails if the device reports that one of them
+    // names one stream, or that a stream the caller created does not.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    cudaStream_t created = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreate(&created));
+
+    for (cudaStream_t const native :
+         { cudaStream_t{}, cudaStreamPerThread, cudaStreamLegacy }) {
+        EXPECT_FALSE(device->namesOneStream(native));
+    }
+    EXPECT_TRUE(device->namesOneStream(created));
+
+    ZL_CUDA_CHECK(cudaStreamDestroy(created));
+}
+
+TEST(CudaDeviceTest, ReportsAStreamThatIsBeingCaptured)
+{
+    // This fails if the device misses a capture, or reports one after the
+    // capture ends.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    cudaStream_t stream = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    EXPECT_FALSE(device->isCapturing(stream));
+    ZL_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    EXPECT_TRUE(device->isCapturing(stream));
+    cudaGraph_t graph = nullptr;
+    ZL_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    EXPECT_FALSE(device->isCapturing(stream));
+
+    ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+    ZL_CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 } // namespace
 } // namespace openzl::gpu

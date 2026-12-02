@@ -223,6 +223,27 @@ class Device {
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
     /**
+     * Whether @p native names the same stream on every thread and GPU. CUDA's
+     * NULL, @c cudaStreamLegacy, and @c cudaStreamPerThread do not. Memory
+     * that is kept for the next call on the same handle needs a handle that
+     * does.
+     */
+    bool namesOneStream(void* native) const
+    {
+        return doNamesOneStream(native);
+    }
+
+    /**
+     * Whether @p native is being captured into a graph. During capture, the
+     * stream records its work instead of running it, and an allocation gets
+     * memory only when the graph runs.
+     */
+    bool isCapturing(void* native) const
+    {
+        return doIsCapturing(native);
+    }
+
+    /**
      * Chooses the first kernel in this device's table that accepts each run,
      * and groups the runs that choose the same kernel into one batch, as the
      * free function @c chooseDecodeBatches does.
@@ -250,6 +271,12 @@ class Device {
      * The default accepts every stream, for runtimes that cannot tell.
      */
     virtual ZL_Report doCheckStream(void* native);
+
+    /// The default reports that every handle names one stream.
+    virtual bool doNamesOneStream(void* native) const;
+
+    /// The default reports that no stream is being captured.
+    virtual bool doIsCapturing(void* native) const;
 
     // The runtime's operations. The public method of the same name, on
     // @c Stream or on this class, checks the arguments and then calls it.

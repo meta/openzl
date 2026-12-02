@@ -263,6 +263,26 @@ class CudaDevice final : public Device {
     CudaDevice() : Device(cudaKernelTable()) {}
 
    protected:
+    bool doNamesOneStream(void* native) const override
+    {
+        return native != nullptr && native != cudaStreamLegacy
+                && native != cudaStreamPerThread;
+    }
+
+    bool doIsCapturing(void* native) const override
+    {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(static_cast<cudaStream_t>(native), &status)
+            != cudaSuccess) {
+            // Capture on another stream can make this query fail, for
+            // example for the legacy default stream. A failed query means
+            // that a capture is active.
+            clearLastError();
+            return true;
+        }
+        return status != cudaStreamCaptureStatusNone;
+    }
+
     ZL_Report doCheckStream(void* native) override
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
