@@ -442,11 +442,11 @@ static void convert8U32ToU16(uint16_t* dst, uint32_t const* src)
 
 static void convert8U64ToU16(uint16_t* dst, uint64_t const* src)
 {
-    uint32_t const* src32 = (const uint32_t*)src;
-    __m128i const src0V   = _mm_loadu_si128((__m128i_u const*)(src32 + 0x0));
-    __m128i const src2V   = _mm_loadu_si128((__m128i_u const*)(src32 + 0x3));
-    __m128i const src4V   = _mm_loadu_si128((__m128i_u const*)(src32 + 0x8));
-    __m128i const src6V   = _mm_loadu_si128((__m128i_u const*)(src32 + 0xB));
+    uint8_t const* srcBytes = (uint8_t const*)src;
+    __m128i const src0V = _mm_loadu_si128((__m128i_u const*)(srcBytes + 0x00));
+    __m128i const src2V = _mm_loadu_si128((__m128i_u const*)(srcBytes + 0x0C));
+    __m128i const src4V = _mm_loadu_si128((__m128i_u const*)(srcBytes + 0x20));
+    __m128i const src6V = _mm_loadu_si128((__m128i_u const*)(srcBytes + 0x2C));
     // 0, 2, 1, 3
     __m128i const src02V = _mm_or_si128(src0V, src2V);
     // 4, 6, 5, 7
