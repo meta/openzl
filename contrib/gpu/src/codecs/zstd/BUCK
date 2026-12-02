@@ -1,0 +1,46 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_zstd_output",
+    srcs = ["plan_zstd_output.cpp"],
+    headers = relative_headers(["plan_zstd_output.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+# Real zstd streams from OpenZL frames, for decoder tests.
+cpp_library(
+    # @autodeps-skip
+    name = "zstd_test_frames",
+    srcs = ["tests/zstd_test_frames.cpp"],
+    headers = relative_headers(["tests/zstd_test_frames.h"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_zstd_output_test",
+    srcs = ["tests/PlanZstdOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":plan_zstd_output",
+        ":zstd_test_frames",
+    ],
+)
