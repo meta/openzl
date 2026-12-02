@@ -70,23 +70,24 @@ class Stream {
             poly::span<const DeviceToHostCopy> copies) const;
 
     /**
-     * Enqueues the decode of @p runs with @p kernel, and returns without
-     * waiting for the device.
+     * Enqueues the decode of a merged batch with @p kernel's
+     * @c DecodeKernel::launch, and returns without waiting for the device.
+     * Empty @p descriptors_h enqueue nothing.
      *
-     * @p kernel comes from this device's @c chooseDecodeBatches, and @p runs
-     * are the runs of that batch with addresses. @p scratch_d holds
-     * @p scratchBytes bytes, as @c DecodeKernel::decode describes. Host memory
-     * that @p runs references may be reused when this returns. Device buffers
-     * must stay valid until the work on this stream completes.
+     * @p kernel comes from this device's @c chooseDecodeBatches.
+     * @p scratch_d holds @p scratchBytes bytes, as @c DecodeKernel::launch
+     * describes. @p descriptors_h may be reused when this returns. Device
+     * buffers must stay valid until the work on this stream completes.
      *
      * @returns Success, or a kernel's error, after which earlier work may still
      * be running, so the caller must synchronize this stream before freeing its
      * buffers. A kernel's @c temporaryLibraryLimitation becomes
      * @c transform_executionFailure.
      */
-    ZL_Report decodeBatch(
+    ZL_Report launchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes) const;
 
@@ -223,6 +224,27 @@ class Device {
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
     /**
+     * Whether @p native names the same stream on every thread and GPU. CUDA's
+     * NULL, @c cudaStreamLegacy, and @c cudaStreamPerThread do not. Memory
+     * that is kept for the next call on the same handle needs a handle that
+     * does.
+     */
+    bool namesOneStream(void* native) const
+    {
+        return doNamesOneStream(native);
+    }
+
+    /**
+     * Whether @p native is being captured into a graph. During capture, the
+     * stream records its work instead of running it, and an allocation gets
+     * memory only when the graph runs.
+     */
+    bool isCapturing(void* native) const
+    {
+        return doIsCapturing(native);
+    }
+
+    /**
      * Chooses the first kernel in this device's table that accepts each run,
      * and groups the runs that choose the same kernel into one batch, as the
      * free function @c chooseDecodeBatches does.
@@ -251,6 +273,12 @@ class Device {
      */
     virtual ZL_Report doCheckStream(void* native);
 
+    /// The default reports that every handle names one stream.
+    virtual bool doNamesOneStream(void* native) const;
+
+    /// The default reports that no stream is being captured.
+    virtual bool doIsCapturing(void* native) const;
+
     // The runtime's operations. The public method of the same name, on
     // @c Stream or on this class, checks the arguments and then calls it.
     virtual ZL_Report doCopyToHostAndSynchronize(
@@ -275,10 +303,12 @@ class Device {
             void* native,
             poly::span<const Stream> branches) noexcept;
 
-    // Runs the kernel. A runtime can override it to add work around each batch.
-    virtual ZL_Report doDecodeBatch(
+    // Runs the kernel. A runtime can override it to add work around each
+    // batch.
+    virtual ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* native);

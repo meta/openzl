@@ -65,19 +65,20 @@ ZL_Report chooseDecodeBatches(
     return ZL_returnSuccess();
 }
 
-ZL_Report decodeBatchWith(
+ZL_Report launchBatchWith(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (runs.empty()) {
+    if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
-    ZL_Report const result =
-            kernel.decode(runs, scratch_d, scratchBytes, stream);
+    ZL_Report const result = kernel.launch(
+            choices, descriptors_h, scratch_d, scratchBytes, stream);
     // The caller reads temporaryLibraryLimitation as "nothing enqueued",
     // which stops being true once a kernel runs.
     ZL_ERR_IF(
