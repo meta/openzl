@@ -2916,6 +2916,587 @@ __global__ void __launch_bounds__(kWarp) executeFramesKernel(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Two warps per frame, for small batches. The pipeline decodes the sequences
+// of a block, then executes them in a later kernel, so the latency of a batch
+// of single-block frames is the sum of both. Here one warp decodes the
+// sequences of each block in order and publishes them in sub-batches, and the
+// other warp executes each sub-batch as soon as it is published.
+// -----------------------------------------------------------------------------
+
+/// Published sequence count after a decode error.
+constexpr uint32_t kPublishError = 0xFFFFFFFFu;
+
+/// Shared memory of one CTA of the two-warp kernel.
+struct TwoWarpSmem {
+    uint8_t window[kWindowBytes];             // executor
+    uint16_t hufTable[1 << kHufFastTableLog]; // executor, or HufCanonical
+    HufBuildScratch hufScratch;               // executor
+    uint2 llCells[1 << kMaxLLTableLog];       // decoder, see expandWideTable
+    uint2 mlCells[1 << kMaxMLTableLog];       // decoder
+    uint32_t ofCells[1 << kMaxOFTableLog];    // decoder
+    uint32_t published; // sequence slots of the frame that the decoder wrote
+    uint32_t abort;     // set by the executor after an error
+};
+static_assert(
+        sizeof(HufCanonical) <= sizeof(TwoWarpSmem::hufTable),
+        "HufCanonical too large");
+
+// Handoff between the two warps of a CTA, on shared memory, with block-scope
+// release and acquire. The waiting warp polls with an atomic instruction:
+// compute-sanitizer's racecheck ignores atomics, but it reports a plain
+// ld.acquire that races with the st.release. The decoder warp publishes with
+// st.release, not an atomic: with an atomic in its loop, the compiler puts a
+// YIELD in every iteration, which slows the decoder.
+
+__device__ __forceinline__ uint32_t sharedAddress(const uint32_t& x)
+{
+    return (uint32_t)__cvta_generic_to_shared(&x);
+}
+
+/// Makes this thread's earlier writes visible to a thread of the CTA that
+/// reads @p v with loadAcquire.
+__device__ __forceinline__ void storeRelease(uint32_t& x, uint32_t v)
+{
+    asm volatile("st.release.cta.shared.u32 [%0], %1;"
+                 :
+                 : "r"(sharedAddress(x)), "r"(v)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t loadAcquire(uint32_t& x)
+{
+    uint32_t v;
+    asm volatile("atom.acquire.cta.shared.or.b32 %0, [%1], 0;"
+                 : "=r"(v)
+                 : "r"(sharedAddress(x))
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void storeRelaxed(uint32_t& x, uint32_t v)
+{
+    uint32_t old;
+    asm volatile("atom.relaxed.cta.shared.exch.b32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "r"(sharedAddress(x)), "r"(v)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t loadRelaxed(uint32_t& x)
+{
+    uint32_t v;
+    asm volatile("atom.relaxed.cta.shared.or.b32 %0, [%1], 0;"
+                 : "=r"(v)
+                 : "r"(sharedAddress(x))
+                 : "memory");
+    return v;
+}
+
+/// Byte offset of the 16-bit table inside the wide storage of a table: the
+/// top quarter for length codes (8-byte cells), the top half for offsets
+/// (4-byte cells), at the largest table log.
+__host__ __device__ constexpr size_t narrowTableOffset(SeqKind kind)
+{
+    return kind == SeqKind::offset
+            ? (sizeof(uint32_t) - sizeof(uint16_t)) << kMaxOFTableLog
+            : (sizeof(uint2) - sizeof(uint16_t))
+                    << (kind == SeqKind::literalLength ? kMaxLLTableLog
+                                                       : kMaxMLTableLog);
+}
+
+/**
+ * Builds the 16-bit table of buildFseTableX for one sequence symbol type on
+ * one thread, at narrowTableOffset() in its wide storage @p cells.
+ *
+ * @returns the table log.
+ */
+__device__ int buildNarrowTable(
+        void* cells,
+        const TableSource& ts,
+        SeqKind kind,
+        const uint8_t* frameSrc,
+        uint32_t end)
+{
+    const int maxLog    = kind == SeqKind::offset
+               ? kMaxOFTableLog
+               : (kind == SeqKind::literalLength ? kMaxLLTableLog
+                                                 : kMaxMLTableLog);
+    const int maxSymbol = kind == SeqKind::offset
+            ? kMaxOFSymbol
+            : (kind == SeqKind::literalLength ? kMaxLLSymbol : kMaxMLSymbol);
+    int16_t norm[kMaxMLSymbol + 1];
+    uint16_t symbolNext[kMaxMLSymbol + 1];
+    return buildLaneTable(
+            reinterpret_cast<uint16_t*>(
+                    static_cast<uint8_t*>(cells) + narrowTableOffset(kind)),
+            ts,
+            kind,
+            maxSymbol,
+            maxLog,
+            frameSrc,
+            end,
+            norm,
+            symbolNext);
+}
+
+/**
+ * Expands the 16-bit table that buildNarrowTable left in @p cells into wide
+ * cells, with all lanes of the warp, so that a sequence needs one
+ * shared-memory load per state:
+ * - literal and match lengths (`uint2`): the code's baseline and extra-bit
+ *   count in `x` (kLLCode or kMLCode format), the next-state base in bits
+ *   0-15 of `y`, and the state-bit count in bits 16-23;
+ * - offsets (`uint32_t`): the offset code in bits 0-7, the state-bit count
+ *   in bits 8-15, and the next-state base in bits 16-31.
+ * The wide cells overlap the 16-bit table, so every lane reads its entries
+ * before any lane writes.
+ */
+template <int kWarp>
+__device__ void expandWideTable(void* cells, SeqKind kind, int log, int lane)
+{
+    using W                   = WarpOps<kWarp>;
+    constexpr int kMaxPerLane = (1 << kMaxLLTableLog) / kWarp;
+    static_assert(kMaxMLTableLog == kMaxLLTableLog, "same largest table");
+    const uint16_t* const narrow = reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(cells) + narrowTableOffset(kind));
+    const uint32_t size = 1u << log;
+    uint32_t e[kMaxPerLane];
+#pragma unroll
+    for (int k = 0; k < kMaxPerLane; ++k) {
+        const uint32_t u = (uint32_t)(lane + k * kWarp);
+        e[k]             = u < size ? narrow[u] : 0;
+    }
+    W::sync();
+    const uint32_t* const codes =
+            kind == SeqKind::literalLength ? kLLCode : kMLCode;
+#pragma unroll
+    for (int k = 0; k < kMaxPerLane; ++k) {
+        const uint32_t u = (uint32_t)(lane + k * kWarp);
+        if (u < size) {
+            const uint32_t symbol    = e[k] & 63;
+            const uint32_t x         = e[k] >> 6;
+            const uint32_t nbBits    = (uint32_t)log - (uint32_t)highbit32(x);
+            const uint32_t nextState = (x << nbBits) - size;
+            if (kind == SeqKind::offset) {
+                static_cast<uint32_t*>(cells)[u] =
+                        symbol | (nbBits << 8) | (nextState << 16);
+            } else {
+                static_cast<uint2*>(cells)[u] =
+                        make_uint2(codes[symbol], nextState | (nbBits << 16));
+            }
+        }
+    }
+    W::sync();
+}
+
+/**
+ * Decodes the @p nbSeq sequences of a block on one lane with wide cells (see
+ * expandWideTable), and passes each to @p sink(i, ll, ml, offset). @p rep
+ * holds the resolved repeat offsets at the block start and receives the
+ * final ones.
+ *
+ * @returns false if the bitstream is not exactly consumed, or if an offset
+ * reaches kRepTag. The execution checks the sizes and offsets.
+ */
+template <typename Sink>
+__device__ __forceinline__ bool decodeWideSequences(
+        const uint8_t* seq,
+        uint32_t seqSize,
+        const uint8_t* lo,
+        const uint8_t* hi,
+        uint32_t nbSeq,
+        const uint2* llT,
+        const uint32_t* ofT,
+        const uint2* mlT,
+        const int logs[3],
+        uint32_t rep[3],
+        Sink&& sink)
+{
+    SeqBitReader br;
+    if (!br.init(seq, seqSize, lo, hi)) {
+        return false;
+    }
+    const uint32_t llLog = (uint32_t)logs[0];
+    const uint32_t ofLog = (uint32_t)logs[1];
+    const uint32_t mlLog = (uint32_t)logs[2];
+    uint32_t llState;
+    uint32_t ofState;
+    uint32_t mlState;
+    {
+        const uint32_t v = br.read(llLog + ofLog + mlLog);
+        llState          = v >> (ofLog + mlLog);
+        ofState          = (v >> mlLog) & ((1u << ofLog) - 1);
+        mlState          = v & ((1u << mlLog) - 1);
+        br.refill();
+    }
+    uint32_t rep0  = rep[0];
+    uint32_t rep1  = rep[1];
+    uint32_t rep2  = rep[2];
+    bool farOffset = false;
+    for (uint32_t i = 0; i < nbSeq; ++i) {
+        const uint2 llc       = llT[llState];
+        const uint2 mlc       = mlT[mlState];
+        const uint32_t ofc    = ofT[ofState];
+        const uint32_t ofBits = ofc & 0xFF;
+        const uint32_t mlBits = mlc.x >> 24;
+        const uint32_t llBits = llc.x >> 24;
+
+        const uint32_t offsetValue = (1u << ofBits) + br.read(ofBits);
+        const uint32_t ml          = (mlc.x & 0xFFFFFF) + br.read(mlBits);
+        if (ofBits + mlBits + llBits > 31) {
+            br.refill();
+        }
+        const uint32_t ll = (llc.x & 0xFFFFFF) + br.read(llBits);
+
+        const bool literal  = offsetValue > 3;
+        const uint32_t idx  = offsetValue - 1 + (ll == 0 ? 1 : 0);
+        const uint32_t repV = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0 - 1);
+        const uint32_t offset =
+                literal ? offsetValue - 3 : (idx == 0 ? rep0 : repV);
+        farOffset         = farOffset || offset >= kRepTag;
+        const bool shift2 = literal || idx >= 2;
+        const bool shift1 = literal || idx >= 1;
+        rep2              = shift2 ? rep1 : rep2;
+        rep1              = shift1 ? rep0 : rep1;
+        rep0              = offset;
+
+        // The last sequence reads no state bits; its next states go unused.
+        const uint32_t nl = llc.y >> 16;
+        const uint32_t nm = mlc.y >> 16;
+        const uint32_t no = (ofc >> 8) & 0xFF;
+        const uint32_t v  = br.read(i + 1 < nbSeq ? nl + nm + no : 0);
+        llState           = (llc.y & 0xFFFF) + (v >> (nm + no));
+        mlState           = (mlc.y & 0xFFFF) + ((v >> no) & ((1u << nm) - 1));
+        ofState           = (ofc >> 16) + (v & ((1u << no) - 1));
+        br.refill();
+        sink(i, ll, ml, offset);
+    }
+    rep[0] = rep0;
+    rep[1] = rep1;
+    rep[2] = rep2;
+    return !farOffset && br.exactlyConsumed();
+}
+
+/**
+ * Decoder warp: decodes the sequences of the blocks of frame @p fi in order
+ * into the frame's sequence region. It carries the repeat offsets from block
+ * to block, so every offset is resolved. Lane 0 publishes the frame's
+ * written sequence slots through `sm.published` after every sub-batch, and
+ * after the last sequence of a block once the block's bitstream checks pass.
+ * A decode error publishes kPublishError. The decoder never waits for the
+ * executor.
+ */
+template <int kWarp>
+__device__ void decodeFrameSequences(
+        const ZstdFrame& f,
+        uint32_t fi,
+        const Pipeline& pl,
+        TwoWarpSmem& sm,
+        int lane)
+{
+    using W                       = WarpOps<kWarp>;
+    const FrameScan scan          = pl.scans[fi];
+    const BlockDesc* const blocks = pl.blocks + (size_t)fi * pl.blockBudget;
+    uint2* const frameSeq         = pl.seqs + (size_t)fi * pl.seqBudget;
+    uint32_t rep[3]               = { 1, 4, 8 };
+    for (uint32_t k = 0; k < scan.numBlocks; ++k) {
+        const BlockDesc& b = blocks[k];
+        if (b.type != kBlockCompressed || b.nbSeq == 0) {
+            continue;
+        }
+        if (loadRelaxed(sm.abort) != 0) {
+            return;
+        }
+        // Lanes 0, 1, and 2 build the LL, OF, and ML tables at once.
+        int log = 0;
+        if (lane < 3) {
+            const SeqKind kinds[3] = { SeqKind::literalLength,
+                                       SeqKind::offset,
+                                       SeqKind::matchLength };
+            void* const cells[3]   = { sm.llCells, sm.ofCells, sm.mlCells };
+            log                    = buildNarrowTable(
+                    cells[lane],
+                    TableSource{ b.mode[lane], b.tableLog[lane], b.desc[lane] },
+                    kinds[lane],
+                    f.src_d,
+                    b.srcOff + b.cSize);
+        }
+        const int logs[3] = { W::shfl(log, 0),
+                              W::shfl(log, 1),
+                              W::shfl(log, 2) };
+        W::sync();
+        expandWideTable<kWarp>(
+                sm.llCells, SeqKind::literalLength, logs[0], lane);
+        expandWideTable<kWarp>(sm.ofCells, SeqKind::offset, logs[1], lane);
+        expandWideTable<kWarp>(sm.mlCells, SeqKind::matchLength, logs[2], lane);
+        bool ok = true;
+        if (lane == 0) {
+            uint2* const out     = frameSeq + b.seqStart;
+            const uint32_t first = b.seqStart;
+            const uint32_t nbSeq = b.nbSeq;
+            ok                   = decodeWideSequences(
+                    f.src_d + b.seqOff,
+                    b.seqSize,
+                    f.src_d,
+                    f.src_d + f.srcSize,
+                    nbSeq,
+                    sm.llCells,
+                    sm.ofCells,
+                    sm.mlCells,
+                    logs,
+                    rep,
+                    [&](uint32_t i, uint32_t ll, uint32_t ml, uint32_t offset) {
+                        out[i] = packSequence(ll, ml, offset);
+                        if (((i + 1) & (kWarp - 1)) == 0 && i + 1 < nbSeq) {
+                            storeRelease(sm.published, first + i + 1);
+                        }
+                    });
+            storeRelease(sm.published, ok ? first + nbSeq : kPublishError);
+        }
+        if (!W::shfl(ok, 0)) {
+            return;
+        }
+        rep[0] = W::shfl(rep[0], 0);
+        rep[1] = W::shfl(rep[1], 0);
+        rep[2] = W::shfl(rep[2], 0);
+        // The next block builds its tables over these.
+        W::sync();
+    }
+}
+
+/// Huffman table state of the executor warp.
+struct HufTableState {
+    uint32_t treeOff; // tree description of the table in shared memory
+    int tableLog;
+    uint32_t headerSize; // size of that tree description
+};
+
+/**
+ * Decodes the Huffman literals of block @p b to @p litDst with the executor
+ * warp. Reads and builds the tree first unless the table in shared memory
+ * comes from the same tree description. @returns false on corruption.
+ */
+template <int kWarp>
+__device__ bool decodeBlockHufLiterals(
+        const ZstdFrame& f,
+        const BlockDesc& b,
+        uint8_t* litDst,
+        TwoWarpSmem& sm,
+        HufTableState& ht,
+        int lane)
+{
+    using W                     = WarpOps<kWarp>;
+    const uint8_t* const src    = f.src_d;
+    const uint8_t* const srcEnd = src + f.srcSize;
+    if (b.hufTreeOff != ht.treeOff) {
+        HufTreeInfo info{ 0, 0, 0 };
+        if (lane == 0) {
+            info = readHufTree(
+                    src + b.hufTreeOff,
+                    (size_t)(srcEnd - (src + b.hufTreeOff)),
+                    src,
+                    srcEnd,
+                    sm.hufScratch);
+        }
+        info.headerSize = W::shfl(info.headerSize, 0);
+        info.nbSymbols  = W::shfl(info.nbSymbols, 0);
+        info.tableLog   = W::shfl(info.tableLog, 0);
+        if (info.headerSize == 0) {
+            return false;
+        }
+        buildHufTableWarp<kWarp>(
+                sm.hufTable,
+                sm.hufScratch,
+                info.nbSymbols,
+                info.tableLog,
+                lane);
+        ht = HufTableState{ b.hufTreeOff, info.tableLog, info.headerSize };
+    }
+    uint32_t streams     = b.litOff;
+    uint32_t streamsSize = b.litCSize;
+    if (b.litType == kLitCompressed) {
+        // The tree description starts the block's literals.
+        if (ht.headerSize >= streamsSize) {
+            return false;
+        }
+        streams += ht.headerSize;
+        streamsSize -= ht.headerSize;
+    }
+    return decodeHufLiterals<kWarp>(
+            src,
+            srcEnd,
+            ht.tableLog,
+            src + streams,
+            streamsSize,
+            b.litSize,
+            b.singleStream != 0,
+            sm.hufTable,
+            litDst,
+            lane);
+}
+
+/**
+ * Executor warp: writes the blocks of frame @p fi in order. It copies raw and
+ * RLE content, decodes Huffman literals (to the end of the block's largest
+ * possible output when the block has sequences, as decodeCompressedBlock
+ * does), and executes each published sub-batch of sequences.
+ * @returns false on corruption, including a decode error of the decoder warp.
+ */
+template <int kWarp>
+__device__ bool executeFrameSequences(
+        const ZstdFrame& f,
+        uint32_t fi,
+        const Pipeline& pl,
+        TwoWarpSmem& sm,
+        int lane)
+{
+    using W                       = WarpOps<kWarp>;
+    const FrameScan scan          = pl.scans[fi];
+    const BlockDesc* const blocks = pl.blocks + (size_t)fi * pl.blockBudget;
+    const uint2* const frameSeq   = pl.seqs + (size_t)fi * pl.seqBudget;
+    const uint8_t* const src      = f.src_d;
+    const uint8_t* const srcEnd   = src + f.srcSize;
+    uint8_t* const dst            = f.dst_d;
+    uint8_t* const dstEnd         = dst + f.dstSize;
+    const uint32_t dstSize        = (uint32_t)f.dstSize;
+    OutWindow win{
+        sm.window, (uint32_t)(reinterpret_cast<uintptr_t>(dst) & 15), 0, 0, 0
+    };
+    HufTableState ht{ ~0u, 0, 0 };
+    uint32_t pos = 0;
+    for (uint32_t k = 0; k < scan.numBlocks; ++k) {
+        const BlockDesc& b  = blocks[k];
+        const uint32_t left = dstSize - pos;
+        if (b.type != kBlockCompressed) {
+            if (b.outSize > left) {
+                return false;
+            }
+            if (b.type == kBlockRaw) {
+                warpCopyForward<kWarp>(
+                        dst + pos,
+                        src + b.srcOff,
+                        b.outSize,
+                        lane,
+                        src,
+                        srcEnd);
+            } else {
+                warpFill<kWarp>(dst + pos, b.rleByte, b.outSize, lane);
+            }
+            pos += b.outSize;
+            emptyWindowAt(win, pos);
+            continue;
+        }
+        const uint32_t maxOut = min(scan.blockSizeMax, left);
+        if (b.litSize > maxOut) {
+            return false;
+        }
+        const bool huf =
+                b.litType == kLitCompressed || b.litType == kLitTreeless;
+        uint8_t* const litDst =
+                dst + pos + (b.nbSeq == 0 ? 0 : maxOut - b.litSize);
+        if (huf && !decodeBlockHufLiterals<kWarp>(f, b, litDst, sm, ht, lane)) {
+            return false;
+        }
+        W::sync();
+        if (b.nbSeq == 0) {
+            if (b.litType == kLitRaw) {
+                warpCopyForward<kWarp>(
+                        dst + pos,
+                        src + b.litOff,
+                        b.litSize,
+                        lane,
+                        src,
+                        srcEnd);
+            } else if (b.litType == kLitRle) {
+                warpFill<kWarp>(dst + pos, b.rleByte, b.litSize, lane);
+            }
+            pos += b.litSize;
+            emptyWindowAt(win, pos);
+            continue;
+        }
+        const LiteralSource lits{
+            huf ? litDst : src + b.litOff,
+            b.litType == kLitRle,
+            b.rleByte,
+            huf,
+            huf ? dst : src,
+            huf ? dstEnd : srcEnd,
+        };
+        const SeqLimits lim{ b.litSize, maxOut - b.litSize, pos };
+        SubBatchCursor cur{ 0, 0 };
+        const uint2* const seqs = frameSeq + b.seqStart;
+        for (uint32_t base = 0; base < b.nbSeq; base += kWarp) {
+            const int count = (int)min((uint32_t)kWarp, b.nbSeq - base);
+            // Lane 0 waits; the warp sync orders the other lanes' loads of
+            // the sub-batch after its acquire.
+            const uint32_t need = b.seqStart + base + (uint32_t)count;
+            uint32_t published  = 0;
+            if (lane == 0) {
+                while ((published = loadAcquire(sm.published)) < need) {
+                }
+            }
+            W::sync();
+            if (W::shfl(published, 0) == kPublishError) {
+                return false;
+            }
+            SubBatch sb{};
+            if (lane < count) {
+                unpackSequence(seqs[base + lane], sb.ll, sb.ml, sb.off);
+            }
+            if (!prepareSubBatch<kWarp>(sb, count, cur, lim, lane)) {
+                return false;
+            }
+            runSubBatch<kWarp>(
+                    sb, count, pos, cur, lits, false, dst, dstEnd, win, lane);
+            cur.out += sb.total;
+            cur.lit += sb.totalLit;
+        }
+        pos += finishBlock<kWarp>(
+                pos, cur, b.litSize, lits, false, dst, win, lane);
+    }
+    return pos == dstSize;
+}
+
+/**
+ * Decodes frames that the scan accepted, one CTA of two warps per frame:
+ * warp 0 decodes sequences (decodeFrameSequences), warp 1 writes the output
+ * (executeFrameSequences). Uses the scan's block descriptors and the frame's
+ * sequence region of the pipeline scratch.
+ */
+template <int kWarp>
+__global__ void __launch_bounds__(2 * kWarp) decodeFramesTwoWarpKernel(
+        const ZstdFrame* __restrict__ frames,
+        uint32_t numFrames,
+        Pipeline pl,
+        uint32_t* __restrict__ statuses)
+{
+    extern __shared__ __align__(16) uint8_t smem[];
+    TwoWarpSmem& sm = *reinterpret_cast<TwoWarpSmem*>(smem);
+    const int warp  = static_cast<int>(threadIdx.x) / kWarp;
+    const int lane  = static_cast<int>(threadIdx.x) % kWarp;
+    for (uint32_t fi = blockIdx.x; fi < numFrames; fi += gridDim.x) {
+        if (threadIdx.x == 0) {
+            sm.published = 0;
+            sm.abort     = 0;
+        }
+        const bool scanned = statuses[fi] == (uint32_t)ZstdFrameStatus::ok;
+        __syncthreads();
+        if (scanned) {
+            const ZstdFrame f = frames[fi];
+            if (warp == 0) {
+                decodeFrameSequences<kWarp>(f, fi, pl, sm, lane);
+            } else if (!executeFrameSequences<kWarp>(f, fi, pl, sm, lane)) {
+                if (lane == 0) {
+                    storeRelaxed(sm.abort, 1);
+                    statuses[fi] = (uint32_t)ZstdFrameStatus::corruption;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 namespace {
@@ -2973,7 +3554,29 @@ PipelineLayout pipelineLayout(size_t numFrames, size_t maxDstSize)
     return l;
 }
 
-DecodePath gDecodePath = DecodePath::pipeline;
+DecodePath gDecodePath = DecodePath::automatic;
+
+/// Frames per SM up to which the automatic path decodes with two warps per
+/// frame. Above it, several decoder warps share each SM sub-partition, while
+/// the pipeline's sequence kernel decodes eight blocks per warp, so the
+/// pipeline is faster. Tuned on an A100 (sm_80, 108 SMs).
+constexpr uint32_t kTwoWarpFramesPerSM = 8;
+
+/// The two-warp kernel decodes the blocks of a frame one after another, while
+/// the pipeline decodes them at the same time, so the automatic path takes it
+/// only for frames of at most one full block.
+bool useTwoWarp(uint32_t numFrames, size_t maxDstSize, int numSMs)
+{
+    switch (gDecodePath) {
+        case DecodePath::twoWarp:
+            return true;
+        case DecodePath::automatic:
+            return numFrames <= kTwoWarpFramesPerSM * (uint32_t)numSMs
+                    && maxDstSize <= kBlockSizeMax;
+        default:
+            return false;
+    }
+}
 
 cudaError_t launchWarpPerFrame(
         const ZstdFrame* frames_d,
@@ -3020,6 +3623,75 @@ cudaError_t launchWarpPerFrame(
             numFrames,
             frameList_d,
             listCount_d,
+            statuses_d);
+}
+
+cudaError_t launchTwoWarp(
+        const ZstdFrame* frames_d,
+        uint32_t numFrames,
+        const Pipeline& pl,
+        uint32_t* statuses_d,
+        int device,
+        int numSMs,
+        cudaStream_t stream)
+{
+    // The block scheduler can put up to 10 of these CTAs on one SM while
+    // other SMs stay idle, and decoder warps that share an SM sub-partition
+    // run slower. Requesting more shared memory caps the CTAs per SM at
+    // ceil(numFrames / numSMs), which spreads them over all SMs.
+    int smemPerSM   = 0;
+    int reserved    = 0;
+    int smemOptin   = 0;
+    cudaError_t err = cudaDeviceGetAttribute(
+            &smemPerSM, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
+    if (err == cudaSuccess) {
+        err = cudaDeviceGetAttribute(
+                &reserved, cudaDevAttrReservedSharedMemoryPerBlock, device);
+    }
+    if (err == cudaSuccess) {
+        err = cudaDeviceGetAttribute(
+                &smemOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    }
+    if (err != cudaSuccess) {
+        return err;
+    }
+    // With s bytes per CTA, floor(smemPerSM / (s + reserved)) CTAs fit.
+    const int64_t perSMWanted = ((int64_t)numFrames + numSMs - 1) / numSMs;
+    const int64_t capSmem =
+            (int64_t)smemPerSM / (perSMWanted + 1) + 1 - reserved;
+    const size_t smem = (size_t)std::min<int64_t>(
+            std::max<int64_t>((int64_t)sizeof(TwoWarpSmem), capSmem),
+            smemOptin);
+    int perSM = 0;
+    if ((err = cudaFuncSetAttribute(
+                 decodeFramesTwoWarpKernel<kWarpSize>,
+                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                 (int)smem))
+                != cudaSuccess
+        || (err = cudaFuncSetAttribute(
+                    decodeFramesTwoWarpKernel<kWarpSize>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    100))
+                != cudaSuccess
+        || (err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &perSM,
+                    decodeFramesTwoWarpKernel<kWarpSize>,
+                    2 * kWarpSize,
+                    smem))
+                != cudaSuccess) {
+        return err;
+    }
+    const uint32_t resident =
+            (uint32_t)numSMs * (uint32_t)(perSM > 0 ? perSM : 1);
+    return launchKernel(
+            decodeFramesTwoWarpKernel<kWarpSize>,
+            std::min(numFrames, resident),
+            2 * kWarpSize,
+            smem,
+            stream,
+            frames_d,
+            numFrames,
+            pl,
             statuses_d);
 }
 
@@ -3254,7 +3926,13 @@ cudaError_t launchDecodeFrames(
     if (err != cudaSuccess) {
         return err;
     }
-    err = launchPipeline(frames_d, numFrames, pl, statuses_d, numSMs, stream);
+    if (useTwoWarp(numFrames, maxDstSize, numSMs)) {
+        err = launchTwoWarp(
+                frames_d, numFrames, pl, statuses_d, device, numSMs, stream);
+    } else {
+        err = launchPipeline(
+                frames_d, numFrames, pl, statuses_d, numSMs, stream);
+    }
     if (err != cudaSuccess) {
         return err;
     }

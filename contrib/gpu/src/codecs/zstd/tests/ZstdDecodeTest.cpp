@@ -17,6 +17,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "contrib/gpu/src/codecs/zstd/tests/zstd_corpus.h"
@@ -98,9 +99,9 @@ GpuResult decodeOnGpuWith(
 }
 
 /**
- * Decodes with the block pipeline and with the warp-per-frame kernel, and
- * expects the same statuses and outputs from both. @returns the pipeline's
- * result.
+ * Decodes with the warp-per-frame kernel, the block pipeline, and the
+ * two-warp kernel, and expects the same statuses and outputs from all three.
+ * @returns the pipeline's result.
  */
 GpuResult decodeOnGpu(
         const std::vector<HostFrame>& frames,
@@ -109,17 +110,24 @@ GpuResult decodeOnGpu(
 {
     zstd::setDecodePathForTesting(zstd::DecodePath::warpPerFrame);
     const GpuResult warp = decodeOnGpuWith(frames, dstSizes, unaligned);
+    zstd::setDecodePathForTesting(zstd::DecodePath::twoWarp);
+    const GpuResult twoWarp = decodeOnGpuWith(frames, dstSizes, unaligned);
     zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
     GpuResult pipe = decodeOnGpuWith(frames, dstSizes, unaligned);
-    EXPECT_EQ(ZL_isError(warp.report), ZL_isError(pipe.report));
-    for (size_t i = 0; i < frames.size(); ++i) {
-        EXPECT_EQ(pipe.statuses[i], warp.statuses[i])
-                << "frame " << i << ": pipeline "
-                << zstdFrameStatusName(pipe.statuses[i]) << ", warp kernel "
-                << zstdFrameStatusName(warp.statuses[i]);
-        if (pipe.statuses[i] == ZstdFrameStatus::ok
-            && warp.statuses[i] == ZstdFrameStatus::ok) {
-            EXPECT_TRUE(pipe.outputs[i] == warp.outputs[i]) << "frame " << i;
+    zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
+    for (const auto& [name, other] : { std::pair{ "two-warp kernel", &twoWarp },
+                                       std::pair{ "warp kernel", &warp } }) {
+        EXPECT_EQ(ZL_isError(other->report), ZL_isError(pipe.report)) << name;
+        for (size_t i = 0; i < frames.size(); ++i) {
+            EXPECT_EQ(pipe.statuses[i], other->statuses[i])
+                    << "frame " << i << ": pipeline "
+                    << zstdFrameStatusName(pipe.statuses[i]) << ", " << name
+                    << " " << zstdFrameStatusName(other->statuses[i]);
+            if (pipe.statuses[i] == ZstdFrameStatus::ok
+                && other->statuses[i] == ZstdFrameStatus::ok) {
+                EXPECT_TRUE(pipe.outputs[i] == other->outputs[i])
+                        << "frame " << i << ", " << name;
+            }
         }
     }
     return pipe;
