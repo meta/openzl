@@ -83,12 +83,63 @@ struct BoundCodecRun {
     poly::span<const BoundOutputStream> outputs;
 };
 
-/** Device scratch that a kernel needs for one batch of runs. */
+/** Bytes and alignment of device scratch. */
 struct ScratchSize {
     size_t bytes = 0;
     /// Power of two that the scratch address must be a multiple of.
     size_t alignment = 1;
 };
+
+/**
+ * What one part of a merged batch takes: the runs of one batch of one planning
+ * task.
+ */
+struct PartScratch {
+    /// Descriptors that @c DecodeKernel::describe writes for the runs.
+    size_t numDescriptors = 0;
+    /// Bytes of other scratch that @c DecodeKernel::launch uses for the runs.
+    size_t extraBytes = 0;
+};
+
+/**
+ * What a kernel measures in the runs of one part, while the part's planning
+ * task plans. The kernel decides what @c values mean.
+ */
+struct BatchMeasure {
+    std::array<uint64_t, 4> values{};
+    /// What the part takes, for a kernel without @c DecodeKernel::count.
+    PartScratch scratch;
+};
+
+/**
+ * What a kernel chooses for one merged batch, from the measures of its parts.
+ * The kernel decides what @c values mean.
+ *
+ * The scratch of a merged batch holds the descriptors of every part, back to
+ * back in part order. The other scratch of every part follows, back to back in
+ * part order, from the first multiple of @c alignment after the descriptors
+ * (@c extraScratchOffset).
+ */
+struct BatchChoices {
+    std::array<uint64_t, 4> values{};
+    /// Bytes of one descriptor, a multiple of the descriptor's alignment.
+    size_t descriptorSize = 0;
+    /// Power of two that the descriptors and the other scratch start at a
+    /// multiple of, on the host and on the device.
+    size_t alignment = 1;
+};
+
+/**
+ * The offset of the other scratch in the scratch of a merged batch whose
+ * descriptors take @p descriptorBytes bytes. The result wraps around for a
+ * @p descriptorBytes within @c choices.alignment of @c SIZE_MAX.
+ */
+constexpr size_t extraScratchOffset(
+        const BatchChoices& choices,
+        size_t descriptorBytes)
+{
+    return descriptorBytes + ((0 - descriptorBytes) & (choices.alignment - 1));
+}
 
 /**
  * One implementation of a codec on one device runtime.
@@ -97,6 +148,13 @@ struct ScratchSize {
  * preference. A codec can have several: kernels for different variants, such
  * as element types, or alternatives for the same runs, such as a vendor
  * library. The first kernel that accepts a run decodes it.
+ *
+ * A kernel decodes merged batches. A merged batch holds the batches that use
+ * one kernel in one wave, from every planning task of a call. Each of those
+ * batches is a part of the merged batch. The planning tasks run the entries
+ * that take the runs of one part, at the same time. The calling thread runs
+ * the entries that take a whole merged batch. When a call has one planning
+ * task, each merged batch has one part.
  */
 struct DecodeKernel {
     /// Stable name for errors, benchmarks, and test output.
@@ -107,32 +165,62 @@ struct DecodeKernel {
      */
     bool (*accepts)(const CodecRunInfo& run);
     /**
-     * Sets @p size to the scratch that decoding @p runs as one batch needs.
-     * The size may be an upper bound. Every run was accepted. Must not access
-     * device memory or wait for it.
+     * Sets @p measure from @p runs, the accepted runs of one part. Must not
+     * access device memory or wait for it.
      *
      * @returns Success, or an error that stops the decode before any memory
-     * is allocated. A kernel that cannot compute a maximum scratch size from
-     * @p runs returns @c temporaryLibraryLimitation, so the caller can decode
-     * on the CPU instead.
+     * is allocated. A kernel that cannot size @p runs returns
+     * @c temporaryLibraryLimitation, so the caller can decode on the CPU
+     * instead.
      */
-    ZL_Report (*scratchSize)(
+    ZL_Report (*measure)(
             poly::span<const CodecRunInfo> runs,
-            ScratchSize& size);
+            BatchMeasure& measure);
     /**
-     * Enqueues the decode of every run in @p runs on the runtime's native
-     * @p stream, which is current, and returns without waiting for the device.
-     *
-     * @p runs are the runs that @c scratchSize sized, with addresses.
-     * @p scratch_d holds @p scratchBytes bytes at the reported alignment, at
-     * least the reported size, and is null when that size is 0. It stays valid
-     * until the work completes. @p runs may be reused when this returns.
-     *
-     * Must not allocate device memory. The layout covers only the memory that
-     * planning reports, so a kernel keeps its temporary data in @p scratch_d.
+     * Sets @p choices for one merged batch from the measures of its parts, in
+     * part order.
      */
-    ZL_Report (*decode)(
+    ZL_Report (*choose)(
+            poly::span<const BatchMeasure> parts,
+            BatchChoices& choices);
+    /**
+     * Optional. Sets @p scratch to what @p runs, the runs of one part, take
+     * with @p choices. The planning tasks run it in one round after every
+     * choose, when a kernel of the call has it. Without it, a part takes
+     * @c BatchMeasure::scratch.
+     */
+    ZL_Report (*count)(
+            const BatchChoices& choices,
+            poly::span<const CodecRunInfo> runs,
+            PartScratch& scratch) = nullptr;
+    /**
+     * Writes the descriptors of @p runs, the runs of one part with addresses,
+     * to @p descriptors_h. @p descriptors_h holds exactly the part's
+     * descriptors, and starts at a multiple of @c BatchChoices::descriptorSize
+     * from an address that is a multiple of @c BatchChoices::alignment.
+     */
+    ZL_Report (*describe)(
+            const BatchChoices& choices,
             poly::span<const BoundCodecRun> runs,
+            poly::span<std::byte> descriptors_h);
+    /**
+     * Enqueues the decode of the merged batch whose descriptors are
+     * @p descriptors_h, the descriptors of every part, on the runtime's native
+     * @p stream, which is current. Returns without waiting for the device.
+     *
+     * @p descriptors_h starts at a multiple of @c BatchChoices::alignment,
+     * holds at least one descriptor, and may be reused when this returns.
+     * @p scratch_d holds the scratch that @c BatchChoices describes, in
+     * @p scratchBytes bytes, and stays valid until the work completes. Its
+     * start has room for the descriptors, so a kernel that reads them on the
+     * device copies them there.
+     *
+     * Must not allocate device memory, so a kernel keeps its temporary data
+     * in @p scratch_d.
+     */
+    ZL_Report (*launch)(
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* stream);
