@@ -194,19 +194,6 @@ void bf16DeconDecode(
     launchSlices(slices_d.get(), numSlices, stream);
 }
 
-size_t bf16DeconDecodeScratchBytes(
-        const size_t* nbElts_h,
-        uint32_t numRanges,
-        size_t maxSliceElts)
-{
-    validateMaxSliceElts(maxSliceElts);
-    size_t numSlices = 0;
-    for (uint32_t c = 0; c < numRanges; ++c) {
-        numSlices += sliceCount(nbElts_h[c], maxSliceElts);
-    }
-    return numSlices * sizeof(Bf16DeconElementRange);
-}
-
 void bf16DeconDecode(
         const Bf16DeconElementRange* ranges_h,
         uint32_t numRanges,

@@ -472,6 +472,40 @@ TEST(GpuDecompressEndToEndTest, DecodesOneFrameManyTimesInOneCall)
     EXPECT_TRUE(decoded == expected);
 }
 
+TEST(GpuDecompressEndToEndTest, DecodesThePlanningTasksOfOneCallInMergedBatches)
+{
+    // 150 one-chunk frames make three planning tasks, whose float_deconstruct
+    // batches run as one kernel call. This fails if a merged batch decodes a
+    // run of one task with the addresses of another task.
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID graph = nodes::ConvertSerialToNumLE16{}(
+            compressor,
+            compressor.buildStaticGraph(
+                    nodes::BFloat16Deconstruct::node,
+                    { graphs::Store{}(), graphs::Store{}() }));
+    std::vector<std::string> frames;
+    std::vector<std::string> expected;
+    for (size_t f = 0; f < 150; ++f) {
+        expected.push_back(bytesOf(
+                test::makeBf16Values(2000 + f, static_cast<unsigned>(f))));
+        frames.push_back(
+                testkit::makeFrameWithGraph(
+                        compressor,
+                        graph,
+                        Input::refSerial(
+                                expected.back().data(),
+                                expected.back().size())));
+    }
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+    const std::vector<std::string> decoded =
+            testkit::decompressFramesOnGpu(frames, sizesOf(expected), code);
+
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_TRUE(decoded == expected);
+}
+
 TEST(GpuDecompressEndToEndTest, FramesRejectAnOutputThatIsTooSmall)
 {
     const MixedFrames mixed      = makeMixedFrames();
