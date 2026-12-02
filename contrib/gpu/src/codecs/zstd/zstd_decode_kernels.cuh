@@ -16,13 +16,19 @@ namespace openzl::gpu::zstd {
 
 /// Decode paths of launchDecodeFrames.
 enum class DecodePath {
+    /// Two warps per frame for small batches of frames of one block or
+    /// less, the block pipeline for the other batches.
+    automatic,
     /// The block pipeline for every batch.
     pipeline,
+    /// Two warps per frame for every batch: one decodes sequences, the
+    /// other executes them.
+    twoWarp,
     /// The warp-per-frame kernel for every batch.
     warpPerFrame,
 };
 
-/// Testing aid: every launch takes @p path. The default is the pipeline.
+/// Testing aid: every launch takes @p path.
 void setDecodePathForTesting(DecodePath path);
 
 /// Device scratch bytes for @p numFrames frames of at most @p maxDstSize bytes.
