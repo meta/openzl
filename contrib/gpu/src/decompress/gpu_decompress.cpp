@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/allocation/decode_resources.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/device/device.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
@@ -484,10 +485,10 @@ class StreamOrderedAllocations {
         }
     }
 
-    ZL_Report allocate(size_t size, void*& ptr_d)
+    ZL_Report allocate(size_t size, size_t alignment, void*& ptr_d)
     {
         ptrs_d_.reserve(ptrs_d_.size() + 1);
-        ZL_Report const result = stream_.allocate(size, 1, ptr_d);
+        ZL_Report const result = stream_.allocate(size, alignment, ptr_d);
         if (!ZL_isError(result)) {
             ptrs_d_.push_back(ptr_d);
         }
@@ -549,15 +550,14 @@ planDecompress(const Device& device, const ParsedFrames& frames, DCtxPool& pool)
 }
 
 /**
- * Gives each frame of @p frames a device address: its device copy, or its
- * upload. The frames without a device copy go back to back into one allocation
- * from @p uploads, on @p stream. It returns without waiting for the copies.
+ * The bytes of device memory that the frames of @p frames without a device
+ * copy take back to back.
+ *
+ * @returns The size, or @c parameter_invalid if such a frame has no host copy
+ * of the whole frame, or @c srcSize_tooLarge if the size does not fit in
+ * @c size_t.
  */
-ZL_Report placeFramesOnDevice(
-        const Stream& stream,
-        const ParsedFrames& frames,
-        StreamOrderedAllocations& uploads,
-        std::vector<const std::byte*>& frames_d)
+ZL_Report uploadSizeOf(const ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     size_t totalSize = 0;
@@ -575,12 +575,21 @@ ZL_Report placeFramesOnDevice(
                 ZL_overflowAddST(totalSize, frame.frameSize, &totalSize),
                 srcSize_tooLarge);
     }
-    std::byte* upload_d = nullptr;
-    if (totalSize != 0) {
-        void* allocated_d = nullptr;
-        ZL_ERR_IF_ERR(uploads.allocate(totalSize, allocated_d));
-        upload_d = static_cast<std::byte*>(allocated_d);
-    }
+    return ZL_returnValue(totalSize);
+}
+
+/**
+ * Gives each frame of @p frames a device address: its device copy, or its
+ * upload. The frames without a device copy go back to back to @p upload_d,
+ * which holds @c uploadSizeOf(frames) bytes, on @p stream. It returns without
+ * waiting for the copies.
+ */
+ZL_Report placeFramesOnDevice(
+        const Stream& stream,
+        const ParsedFrames& frames,
+        std::byte* upload_d,
+        std::vector<const std::byte*>& frames_d)
+{
     std::vector<HostToDeviceCopy> frameCopies;
     std::vector<HostToDeviceCopy> sharedCopies;
     frames_d.reserve(frames.frames.size());
@@ -618,7 +627,8 @@ ZL_Report placeFramesOnDevice(
 
 /**
  * Places @p frames on the device, then launches @p plan so that frame i decodes
- * into @c dsts_d[i].
+ * into @c dsts_d[i]. The workspace and then the uploads take one block that it
+ * allocates in the order of @p stream.
  *
  * @param dstSizes Receives the decompressed size of each frame on success, and
  * 0 for a frame without chunks, or is empty.
@@ -631,10 +641,25 @@ ZL_Report launchDecompress(
         poly::span<size_t> dstSizes)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    // Declared before the decode, so the frees follow it on the stream.
-    StreamOrderedAllocations uploads{ stream };
+    const PlannedDecode& decode = plan.decode;
+    ZL_TRY_LET_CONST(size_t, workspaceSize, workspaceSizeOf(decode.layout));
+    ZL_TRY_LET_CONST(size_t, uploadSize, uploadSizeOf(frames));
+    size_t blockSize = 0;
+    ZL_ERR_IF(
+            ZL_overflowAddST(workspaceSize, uploadSize, &blockSize),
+            integerOverflow);
+    // Declared before the decode, so the free follows it on the stream.
+    StreamOrderedAllocations allocations{ stream };
+    std::byte* block_d = nullptr;
+    if (blockSize != 0) {
+        void* allocated_d = nullptr;
+        ZL_ERR_IF_ERR(allocations.allocate(
+                blockSize, workspaceAlignmentOf(decode.layout), allocated_d));
+        block_d = static_cast<std::byte*>(allocated_d);
+    }
     std::vector<const std::byte*> frames_d;
-    ZL_ERR_IF_ERR(placeFramesOnDevice(stream, frames, uploads, frames_d));
+    ZL_ERR_IF_ERR(placeFramesOnDevice(
+            stream, frames, block_d + workspaceSize, frames_d));
     std::vector<const void*> chunks_d;
     chunks_d.reserve(plan.chunks.size());
     for (const PreparedGPUChunk& chunk : plan.chunks) {
@@ -645,12 +670,12 @@ ZL_Report launchDecompress(
     }
     // Every frame has one final output, so its first final output is its only
     // one.
-    const PlannedDecode& decode = plan.decode;
     std::vector<poly::span<std::byte>> outputs(decode.plan.numFinalOutputs());
     for (const PlannedFrame& frame : decode.plan.frames) {
         outputs.at(frame.firstFinalOutput) = dsts_d[frame.frameIndex];
     }
-    const ZL_Report report = launchDecode(stream, decode, chunks_d, outputs);
+    const ZL_Report report = launchDecode(
+            stream, decode, chunks_d, outputs, { block_d, workspaceSize });
     ZL_ERR_IF_ERR(report);
     if (!dstSizes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
