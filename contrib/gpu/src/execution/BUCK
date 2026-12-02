@@ -59,7 +59,7 @@ cpp_unittest(
         "../../../../cpp:openzl_cpp",
         "../../testkit:staged_host_frame",
         "../../testkit:testkit",
-        "../codecs/float_deconstruct:bf16_test_frames",
+        "../codecs/float_deconstruct:float_deconstruct_test_frames",
         "../decompress:decompress",
         "fbsource//third-party/googletest:gtest",
         ":decode_binding",

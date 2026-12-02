@@ -32,6 +32,16 @@ cpp_library(
     exported_deps = [":float_deconstruct_element_range"],
 )
 
+# f32 element range and element decode, free of CUDA headers so that host code
+# shares them with the kernels.
+cpp_library(
+    # @autodeps-skip
+    name = "float_deconstruct_f32",
+    headers = relative_headers(["float_deconstruct_f32.hpp"]),
+    header_namespace = "",
+    exported_deps = [":float_deconstruct_element_range"],
+)
+
 # Checks whether a float_deconstruct codec run fits a kernel, and builds the
 # kernel's arguments. The kernels of every runtime share this code.
 cpp_library(
@@ -59,6 +69,7 @@ cpp_library(
         ":decode_float_deconstruct_binding",
         ":float_deconstruct_bf16",
         ":float_deconstruct_element_range",
+        ":float_deconstruct_f32",
     ],
 )
 
@@ -70,6 +81,7 @@ cpp_library(
     headers = relative_headers([
         "float_deconstruct_kernel.cuh",
         "float_deconstruct_kernel_bf16.cuh",
+        "float_deconstruct_kernel_f32.cuh",
     ]),
     header_namespace = "",
     exported_deps = [
@@ -121,24 +133,27 @@ cpp_unittest(
         "../../common:cuda_raii",
         "../../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
-        ":bf16_test_frames",
         ":decode_float_deconstruct_cuda",
+        ":float_deconstruct_f32",
+        ":float_deconstruct_test_frames",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
-# Encoded bf16 float_deconstruct streams from real frames, for decoder tests.
+# Encoded bf16 and f32 float_deconstruct streams from real frames, for decoder
+# tests.
 cpp_library(
     # @autodeps-skip
-    name = "bf16_test_frames",
-    srcs = ["tests/bf16_test_frames.cpp"],
-    headers = relative_headers(["tests/bf16_test_frames.h"]),
+    name = "float_deconstruct_test_frames",
+    srcs = ["tests/float_deconstruct_test_frames.cpp"],
+    headers = relative_headers(["tests/float_deconstruct_test_frames.h"]),
     header_namespace = "",
     deps = [
         "../../../../..:zstronglib",
         "../../../../../cpp:openzl_cpp",
         "../../../testkit:testkit",
         "fbsource//third-party/googletest:gtest",
+        ":float_deconstruct_f32",
     ],
 )
 
@@ -150,8 +165,8 @@ cpp_unittest(
     deps = [
         "../../../../..:zstronglib",
         "fbsource//third-party/googletest:gtest",
-        ":bf16_test_frames",
         ":float_deconstruct_codec",
+        ":float_deconstruct_test_frames",
     ],
 )
 

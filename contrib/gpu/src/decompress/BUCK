@@ -179,7 +179,7 @@ cpp_unittest(
     ),
     deps = [
         "../../testkit:testkit",
-        "../codecs/float_deconstruct:bf16_test_frames",
+        "../codecs/float_deconstruct:float_deconstruct_test_frames",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
         ":decompress_cuda",
