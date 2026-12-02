@@ -65,21 +65,27 @@ std::string decompressOnGpu(
         size_t dstCapacity,
         ZL_ErrorCode& code)
 {
+    const CudaStream stream;
     return decompressDeviceFrame(
             frame,
             dstCapacity,
             code,
-            [](void* dst_d, size_t capacity, const void* src_d, size_t size) {
+            [&stream](
+                    void* dst_d,
+                    size_t capacity,
+                    const void* src_d,
+                    size_t size) {
                 const ZL_GPU_Frame source{ .src_d   = src_d,
                                            .src_h   = nullptr,
                                            .srcSize = size };
                 return ZL_CUDA_decompress(
-                        &dst_d, &capacity, nullptr, &source, 1, nullptr);
+                        &dst_d, &capacity, nullptr, &source, 1, stream.get());
             });
 }
 
 std::string decompressOnGpuWithDCtx(
         ZL_GPU_DCtx* dctx,
+        void* stream,
         const std::string& frame,
         size_t dstCapacity,
         ZL_ErrorCode& code)
@@ -88,15 +94,16 @@ std::string decompressOnGpuWithDCtx(
             frame,
             dstCapacity,
             code,
-            [dctx](void* dst_d,
-                   size_t capacity,
-                   const void* src_d,
-                   size_t size) {
+            [dctx, stream](
+                    void* dst_d,
+                    size_t capacity,
+                    const void* src_d,
+                    size_t size) {
                 const ZL_GPU_Frame source{ .src_d   = src_d,
                                            .src_h   = nullptr,
                                            .srcSize = size };
                 return ZL_GPU_DCtx_decompress(
-                        dctx, &dst_d, &capacity, nullptr, &source, 1, nullptr);
+                        dctx, &dst_d, &capacity, nullptr, &source, 1, stream);
             });
 }
 
@@ -113,8 +120,9 @@ std::string decompressHostFrameOnGpu(
         .src_h   = frame.data(),
         .srcSize = frame.size(),
     };
+    const CudaStream stream;
     const ZL_Report result = ZL_CUDA_decompress(
-            dsts_d, &dstCapacity, nullptr, &source, 1, nullptr);
+            dsts_d, &dstCapacity, nullptr, &source, 1, stream.get());
     return finishDecode(result, dst_d, code);
 }
 
@@ -138,13 +146,14 @@ std::vector<std::string> decodeFrames(
         dsts_d.push_back(dsts.back().get());
     }
     std::vector<size_t> dstSizes(sources.size());
+    const CudaStream stream;
     const ZL_Report result = ZL_CUDA_decompress(
             dsts_d.data(),
             dstCapacities.data(),
             dstSizes.data(),
             sources.data(),
             sources.size(),
-            nullptr);
+            stream.get());
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     code = ZL_errorCode(result);
     if (ZL_isError(result)) {

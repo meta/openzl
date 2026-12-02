@@ -109,8 +109,12 @@ TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
     EXPECT_EQ(currentDevice(), callerDevice);
 }
 
-ZL_Report
-failWithoutCudaCall(poly::span<const BoundCodecRun>, void*, size_t, void*)
+ZL_Report failWithoutCudaCall(
+        const BatchChoices&,
+        poly::span<const std::byte>,
+        void*,
+        size_t,
+        void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(transform_executionFailure, "injected failure");
@@ -122,16 +126,19 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     // error that it did not cause. A dev build links a separate CUDA runtime,
     // with its own pending error, into each library, so only a build with one
     // runtime, such as opt, can catch that.
-    const DecodeKernel failing{
-        "failing", nullptr, nullptr, failWithoutCudaCall
-    };
-    const BoundCodecRun run{};
+    const DecodeKernel failing{ .name   = "failing",
+                                .launch = failWithoutCudaCall };
+    const std::byte descriptor{};
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
-    ZL_Report const result = device->defaultStream().decodeBatch(
-            failing, poly::span<const BoundCodecRun>{ &run, 1 }, nullptr, 0);
+    ZL_Report const result = device->defaultStream().launchBatch(
+            failing,
+            BatchChoices{},
+            poly::span<const std::byte>{ &descriptor, 1 },
+            nullptr,
+            0);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
@@ -339,6 +346,45 @@ TEST(CudaDeviceTest, WrapsTheSpecialDefaultStreams)
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
         EXPECT_TRUE(stream.has_value());
     }
+}
+
+TEST(CudaDeviceTest, NamesOneStreamOnlyForAStreamThatTheCallerCreated)
+{
+    // NULL, cudaStreamLegacy, and cudaStreamPerThread name a different stream
+    // on each GPU or thread. This fails if the device reports that one of them
+    // names one stream, or that a stream the caller created does not.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    cudaStream_t created = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreate(&created));
+
+    for (cudaStream_t const native :
+         { cudaStream_t{}, cudaStreamPerThread, cudaStreamLegacy }) {
+        EXPECT_FALSE(device->namesOneStream(native));
+    }
+    EXPECT_TRUE(device->namesOneStream(created));
+
+    ZL_CUDA_CHECK(cudaStreamDestroy(created));
+}
+
+TEST(CudaDeviceTest, ReportsAStreamThatIsBeingCaptured)
+{
+    // This fails if the device misses a capture, or reports one after the
+    // capture ends.
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    cudaStream_t stream = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    EXPECT_FALSE(device->isCapturing(stream));
+    ZL_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    EXPECT_TRUE(device->isCapturing(stream));
+    cudaGraph_t graph = nullptr;
+    ZL_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    EXPECT_FALSE(device->isCapturing(stream));
+
+    ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+    ZL_CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
 } // namespace
