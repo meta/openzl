@@ -2,7 +2,12 @@
 
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
 load("../../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
@@ -15,6 +20,54 @@ cpp_library(
     header_namespace = "",
     deps = ["../../../../..:zstronglib"],
     exported_deps = ["../../common:codec_decode_planning"],
+)
+
+# Frame descriptors and statuses shared by host code, tests, and kernels.
+cpp_library(
+    # @autodeps-skip
+    name = "zstd_frame",
+    headers = relative_headers(["zstd_frame.hpp"]),
+    header_namespace = "",
+)
+
+# Kernels of the CUDA zstd decoder.
+cpp_library(
+    # @autodeps-skip
+    name = "zstd_decode_kernels",
+    srcs = ["zstd_decode_kernels.cu"],
+    headers = relative_headers([
+        "zstd_decode_kernels.cuh",
+        "zstd_device.cuh",
+    ]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../common:cuda_launch",
+        "../../common:warp_ops",
+    ],
+    exported_deps = [
+        "../../fse:fse",
+        ":zstd_frame",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Host API of the CUDA zstd decoder: scratch sizing and the batched decode.
+cpp_library(
+    # @autodeps-skip
+    name = "zstd_decode_cuda",
+    srcs = ["zstd_decode_cuda.cpp"],
+    headers = relative_headers(["zstd_decode_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":zstd_decode_kernels",
+    ],
+    exported_deps = [
+        "../../../../../cpp:openzl_cpp",
+        ":zstd_frame",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # Real zstd streams from OpenZL frames, for decoder tests.
@@ -43,4 +96,52 @@ cpp_unittest(
         ":plan_zstd_output",
         ":zstd_test_frames",
     ],
+)
+
+# zstd frames for decoder tests and benchmarks: plain libzstd frames, the zstd
+# streams of real OpenZL frames, and a frame inspector for coverage.
+cpp_library(
+    # @autodeps-skip
+    name = "zstd_corpus",
+    srcs = ["tests/zstd_corpus.cpp"],
+    headers = relative_headers(["tests/zstd_corpus.h"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+    ],
+    exported_deps = ["fbsource//third-party/zstd:zstd"],
+)
+
+# Differential correctness test of the CUDA decoder against libzstd, and
+# per-frame error cases.
+cpp_unittest(
+    # @autodeps-skip
+    name = "zstd_decode_test",
+    srcs = ["tests/ZstdDecodeTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_raii",
+        "fbsource//third-party/googletest:gtest",
+        ":zstd_corpus",
+        ":zstd_decode_cuda",
+        ":zstd_decode_kernels",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
