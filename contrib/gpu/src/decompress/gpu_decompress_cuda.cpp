@@ -24,7 +24,8 @@ extern "C" ZL_GPU_Device* ZL_GPU_Device_createCuda(void)
 namespace {
 
 /// Calls @p decode with a new context that references a device for the
-/// current CUDA device.
+/// current CUDA device. The context frees its device memory at the end of the
+/// call, so it accepts the default streams.
 template <typename Decode>
 ZL_Report withCurrentDeviceDCtx(Decode&& decode)
 {
@@ -34,7 +35,8 @@ ZL_Report withCurrentDeviceDCtx(Decode&& decode)
     if (device == nullptr) {
         ZL_ERR(allocation, "GPU decompression allocation failed");
     }
-    ZL_GPU_DCtx dctx;
+    ZL_GPU_DCtx dctx{ openzl::gpu::DCtx{
+            openzl::gpu::DeviceMemoryBlock::Lifetime::oneCall } };
     dctx.dctx.refDevice(*device);
     return decode(&dctx);
 }

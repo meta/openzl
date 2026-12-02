@@ -128,6 +128,16 @@ ZL_Report Device::doCheckStream(void*)
     return ZL_returnSuccess();
 }
 
+bool Device::doNamesOneStream(void*) const
+{
+    return true;
+}
+
+bool Device::doIsCapturing(void*) const
+{
+    return false;
+}
+
 ZL_Report
 Device::doFork(void* native, size_t count, std::vector<void*>& branches)
 {
