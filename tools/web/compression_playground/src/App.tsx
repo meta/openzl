@@ -1,6 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {Box, Flex, Text} from '@chakra-ui/react';
 import {ToolHeader} from '@openzl/web-common';
 import ResultsPanel from './components/ResultsPanel.tsx';
@@ -29,6 +29,8 @@ const CONTENT_PADDING_X = '64px';
  * page.
  */
 const MESSAGE_MAX_WIDTH = '640px';
+/** Do not show `loading sample` sign if sample is able to arrive quickly. */
+const SAMPLE_LOADING_LABEL_DELAY_MS = 1000;
 
 /**
  * Without this, a file released anywhere but the drop zone makes the browser
@@ -146,7 +148,6 @@ function Playground({backend}: {backend: Backend}) {
     [backend],
   );
   const compressorConfigs = compressors.rows.map(toCompressorConfig);
-  const configBlockers = configBlockersFor(compressorConfigs);
   const runBlockers = runBlockersFor(file, compressorConfigs);
   const runConfig: RunConfig | null =
     file === null || runBlockers.length > 0
@@ -156,39 +157,24 @@ function Playground({backend}: {backend: Backend}) {
           compressors: compressorConfigs,
           iterations,
         };
-  // The rows and iterations as last rendered. They stay editable while the
-  // sample loads, so the run reads them when it starts, not at the press.
-  const liveSetup = useRef({compressors: compressorConfigs, iterations});
-  useEffect(() => {
-    liveSetup.current = {compressors: compressorConfigs, iterations};
-  });
-  // The sample leaves the chosen file alone, so it runs even with none chosen --
-  // but not with a row Run would refuse.
-  const onTrySample =
-    configBlockers.length > 0
-      ? null
-      : () => {
-          // `loading` from the press rather than from when the run starts, so
-          // both buttons and the file picker stay disabled while the sample
-          // loads.
-          setRunState({status: 'loading'});
-          backend.loadSample().then(
-            (runSample) => {
-              // A row emptied during the load holds the run back, as it
-              // would Run, which then says why.
-              const setup = liveSetup.current;
-              if (configBlockersFor(setup.compressors).length > 0) {
-                setRunState({status: 'idle'});
-                return;
-              }
-              runSample(setup, setRunState);
-            },
-            (error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error);
-              setRunState({status: 'error', message, results: [], failures: []});
-            },
-          );
-        };
+  // Wait until sample settles, so it cannot be replaced
+  // with a file halfway or during run.
+  const [sampleLoading, setSampleLoading] = useState(false);
+  // Delay showing the loading sample text if sample loads quickly
+  const [showSampleLoading, setShowSampleLoading] = useState(false);
+  const onTrySample = async () => {
+    setSampleLoading(true);
+    const showLabel = setTimeout(() => {
+      setShowSampleLoading(true);
+    }, SAMPLE_LOADING_LABEL_DELAY_MS);
+    try {
+      setFile(await backend.loadSample());
+    } finally {
+      clearTimeout(showLabel);
+      setSampleLoading(false);
+      setShowSampleLoading(false);
+    }
+  };
   useBlockStrayFileDrops();
 
   return (
@@ -209,9 +195,11 @@ function Playground({backend}: {backend: Backend}) {
         onIterationsChange={setIterations}
         runConfig={runConfig}
         runState={runState}
-        onRun={onRun}
+        onRun={sampleLoading ? null : onRun}
         onTrySample={onTrySample}
-        runBlockers={runBlockers}
+        sampleLoading={sampleLoading}
+        showSampleLoading={showSampleLoading}
+        runBlockers={sampleLoading ? [] : runBlockers}
         settings={backend.settings}
         loadProfiles={backend.loadProfiles}
       />

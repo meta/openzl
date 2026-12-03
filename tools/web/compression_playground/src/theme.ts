@@ -1,6 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {createSystem, defaultConfig, defineConfig, defineSlotRecipe} from '@chakra-ui/react';
+import {createSystem, defaultConfig, defineConfig, defineRecipe, defineSlotRecipe} from '@chakra-ui/react';
 import type {CompressorName} from './compressors.ts';
 
 /**
@@ -31,6 +31,11 @@ const playgroundConfig = defineConfig({
     html: {scrollbarGutter: 'stable'},
   },
   theme: {
+    recipes: {
+      inlineLink: defineRecipe({
+        base: {color: 'pg.accent'},
+      }),
+    },
     slotRecipes: {
       helperTooltip: defineSlotRecipe({
         slots: ['trigger', 'positioner', 'content', 'arrow', 'arrowTip'],

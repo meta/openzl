@@ -34,6 +34,11 @@ export function loadOpenZL(): Promise<OpenZL> {
     onTrainingProgress: (fraction: number) => {
       reportStep?.(fraction);
     },
+    // The trainer draws terminal progress bars on stderr, which Emscripten
+    // sends to `console.error` by default, so they would show as errors.
+    printErr: (text: string) => {
+      console.debug(text);
+    },
   })
     .then((openzl) => {
       setWasmProfiles(openzl.profiles);
@@ -87,7 +92,7 @@ async function* measure(job: BenchmarkJob, data: Uint8Array, openzl: OpenZL | nu
           yield {type: 'failure', failure: {job, candidate, message: messageOf(error)}};
           continue;
         }
-        yield {type: 'result', result: {...metrics, job, candidate}};
+        yield {type: 'result', result: {...metrics, job, candidate, serializedCompressor: compressor}};
       }
       return;
     }
