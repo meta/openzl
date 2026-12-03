@@ -23,6 +23,7 @@ class ResizeObserverStub {
   }
 }
 globalThis.ResizeObserver ??= ResizeObserverStub as unknown as typeof ResizeObserver;
+globalThis.IntersectionObserver ??= ResizeObserverStub as unknown as typeof IntersectionObserver;
 
 // Real WASM enumeration is covered by tools/wasm/js/tests/wasm_api.test.js.
 import {vi} from 'vitest';

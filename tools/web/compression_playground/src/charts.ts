@@ -20,6 +20,13 @@ export interface ChartPoint {
 
 /** Which throughput a chart plots; the ratio is always the other axis. */
 export type SpeedAxis = 'compressMBps' | 'decompressMBps';
+export type ChartScale = 'log-log' | 'linear' | 'semi-log';
+export type AxisScale = 'log' | 'linear';
+export const DEFAULT_CHART_SCALE: ChartScale = 'semi-log';
+
+export function chartAxisScales(scale: ChartScale): {x: AxisScale; y: AxisScale} {
+  return {x: scale === 'linear' ? 'linear' : 'log', y: scale === 'log-log' ? 'log' : 'linear'};
+}
 
 /**
  * Each OpenZL training job has its own curve. zstd and gzip each have one curve
@@ -140,6 +147,28 @@ function niceStep(rough: number): number {
   const scaled = rough / power;
   const step = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10;
   return step * power;
+}
+
+/** Linear axes share a zero baseline and end at a tick above the largest measurement. */
+export function linearDomain(values: readonly number[]): readonly [number, number] {
+  const positive = values.filter(plottable);
+  if (positive.length === 0) return [0, 1];
+  const paddedHigh = Math.max(...positive) * 1.1;
+  const step = niceStep(paddedHigh / 4);
+  return [0, Math.ceil(paddedHigh / step) * step];
+}
+
+export function linearTicks(domain: readonly [number, number]): readonly number[] {
+  return niceTicks(...domain);
+}
+
+export function buildAxis(
+  values: readonly number[],
+  scale: AxisScale,
+): {domain: readonly [number, number]; ticks: readonly number[]} {
+  const domain = (scale === 'log' ? logDomain : linearDomain)(values);
+  const ticks = (scale === 'log' ? logTicks : linearTicks)(domain);
+  return {domain, ticks};
 }
 
 /** `1.0k×`, `10k×`, `342×`: the axis has room for four characters, not seven. */

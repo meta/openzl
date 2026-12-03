@@ -1,7 +1,19 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {describe, expect, it} from 'vitest';
-import {buildSeries, formatRatioTick, formatSpeedTick, logDomain, logTicks, toggleCodec} from '../src/charts.ts';
+import {
+  DEFAULT_CHART_SCALE,
+  buildAxis,
+  buildSeries,
+  chartAxisScales,
+  formatRatioTick,
+  formatSpeedTick,
+  linearDomain,
+  linearTicks,
+  logDomain,
+  logTicks,
+  toggleCodec,
+} from '../src/charts.ts';
 import type {BenchmarkJob, JobResult} from '../src/benchmarkTypes.ts';
 import type {CompressorName} from '../src/compressors.ts';
 
@@ -31,6 +43,21 @@ function result(
     } as BenchmarkJob,
   };
 }
+
+describe('buildAxis', () => {
+  it.each(['log', 'linear'] as const)('keeps the existing %s domain and ticks', (scale) => {
+    const values = [38, 162, 310, 520];
+    const domain = (scale === 'log' ? logDomain : linearDomain)(values);
+    const ticks = (scale === 'log' ? logTicks : linearTicks)(domain);
+    expect(buildAxis(values, scale)).toEqual({domain, ticks});
+  });
+
+  it.each(['log', 'linear'] as const)('gives an empty %s axis its fallback range', (scale) => {
+    expect(buildAxis([0, -1, NaN, Infinity], scale)).toEqual(
+      scale === 'log' ? {domain: [1, 10], ticks: [1, 10]} : {domain: [0, 1], ticks: [0, 0.5, 1]},
+    );
+  });
+});
 
 describe('buildSeries', () => {
   it.each(['compressMBps', 'decompressMBps'] as const)('leaves untrained OpenZL jobs as points on %s', (axis) => {
@@ -205,6 +232,47 @@ describe('logTicks', () => {
   it('labels something however narrow the range, without float drift', () => {
     // A step accumulated as a float would land on 5.029999999999999 here.
     expect(logTicks([5.02, 5.04])).toEqual([5.02, 5.03, 5.04]);
+  });
+});
+
+describe('chartAxisScales', () => {
+  it('defaults to semi-log', () => {
+    expect(DEFAULT_CHART_SCALE).toBe('semi-log');
+    expect(chartAxisScales(DEFAULT_CHART_SCALE)).toEqual({x: 'log', y: 'linear'});
+  });
+
+  it('uses a log speed axis and linear ratio axis for semi-log', () => {
+    expect(chartAxisScales('semi-log')).toEqual({x: 'log', y: 'linear'});
+    expect(chartAxisScales('log-log')).toEqual({x: 'log', y: 'log'});
+    expect(chartAxisScales('linear')).toEqual({x: 'linear', y: 'linear'});
+  });
+});
+
+describe('linear axes', () => {
+  it('starts at zero and leaves margin above the largest measurement', () => {
+    expect(linearDomain([100, 500])).toEqual([0, 600]);
+    const [low, high] = linearDomain([42, 42]);
+    expect(low).toBe(0);
+    expect(high).toBeGreaterThan(42);
+  });
+
+  it.each([0.04, 0.1, 1, 1.22, 42, 100, 500, 520, 15235])('ends at a tick above the highest point %s', (highest) => {
+    const domain = linearDomain([highest / 2, highest]);
+    const ticks = linearTicks(domain);
+    expect(ticks.at(-1)).toBeGreaterThan(highest);
+    expect(ticks.at(-1)).toBeCloseTo(domain[1]);
+  });
+
+  it('ignores invalid measurements and gives an empty chart a finite range', () => {
+    expect(linearDomain([0, -5, Infinity, NaN, 200])).toEqual(linearDomain([200]));
+    expect(linearDomain([])).toEqual([0, 1]);
+    expect(linearDomain([0, -1, Infinity, NaN])).toEqual([0, 1]);
+  });
+
+  it('spaces round-number ticks evenly, including the zero baseline', () => {
+    expect(linearTicks([0, 550])).toEqual([0, 200, 400]);
+    expect(linearTicks([0, 1])).toEqual([0, 0.5, 1]);
+    expect(linearTicks([0, 0.04])).toEqual([0, 0.01, 0.02, 0.03, 0.04]);
   });
 });
 

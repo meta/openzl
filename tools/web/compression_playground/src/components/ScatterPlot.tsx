@@ -17,11 +17,12 @@ import {
 import type {CompressorName} from '../compressors.ts';
 import type {JobResult} from '../benchmarkTypes.ts';
 import {
+  buildAxis,
   buildSeries,
+  chartAxisScales,
   formatRatioTick,
   formatSpeedTick,
-  logDomain,
-  logTicks,
+  type ChartScale,
   type ChartPoint,
   type Series,
   type SpeedAxis,
@@ -94,12 +95,14 @@ export default function ScatterPlot({
   highlighted,
   onHighlight,
   hidden,
+  scale,
 }: {
   results: readonly JobResult[];
   axis: SpeedAxis;
   highlighted: string | null;
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
+  scale: ChartScale;
 }) {
   const {codec, line, label, surface} = useChartColors();
   // recharts remounts a series' points whenever the series renders again, and
@@ -109,17 +112,25 @@ export default function ScatterPlot({
     const tickStyle = {fill: label, fontSize: 11};
     const shown = results.filter((result) => !hidden.has(result.job.compressor));
     const series = buildSeries(shown, axis);
-    const xDomain = logDomain(shown.map((result) => result[axis]));
-    const yDomain = logDomain(shown.map((result) => result.ratio));
+    const {x: xScale, y: yScale} = chartAxisScales(scale);
+    const points = [...series.values()].flatMap((one) => one.points);
+    const xAxis = buildAxis(
+      points.map((point) => point.x),
+      xScale,
+    );
+    const yAxis = buildAxis(
+      points.map((point) => point.y),
+      yScale,
+    );
     const layers = (
       <>
         <CartesianGrid stroke={line} strokeDasharray="3 3" />
         <XAxis
           type="number"
           dataKey="x"
-          scale="log"
-          domain={[...xDomain]}
-          ticks={[...logTicks(xDomain)]}
+          scale={xScale}
+          domain={[...xAxis.domain]}
+          ticks={[...xAxis.ticks]}
           tickFormatter={formatSpeedTick}
           tick={tickStyle}
           stroke={line}
@@ -127,9 +138,9 @@ export default function ScatterPlot({
         <YAxis
           type="number"
           dataKey="y"
-          scale="log"
-          domain={[...yDomain]}
-          ticks={[...logTicks(yDomain)]}
+          scale={yScale}
+          domain={[...yAxis.domain]}
+          ticks={[...yAxis.ticks]}
           tickFormatter={formatRatioTick}
           tick={tickStyle}
           stroke={line}
@@ -150,7 +161,7 @@ export default function ScatterPlot({
       </>
     );
     return {series, layers};
-  }, [results, axis, hidden, onHighlight, codec, line, label]);
+  }, [results, axis, hidden, onHighlight, codec, line, label, scale]);
   const spot = findPoint(series, highlighted);
 
   return (

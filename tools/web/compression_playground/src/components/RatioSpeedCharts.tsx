@@ -4,7 +4,7 @@ import {Suspense, lazy} from 'react';
 import {Box, Heading, Text, VStack, chakra} from '@chakra-ui/react';
 import type {CompressorName} from '../compressors.ts';
 import type {JobResult} from '../benchmarkTypes.ts';
-import {buildSeries, type SpeedAxis} from '../charts.ts';
+import {DEFAULT_CHART_SCALE, buildSeries, chartAxisScales, type ChartScale, type SpeedAxis} from '../charts.ts';
 import {CODEC_COLOR} from '../theme.ts';
 
 /**
@@ -19,13 +19,13 @@ const AXES = [
     axis: 'compressMBps',
     title: 'Compression',
     subtitle: 'Ratio against compression throughput',
-    xLabel: 'Compress MB/s (log)',
+    xLabel: 'Compress MB/s',
   },
   {
     axis: 'decompressMBps',
     title: 'Decompression',
     subtitle: 'Ratio against decompression throughput',
-    xLabel: 'Decompress MB/s (log)',
+    xLabel: 'Decompress MB/s',
   },
 ] as const satisfies readonly {axis: SpeedAxis; title: string; subtitle: string; xLabel: string}[];
 
@@ -36,11 +36,13 @@ interface ChartProps {
   highlighted: string | null;
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
+  scale: ChartScale;
 }
 
-function Chart({results, axis, xLabel, highlighted, onHighlight, hidden}: ChartProps) {
+function Chart({results, axis, xLabel, highlighted, onHighlight, hidden, scale}: ChartProps) {
   // The plot draws from the same series, so it is what says whether anything
   // is left to draw: a codec with no plottable point has no series to hide.
+  const {x: xScale, y: yScale} = chartAxisScales(scale);
   const series = [...buildSeries(results, axis).values()];
   const allHidden = series.length > 0 && series.every((one) => hidden.has(one.compressor));
   return (
@@ -52,7 +54,7 @@ function Chart({results, axis, xLabel, highlighted, onHighlight, hidden}: ChartP
         alignSelf="center"
         whiteSpace="nowrap"
         style={{writingMode: 'vertical-rl', transform: 'rotate(180deg)'}}>
-        Compression ratio (log)
+        Compression ratio ({yScale})
       </Text>
       <Box flex="1" minW={0}>
         <Box height="200px" width="100%">
@@ -78,12 +80,13 @@ function Chart({results, axis, xLabel, highlighted, onHighlight, hidden}: ChartP
                 highlighted={highlighted}
                 onHighlight={onHighlight}
                 hidden={hidden}
+                scale={scale}
               />
             </Suspense>
           )}
         </Box>
         <Text fontSize="10px" color="pg.faint" textAlign="center" m={0}>
-          {xLabel}
+          {xLabel} ({xScale})
         </Text>
       </Box>
     </Box>
@@ -167,12 +170,14 @@ export default function RatioSpeedCharts({
   onHighlight,
   hidden,
   onToggle,
+  scale = DEFAULT_CHART_SCALE,
 }: {
   results: readonly JobResult[];
   highlighted?: string | null;
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
   onToggle: (compressor: CompressorName) => void;
+  scale?: ChartScale;
 }) {
   if (results.length === 0) {
     return null;
@@ -238,6 +243,7 @@ export default function RatioSpeedCharts({
                 highlighted={highlighted}
                 onHighlight={onHighlight}
                 hidden={hidden}
+                scale={scale}
               />
             </VStack>
           </Box>
