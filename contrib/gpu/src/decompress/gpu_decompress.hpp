@@ -7,6 +7,7 @@
 #include <optional>
 #include <vector>
 
+#include "contrib/gpu/src/common/executor.hpp"
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/device/device.hpp"
@@ -328,6 +329,12 @@ class DCtx {
         device_ = &device;
     }
 
+    /// Same as @c ZL_GPU_DCtx_refExecutor.
+    void refExecutor(const ZL_GPU_Executor* executor)
+    {
+        executor_ = Executor{ executor };
+    }
+
     /**
      * Same as @c ZL_GPU_DCtx_decompress.
      *
@@ -344,6 +351,7 @@ class DCtx {
 
    private:
     Device* device_ = nullptr;
+    Executor executor_;
     DCtxPool dctxPool_;
     DeviceMemoryBlock deviceMemory_;
 };

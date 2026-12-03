@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 
+#include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_errors.h" // ZL_Report
 
 #ifdef __cplusplus
@@ -56,6 +57,18 @@ void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
  * device.
  */
 void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
+
+/**
+ * @brief Runs the independent host work of each decompression on @p executor.
+ *
+ * The context copies @p executor. The state behind its `opaque` must stay
+ * valid until the context is freed or gets another executor. NULL runs all
+ * host work on the calling thread, which is the default. The decompressed
+ * bytes and the errors do not depend on the executor.
+ */
+void ZL_GPU_DCtx_refExecutor(
+        ZL_GPU_DCtx* dctx,
+        const ZL_GPU_Executor* executor);
 
 /**
  * One compressed frame, in device memory, in host memory, or in both.
