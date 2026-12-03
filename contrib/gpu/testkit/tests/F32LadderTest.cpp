@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <vector>
@@ -9,6 +10,8 @@
 #include "contrib/gpu/testkit/f32_ladder.h"
 #include "contrib/gpu/testkit/nimble_workloads.h"
 #include "contrib/gpu/testkit/tests/f32_ladder_test_util.h"
+#include "contrib/gpu/testkit/u64_workloads.h"
+#include "contrib/gpu/testkit/zstd_workloads.h"
 #include "openzl/openzl.hpp"
 
 namespace openzl::gpu::testkit {
@@ -136,6 +139,49 @@ TEST(F32LadderTest, framesRoundTrip)
             const std::string compressed = compressStep(s, raw);
             EXPECT_EQ(openzl::DCtx{}.decompressSerial(compressed), raw)
                     << s.name;
+        }
+    }
+}
+
+// pivco_huffman (67) replaces huffman_v2 (50), or fse_v2 (49) with its
+// fse_ncount (52), in every workload that uses them, and the frames still
+// round-trip. Frames stop at 1 MiB, so the test stays fast, and every split
+// codec still cuts more than one block.
+TEST(F32LadderTest, pivcoReplacesHuffmanAndFse)
+{
+    const EntropyCodecs kCases[] = {
+        { .pivcoForHuffman = true },
+        { .pivcoForFse = true },
+        { .pivcoForHuffman = true, .pivcoForFse = true },
+    };
+    for (const auto* workloads : { &f32Ladder(),
+                                   &f32ExtraWorkloads(),
+                                   &zstdWorkloads(),
+                                   &u64Workloads() }) {
+        for (const LadderStep& s : *workloads) {
+            const std::string raw = generateFrame(
+                    s.spec, std::min(s.frameBytes, kLargeFrameBytes));
+            const std::set<std::string> base =
+                    codecs(decodeGraphShape(compressStep(s, raw)));
+            for (const EntropyCodecs& e : kCases) {
+                std::set<std::string> expected = base;
+                if (e.pivcoForHuffman) {
+                    expected.erase("50");
+                }
+                if (e.pivcoForFse) {
+                    expected.erase("49");
+                    expected.erase("52");
+                }
+                if (expected != base) {
+                    expected.insert("67");
+                }
+                const std::string compressed = compressStep(s, raw, e);
+                EXPECT_EQ(codecs(decodeGraphShape(compressed)), expected)
+                        << s.name << " huffman " << e.pivcoForHuffman << " fse "
+                        << e.pivcoForFse;
+                EXPECT_EQ(openzl::DCtx{}.decompressSerial(compressed), raw)
+                        << s.name;
+            }
         }
     }
 }

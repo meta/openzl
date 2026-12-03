@@ -14,7 +14,10 @@
 // --total-mib of decoded data. Each frame holds the workload's own frame size,
 // or --frame-size if it is set. With --mixed, a row instead decodes
 // --mixed-copies copies of a mixed workload from testkit, whose frames mix
-// workloads and sizes. Each thread decodes a run of frames that holds about the
+// workloads and sizes. --pivco huffman, fse, or both writes pivco_huffman in
+// place of the graph's Huffman codecs, FSE codecs, or both, and adds
+// "+pivco-<item>" to the workload name of its rows. --pivco none keeps the
+// graph and the name. Each thread decodes a run of frames that holds about the
 // same number of decoded bytes. Thread t always runs on the same CPU and writes
 // its own buffers before the timed runs, so on a host with several sockets
 // their pages sit in that CPU's local memory, as a reader's buffers would.
@@ -63,6 +66,13 @@ constexpr size_t kDistinctFrames = 16;
 
 enum class DCtxLifetime { frame, thread, pool };
 
+// One --pivco item.
+struct EntropyChoice {
+    // Added to the workload name of the item's rows.
+    std::string suffix;
+    testkit::EntropyCodecs codecs;
+};
+
 struct Options {
     // Workload numbers in testkit::allWorkloads(), starting at 1.
     std::vector<size_t> steps;
@@ -71,11 +81,12 @@ struct Options {
     // Decoded bytes per frame for every workload, instead of its own frame
     // size.
     std::optional<size_t> frameBytes;
-    std::vector<size_t> threads    = { 1, 2, 4, 8, 16, 32, 64, 128 };
-    size_t iterations              = 5;
-    std::vector<DCtxLifetime> dctx = { DCtxLifetime::frame,
-                                       DCtxLifetime::thread };
-    std::vector<size_t> poolSlots  = { 1, 4, 16, 64 };
+    std::vector<size_t> threads        = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    size_t iterations                  = 5;
+    std::vector<DCtxLifetime> dctx     = { DCtxLifetime::frame,
+                                           DCtxLifetime::thread };
+    std::vector<size_t> poolSlots      = { 1, 4, 16, 64 };
+    std::vector<EntropyChoice> entropy = { {} };
     // With a mixed workload, the rows decode it instead of single workloads.
     const testkit::MixedWorkload* mixed = nullptr;
     // Copies of the mixed workload per row.
@@ -158,6 +169,29 @@ std::vector<DCtxLifetime> parseLifetimes(const std::string& list)
     return lifetimes;
 }
 
+std::vector<EntropyChoice> parseEntropy(const std::string& list)
+{
+    std::vector<EntropyChoice> choices;
+    for (const std::string& item : splitList(list)) {
+        if (item == "none") {
+            choices.push_back({});
+        } else if (item == "huffman") {
+            choices.push_back(
+                    { "+pivco-huffman", { .pivcoForHuffman = true } });
+        } else if (item == "fse") {
+            choices.push_back({ "+pivco-fse", { .pivcoForFse = true } });
+        } else if (item == "both") {
+            choices.push_back(
+                    { "+pivco-both",
+                      { .pivcoForHuffman = true, .pivcoForFse = true } });
+        } else {
+            throw std::invalid_argument(
+                    "unknown --pivco item: \"" + item + "\"");
+        }
+    }
+    return choices;
+}
+
 Options parseOptions(int argc, char** argv)
 {
     arg::ArgParser parser;
@@ -187,6 +221,12 @@ Options parseOptions(int argc, char** argv)
             'p',
             true,
             "Comma-separated slot counts for --dctx pool");
+    parser.addGlobalFlag(
+            "pivco",
+            'c',
+            true,
+            "Comma-separated items: none (keep the graph), or huffman, "
+            "fse, or both (the codecs that pivco_huffman replaces)");
     parser.addGlobalFlag(
             "mixed",
             'x',
@@ -227,6 +267,9 @@ Options parseOptions(int argc, char** argv)
     }
     if (const auto value = args.globalFlag("pool-slots")) {
         options.poolSlots = parseSizes(*value);
+    }
+    if (const auto value = args.globalFlag("pivco")) {
+        options.entropy = parseEntropy(*value);
     }
     if (const auto value = args.globalFlag("mixed")) {
         if (*value != "f32-u64-zstd") {
@@ -358,6 +401,7 @@ struct FrameSet {
 
 FrameSet makeFrameSet(
         const testkit::LadderStep& step,
+        const testkit::EntropyCodecs& codecs,
         size_t totalMiB,
         size_t maxThreads)
 {
@@ -370,7 +414,7 @@ FrameSet makeFrameSet(
     runPerThread(builders, [&](size_t t) {
         for (size_t i = t; i < distinct; i += builders) {
             set.raw[i] = testkit::generateFrame(step.spec, step.frameBytes, i);
-            set.compressed[i] = testkit::compressStep(step, set.raw[i]);
+            set.compressed[i] = testkit::compressStep(step, set.raw[i], codecs);
         }
     });
     return set;
@@ -706,21 +750,50 @@ void timeRows(
     timeCpu(options, name, set, placed, threads);
 }
 
+// Builds the frames of one workload and times its rows for every thread count.
+void runStep(
+        const Options& options,
+        const testkit::LadderStep& step,
+        const testkit::EntropyCodecs& codecs,
+        size_t maxThreads)
+{
+    FrameSet set;
+    try {
+        set = makeFrameSet(step, codecs, options.totalMiB, maxThreads);
+    } catch (const std::exception& e) {
+        if (!options.frameBytes) {
+            throw;
+        }
+        std::fprintf(
+                stderr,
+                "note: skipped %s, which cannot make frames of %zu "
+                "bytes: %s\n",
+                step.name.c_str(),
+                step.frameBytes,
+                e.what());
+        return;
+    }
+    for (const size_t threads : options.threads) {
+        timeRows(options, step.name, set, threads);
+    }
+}
+
 // Builds the frames of a mixed workload and times --mixed-copies copies of
 // them for every thread count.
 void runMixed(
         const Options& options,
         const testkit::MixedWorkload& mix,
+        const EntropyChoice& entropy,
         size_t maxThreads)
 {
-    testkit::MixedFrames frames =
-            testkit::makeMixedFrames(mix, /* seed */ 1, maxThreads);
+    testkit::MixedFrames frames = testkit::makeMixedFrames(
+            mix, /* seed */ 1, maxThreads, entropy.codecs);
     FrameSet set;
     set.count      = frames.raw.size() * options.mixedCopies;
     set.raw        = std::move(frames.raw);
     set.compressed = std::move(frames.compressed);
     for (const size_t threads : options.threads) {
-        timeRows(options, mix.name, set, threads);
+        timeRows(options, mix.name + entropy.suffix, set, threads);
     }
 }
 
@@ -732,32 +805,19 @@ int run(const Options& options)
     const size_t maxThreads =
             *std::max_element(options.threads.begin(), options.threads.end());
     if (options.mixed) {
-        runMixed(options, *options.mixed, maxThreads);
+        for (const EntropyChoice& entropy : options.entropy) {
+            runMixed(options, *options.mixed, entropy, maxThreads);
+        }
         return 0;
     }
     for (const size_t number : options.steps) {
-        testkit::LadderStep step = testkit::allWorkloads()[number - 1];
-        if (options.frameBytes) {
-            step.frameBytes = *options.frameBytes;
-        }
-        FrameSet set;
-        try {
-            set = makeFrameSet(step, options.totalMiB, maxThreads);
-        } catch (const std::exception& e) {
-            if (!options.frameBytes) {
-                throw;
+        for (const EntropyChoice& entropy : options.entropy) {
+            testkit::LadderStep step = testkit::allWorkloads()[number - 1];
+            step.name += entropy.suffix;
+            if (options.frameBytes) {
+                step.frameBytes = *options.frameBytes;
             }
-            std::fprintf(
-                    stderr,
-                    "note: skipped %s, which cannot make frames of %zu "
-                    "bytes: %s\n",
-                    step.name.c_str(),
-                    step.frameBytes,
-                    e.what());
-            continue;
-        }
-        for (const size_t threads : options.threads) {
-            timeRows(options, step.name, set, threads);
+            runStep(options, step, entropy.codecs, maxThreads);
         }
     }
     return 0;

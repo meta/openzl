@@ -14,6 +14,16 @@
 
 namespace openzl::gpu::testkit {
 
+// The codecs that write the streams that a graph sends to Huffman or FSE.
+// pivco_huffman needs format version 27.
+struct EntropyCodecs {
+    // pivco_huffman in place of every huffman_v2.
+    bool pivcoForHuffman = false;
+    // pivco_huffman in place of every fse_v2, including the one that codes
+    // the huffman_struct_v2 weights.
+    bool pivcoForFse = false;
+};
+
 // A stored stream.
 openzl::GraphID store();
 
@@ -54,15 +64,20 @@ openzl::GraphID constant(openzl::Compressor& c);
 // 29:b(b,b)
 openzl::GraphID flatpack(openzl::Compressor& c);
 
-// 50:b(28:n1(b),b). The private entropy nodes build their own histogram and
-// table when no entropy selector passes them one.
-openzl::GraphID huffman(openzl::Compressor& c);
+// 67:b(28:n1(b),b)
+openzl::GraphID pivcoHuffman(openzl::Compressor& c);
 
-// 49:b(52:n2(b),b)
-openzl::GraphID fse(openzl::Compressor& c);
+// 50:b(28:n1(b),b), or pivcoHuffman(). The private entropy nodes build their
+// own histogram and table when no entropy selector passes them one.
+openzl::GraphID huffman(openzl::Compressor& c, const EntropyCodecs& codecs);
+
+// 49:b(52:n2(b),b), or pivcoHuffman().
+openzl::GraphID fse(openzl::Compressor& c, const EntropyCodecs& codecs);
 
 // 51:s2(10:n1(fse),b)
-openzl::GraphID huffmanStruct(openzl::Compressor& c);
+openzl::GraphID huffmanStruct(
+        openzl::Compressor& c,
+        const EntropyCodecs& codecs);
 
 // 1:nN(next)
 openzl::GraphID delta(openzl::Compressor& c, openzl::GraphID next);
