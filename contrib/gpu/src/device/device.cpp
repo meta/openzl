@@ -24,14 +24,15 @@ ZL_Report Stream::copyToHostAndSynchronize(
     return device().doCopyToHostAndSynchronize(copies, native_);
 }
 
-ZL_Report Stream::decodeBatch(
+ZL_Report Stream::launchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes) const
 {
-    return device().doDecodeBatch(
-            kernel, runs, scratch_d, scratchBytes, native_);
+    return device().doLaunchBatch(
+            kernel, choices, descriptors_h, scratch_d, scratchBytes, native_);
 }
 
 ZL_Report Stream::allocate(size_t size, size_t alignment, void*& ptr_d) const
@@ -138,14 +139,16 @@ ZL_Report Device::doJoin(void*, poly::span<const Stream>) noexcept
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::doDecodeBatch(
+ZL_Report Device::doLaunchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* native)
 {
-    return decodeBatchWith(kernel, runs, scratch_d, scratchBytes, native);
+    return launchBatchWith(
+            kernel, choices, descriptors_h, scratch_d, scratchBytes, native);
 }
 
 } // namespace openzl::gpu

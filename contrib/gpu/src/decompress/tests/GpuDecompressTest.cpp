@@ -1078,10 +1078,10 @@ TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
 
 TEST(GPUDecompressTest, DCtxDecodesOnTheCallersExecutor)
 {
-    // The executor parses the 100 frames and plans their two planning tasks
-    // at the same time, twice. This fails if a frame is parsed or prepared
-    // from another frame's bytes, or if a task sends a frame to another
-    // frame's output.
+    // The executor parses the 100 frames, then plans, binds, and frees their
+    // two planning tasks at the same time, twice. This fails if a frame is
+    // parsed or prepared from another frame's bytes, or if a task sends a
+    // frame to another frame's output.
     std::vector<std::string> values;
     std::vector<std::string> frames;
     std::vector<ZL_GPU_Frame> sources;
