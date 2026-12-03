@@ -66,8 +66,17 @@ ZL_Report DI_tokenizeVSF(ZL_Decoder* dictx, const ZL_Input* ins[])
                     alphabetSize, indicesSrc, dstNbElts, idxWidth),
             corruption);
 
-    size_t const dstNbBytes = ZS_tokenizeComputeVSFContentSize(
-            indicesSrc, idxWidth, dstNbElts, alphabetFieldSizes, alphabetSize);
+    size_t dstNbBytes;
+    ZL_ERR_IF_NOT(
+            ZS_tokenizeComputeVSFContentSize(
+                    &dstNbBytes,
+                    indicesSrc,
+                    idxWidth,
+                    dstNbElts,
+                    alphabetFieldSizes,
+                    alphabetSize),
+            corruption,
+            "Tokenize VSF decoded content size overflows");
     ZL_ERR_IF_LT(dstNbElts, alphabetSize, corruption);
 
     ZL_Output* const out = ZL_Decoder_create1OutStream(dictx, dstNbBytes, 1);

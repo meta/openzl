@@ -3,9 +3,14 @@
 #include <gtest/gtest.h>
 #include <random>
 
+#if defined(__linux__)
+#    include <sys/mman.h>
+#endif
+
 #include "openzl/codecs/tokenize/decode_tokenize2to1_kernel.h"
 #include "openzl/codecs/tokenize/decode_tokenize4to2_kernel.h"
 #include "openzl/codecs/tokenize/decode_tokenizeVarto4_kernel.h"
+#include "openzl/codecs/tokenize/decode_tokenize_kernel.h"
 #include "openzl/codecs/tokenize/encode_tokenize2to1_kernel.h"
 #include "openzl/codecs/tokenize/encode_tokenize4to2_kernel.h"
 #include "openzl/codecs/tokenize/encode_tokenizeVarto4_kernel.h"
@@ -205,5 +210,46 @@ TEST(TokenizeKernelTest, RoundTripVarTo4)
             totalSize,
             maxLength /* because content is all the same char */);
 }
+
+TEST(TokenizeKernelTest, ComputeVSFContentSize)
+{
+    uint8_t const indices[]        = { 0, 1, 1, 2 };
+    uint32_t const alphabetSizes[] = { 3, 0, 5 };
+    size_t contentSize             = 0;
+    ASSERT_TRUE(ZS_tokenizeComputeVSFContentSize(
+            &contentSize, indices, 1, 4, alphabetSizes, 3));
+    ASSERT_EQ(contentSize, 8u);
+}
+
+#if defined(__linux__) && SIZE_MAX == UINT64_MAX
+// A corrupted frame can repeat one UINT32_MAX-byte token 2^32 + 2 times. The
+// true content size then exceeds SIZE_MAX, and the computation must report
+// the overflow rather than return the wrapped value (2^32 - 2).
+TEST(TokenizeKernelTest, ComputeVSFContentSizeOverflow)
+{
+    size_t const nbElts = ((size_t)1 << 32) + 2;
+    // Untouched anonymous pages read as zero without committing memory.
+    void* const indices =
+            mmap(nullptr,
+                 nbElts,
+                 PROT_READ,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                 -1,
+                 0);
+    if (indices == MAP_FAILED) {
+        GTEST_SKIP() << "Cannot reserve 4 GiB of address space";
+    }
+    uint32_t const alphabetSizes[] = { UINT32_MAX };
+    size_t contentSize             = 0;
+    EXPECT_FALSE(ZS_tokenizeComputeVSFContentSize(
+            &contentSize,
+            (const uint8_t*)indices,
+            1,
+            nbElts,
+            alphabetSizes,
+            1));
+    munmap(indices, nbElts);
+}
+#endif
 
 } // namespace openzl::tests
