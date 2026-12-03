@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 
+#include "openzl/codecs/lz/common_lz_dict.h"
 #include "openzl/codecs/zstd/common_zstd.h"
 #include "openzl/common/allocation.h"
 #include "openzl/common/assertion.h"
@@ -273,6 +274,10 @@ ZL_Report DictLoader_registerStandardMaterializers(ZL_DictLoader* loader)
             loader,
             (ZL_NodeID){ ZL_StandardTransformID_zstd },
             &ZL_Zstd_ddict_materializer));
+    ZL_ERR_IF_ERR(DictLoader_registerStandardMaterializer(
+            loader,
+            (ZL_NodeID){ ZL_StandardTransformID_lz },
+            &ZL_Lz_dictMaterializer));
 
     return ZL_returnSuccess();
 }

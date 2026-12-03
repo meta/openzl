@@ -20,6 +20,11 @@ typedef struct {
     size_t matchLengthsEltWidth;
 
     size_t numSequences;
+
+    /// Bytes logically preceding dst, which offsets may reach back into.
+    /// May be NULL when historySize is 0.
+    const uint8_t* history;
+    size_t historySize;
 } ZL_Lz_InSequences;
 
 /// Detailed error codes for LZ decoding.

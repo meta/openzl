@@ -1,6 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <algorithm>
+
+#include "openzl/codecs/lz/common_lz_dict.h"
 #include "openzl/codecs/zl_lz.h"
+#include "openzl/common/wire_format.h"
+#include "openzl/dict/bundle.h"
+#include "openzl/dict/dict.h"
+#include "openzl/dict/dict_constants.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_unique_id.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
@@ -8,6 +17,102 @@
 
 namespace openzl::tests::components {
 namespace {
+
+constexpr size_t kMaxHistorySize = size_t(1) << 17;
+constexpr size_t kMaxMatchLength = 1024;
+
+ZL_DictID generateDictID(datagen::DataGen& gen)
+{
+    ZL_DictID dictID = {};
+    auto const id    = gen.randStringWithLength("dict_id", ZL_UNIQUE_ID_SIZE);
+    ZL_UniqueID_read(&dictID.id, id.c_str());
+    if (!ZL_UniqueID_isValid(&dictID.id)) {
+        dictID.id.bytes[0] = 1;
+    }
+    return dictID;
+}
+
+std::vector<uint8_t> packLzDictContent(const std::string& history)
+{
+    std::vector<uint8_t> content(ZL_LzDictContent_packedSize(history.size()));
+    ZL_REQUIRE_EQ(
+            ZL_LzDictContent_pack(
+                    content.data(),
+                    content.size(),
+                    history.data(),
+                    history.size()),
+            content.size());
+    return content;
+}
+
+/// Packs @p content, which is not required to be valid LZ dict content, into a
+/// fat bundle with a single dict.
+std::vector<uint8_t> packFatBundle(
+        ZL_DictID dictID,
+        const std::vector<uint8_t>& content)
+{
+    std::vector<uint8_t> dict(ZL_DICT_HEADER_SIZE + content.size());
+    ZL_Report const dictReport = Dict_pack(
+            dict.data(),
+            dict.size(),
+            dictID,
+            ZL_StandardTransformID_lz,
+            /* isCustomCodec */ false,
+            content.data(),
+            content.size());
+    ZL_REQUIRE_SUCCESS(dictReport);
+    dict.resize(ZL_validResult(dictReport));
+
+    const void* dictPtr = dict.data();
+    size_t dictSize     = dict.size();
+    std::vector<uint8_t> fatBundle(
+            ZL_BUNDLE_HEADER_SIZE + ZL_UNIQUE_ID_SIZE + dictSize);
+    ZL_Report const bundleReport = ZL_DictBundle_packFatBundle(
+            fatBundle.data(), fatBundle.size(), &dictPtr, &dictSize, 1);
+    ZL_REQUIRE_SUCCESS(bundleReport);
+    fatBundle.resize(ZL_validResult(bundleReport));
+    return fatBundle;
+}
+
+/// Generates an input that mixes matches into the history, overlapping matches
+/// into the input itself, and random literals.
+std::string generateDictInput(
+        datagen::DataGen& gen,
+        const std::string& history,
+        size_t maxInputSize)
+{
+    size_t const targetSize = gen.usize_range("input_size", 0, maxInputSize);
+    std::string input;
+    while (input.size() < targetSize && gen.has_more_data()) {
+        size_t const len = gen.usize_range("len", 1, kMaxMatchLength);
+        switch (gen.u8_range("op", 0, 2)) {
+            case 0:
+                if (!history.empty()) {
+                    size_t const start = gen.usize_range(
+                            "history_start", 0, history.size() - 1);
+                    input += history.substr(start, len);
+                    break;
+                }
+                [[fallthrough]];
+            case 1:
+                if (!input.empty()) {
+                    size_t const start =
+                            gen.usize_range("input_start", 0, input.size() - 1);
+                    for (size_t i = 0; i < len; ++i) {
+                        input.push_back(input[start + i]);
+                    }
+                    break;
+                }
+                [[fallthrough]];
+            default:
+                input += gen.randString("literals", len);
+                break;
+        }
+    }
+    input.resize(std::min(input.size(), targetSize));
+    return input;
+}
+
 class LzComponent : public OpenZLComponent {
    public:
     std::string name() const override
@@ -72,6 +177,30 @@ class LzComponent : public OpenZLComponent {
         }
     }
 
+    static void setRandomMatchFinderParams(
+            LocalParams& params,
+            datagen::DataGen& gen)
+    {
+        maybeSetParam(params, gen, ZL_LzParam_compressionLevel, -10, 10);
+        maybeSetParam(params, gen, ZL_LzParam_acceleration, -10, 100);
+        maybeSetParam(params, gen, ZL_LzParam_windowLog, 10, 28);
+        maybeSetParam(
+                params,
+                gen,
+                ZL_LzParam_strategy,
+                ZL_LZPARAM_STRATEGY_MIN,
+                ZL_LZPARAM_STRATEGY_MAX);
+        maybeSetParam(params, gen, ZL_LzParam_hashLog1, 10, 18);
+        maybeSetParam(params, gen, ZL_LzParam_hashLog2, 10, 18);
+        maybeSetParam(params, gen, ZL_LzParam_hashLength, 4, 7);
+        maybeSetParam(
+                params,
+                gen,
+                ZL_LzParam_searchLog,
+                ZL_LZPARAM_SEARCHLOG_MIN,
+                ZL_LZPARAM_SEARCHLOG_MAX);
+    }
+
     static void maybeOverrideSuccessor(
             LocalParams& params,
             std::vector<GraphID>& successors,
@@ -94,24 +223,7 @@ class LzComponent : public OpenZLComponent {
         for (size_t i = 0; i < num; ++i) {
             LocalParams params;
             std::vector<GraphID> successors;
-            maybeSetParam(params, gen, ZL_LzParam_compressionLevel, -10, 10);
-            maybeSetParam(params, gen, ZL_LzParam_acceleration, -10, 100);
-            maybeSetParam(params, gen, ZL_LzParam_windowLog, 10, 28);
-            maybeSetParam(
-                    params,
-                    gen,
-                    ZL_LzParam_strategy,
-                    ZL_LZPARAM_STRATEGY_MIN,
-                    ZL_LZPARAM_STRATEGY_MAX);
-            maybeSetParam(params, gen, ZL_LzParam_hashLog1, 10, 18);
-            maybeSetParam(params, gen, ZL_LzParam_hashLog2, 10, 18);
-            maybeSetParam(params, gen, ZL_LzParam_hashLength, 4, 7);
-            maybeSetParam(
-                    params,
-                    gen,
-                    ZL_LzParam_searchLog,
-                    ZL_LZPARAM_SEARCHLOG_MIN,
-                    ZL_LZPARAM_SEARCHLOG_MAX);
+            setRandomMatchFinderParams(params, gen);
 
             maybeOverrideSuccessor(
                     params, successors, gen, ZL_LzParam_literalsGraphIdx);
@@ -139,6 +251,57 @@ class LzComponent : public OpenZLComponent {
                     }));
         }
         return graphs;
+    }
+
+    bool supportsDictionaries() const override
+    {
+        return true;
+    }
+
+    DictTestCase generateDictTestCase(
+            Compressor& compressor,
+            datagen::DataGen& gen,
+            size_t maxInputSize,
+            bool allowMalformedDict) const override
+    {
+        std::string history    = gen.randString("history", kMaxHistorySize);
+        ZL_DictID const dictID = generateDictID(gen);
+        // A malformed dict has arbitrary bytes instead of a valid envelope.
+        // The bytes are still used as the history to generate inputs.
+        auto const content = allowMalformedDict && gen.boolean("malformed_dict")
+                ? std::vector<uint8_t>(history.begin(), history.end())
+                : packLzDictContent(history);
+        auto fatBundle     = packFatBundle(dictID, content);
+
+        LocalParams params;
+        setRandomMatchFinderParams(params, gen);
+        ZL_NodeParameters const nodeParams{
+            .localParams = params.get(),
+            .dictID      = dictID,
+        };
+        NodeID const node = compressor.unwrap(ZL_Compressor_parameterizeNode(
+                compressor.get(), ZL_NODE_LZ, &nodeParams));
+
+        // Building the graph validates it, which requires the bundle.
+        compressor.unwrap(ZL_Compressor_loadDictBundle(
+                compressor.get(), fatBundle.data(), fatBundle.size()));
+        GraphID const graph = compressor.buildStaticGraph(
+                node,
+                { ZL_GRAPH_STORE,
+                  ZL_GRAPH_STORE,
+                  ZL_GRAPH_STORE,
+                  ZL_GRAPH_STORE });
+
+        DictTestCase testCase{
+            .graph            = graph,
+            .fatBundle        = std::move(fatBundle),
+            .inputs           = {},
+            .minFormatVersion = ZL_LZ_DICT_VERSION_MIN,
+        };
+        testCase.inputs.push_back(
+                SerialOpenZLInput::make(
+                        generateDictInput(gen, history, maxInputSize)));
+        return testCase;
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override

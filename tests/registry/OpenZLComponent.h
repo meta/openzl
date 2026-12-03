@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "openzl/cpp/Compressor.hpp"
@@ -209,6 +211,51 @@ class OpenZLComponent {
             GraphID graphID) const
     {
         return {};
+    }
+
+    /**
+     * @returns true if the component implements generateDictTestCase().
+     */
+    virtual bool supportsDictionaries() const
+    {
+        return false;
+    }
+
+    struct DictTestCase {
+        /// A graph that uses one or more dictionaries from @p fatBundle.
+        GraphID graph;
+        /// The fat bundle that contains every dictionary used by @p graph.
+        std::vector<uint8_t> fatBundle;
+        /// Inputs that MUST succeed compression with @p graph.
+        std::vector<std::unique_ptr<OpenZLInput>> inputs;
+        /// The minimum format version that supports @p graph.
+        int minFormatVersion;
+    };
+
+    /**
+     * Generates a graph that uses dictionaries, along with the dictionaries
+     * and inputs to test it with. Inputs should be able to take advantage of
+     * the dictionary, so that the dictionary is exercised in decompression.
+     *
+     * Only called for components where supportsDictionaries() is true.
+     *
+     * @param compressor The compressor that will own the returned graph.
+     * This method must load the fat bundle into @p compressor, so that the
+     * graph can be validated.
+     * @param maxInputSize Each input should be at most this large. This can be
+     * interpreted as a loose bound, rather than a strict limit if needed.
+     * @param allowMalformedDict If true, the dictionaries do not need to be
+     * well-formed, and compression is allowed to fail (including while loading
+     * the bundle into @p compressor, which may throw). If false, the
+     * dictionaries and inputs MUST be valid.
+     */
+    virtual DictTestCase generateDictTestCase(
+            Compressor& compressor,
+            datagen::DataGen& gen,
+            size_t maxInputSize,
+            bool allowMalformedDict) const
+    {
+        throw std::runtime_error("Dictionaries are not supported");
     }
 
     struct Benchmark {

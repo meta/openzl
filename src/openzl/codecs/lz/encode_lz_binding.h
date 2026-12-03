@@ -3,9 +3,11 @@
 #ifndef ZSTRONG_TRANSFORMS_LZ_ENCODE_LZ_BINDING_H
 #define ZSTRONG_TRANSFORMS_LZ_ENCODE_LZ_BINDING_H
 
+#include "openzl/codecs/lz/common_lz_dict.h"
 #include "openzl/codecs/lz/graph_lz.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_materializer.h"
 #include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
@@ -46,11 +48,13 @@ ZL_GraphID SI_fieldLzLiteralsChannelSelector(
         .name        = "!zl.field_lz",     \
     }
 
-#define EI_LZ(id)                    \
-    {                                \
-        .gd          = LZ_GRAPH(id), \
-        .transform_f = EI_lz,        \
-        .name        = "!zl.lz",     \
+#define EI_LZ(id)                                         \
+    {                                                     \
+        .gd                      = LZ_GRAPH(id),          \
+        .transform_f             = EI_lz,                 \
+        .name                    = "!zl.lz",              \
+        .dictMat.materializeFn   = ZL_Lz_materializeDict, \
+        .dictMat.dematerializeFn = ZL_NOOP_DEMATERIALIZE, \
     }
 
 ZL_END_C_DECLS

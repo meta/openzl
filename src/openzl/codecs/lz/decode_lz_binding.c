@@ -3,8 +3,11 @@
 #include "openzl/codecs/lz/decode_lz_binding.h"
 
 #include "openzl/codecs/lz/common_field_lz.h"
+#include "openzl/codecs/lz/common_lz_dict.h"
 #include "openzl/codecs/lz/decode_lz_kernel.h"
+#include "openzl/codecs/zl_lz.h"
 #include "openzl/common/assertion.h"
+#include "openzl/decompress/dictx.h"
 #include "openzl/shared/utils.h"
 #include "openzl/shared/varint.h"
 #include "openzl/zl_dtransform.h"
@@ -140,6 +143,15 @@ ZL_Report DI_lz(ZL_Decoder* dictx, const ZL_Input* ins[])
     ZL_Output* dst = ZL_Decoder_create1OutStream(dictx, dstSize, 1);
     ZL_ERR_IF_NULL(dst, allocation);
 
+    const ZL_LzDict* const dict =
+            (const ZL_LzDict*)ZL_Decoder_getMaterializedDict(dictx);
+    ZL_ERR_IF(
+            dict != NULL
+                    && DI_getFrameFormatVersion(dictx) < ZL_LZ_DICT_VERSION_MIN,
+            corruption,
+            "LZ dictionaries require format version >= %d",
+            ZL_LZ_DICT_VERSION_MIN);
+
     ZL_Lz_InSequences const src = {
         .literals               = (const uint8_t*)ZL_Input_ptr(literals),
         .numLiterals            = ZL_Input_numElts(literals),
@@ -150,6 +162,8 @@ ZL_Report DI_lz(ZL_Decoder* dictx, const ZL_Input* ins[])
         .matchLengths           = ZL_Input_ptr(matchLens),
         .matchLengthsEltWidth   = matchLensEltWidth,
         .numSequences           = numSequences,
+        .history                = dict == NULL ? NULL : dict->history,
+        .historySize            = dict == NULL ? 0 : dict->historySize,
     };
     ZL_LzError const err =
             ZL_Lz_decode((uint8_t*)ZL_Output_ptr(dst), (size_t)dstSize, &src);

@@ -368,6 +368,7 @@ static ZL_LzError ZL_Lz_decode_sequence(
             (ptrdiff_t)src->literalLengthsEltWidth;
     const void* const matchLengths       = src->matchLengths;
     ptrdiff_t const matchLengthsEltWidth = (ptrdiff_t)src->matchLengthsEltWidth;
+    ptrdiff_t const historySize          = (ptrdiff_t)src->historySize;
 
     assert((size_t)seq < src->numSequences);
     assert((size_t)*outPos <= dstSize);
@@ -401,15 +402,26 @@ static ZL_LzError ZL_Lz_decode_sequence(
     if (offset == 0) {
         return ZL_LzError_offsetZero;
     }
-    if (offset > *outPos || offset < 0) {
+    // Since both *outPos and offset > 0, cannot underflow
+    if (offset < 0 || offset - *outPos > historySize) {
         return ZL_LzError_offsetTooLarge;
     }
 
-    // Copy match (byte-by-byte to handle overlapping matches)
     if (matchLen < 0 || matchLen > (ptrdiff_t)dstSize - *outPos) {
         return ZL_LzError_matchLengthTooLarge;
     }
-    for (ptrdiff_t i = 0; i < matchLen; ++i) {
+    ptrdiff_t copied = 0;
+    if (offset > *outPos) {
+        // The match starts in the history, and may continue into dst.
+        const ptrdiff_t historyBack = offset - *outPos;
+        copied                      = ZL_MIN(matchLen, historyBack);
+        ZL_memcpy(
+                dst + *outPos,
+                src->history + historySize - historyBack,
+                (size_t)copied);
+    }
+    // Copy byte-by-byte to handle overlapping matches
+    for (ptrdiff_t i = copied; i < matchLen; ++i) {
         dst[*outPos + i] = dst[*outPos + i - offset];
     }
     *outPos += matchLen;
@@ -530,6 +542,7 @@ ZL_FORCE_INLINE ZL_LzError ZL_Lz_decode_fastLoop(
     ptrdiff_t seq            = state->seq;
     const ptrdiff_t seqLimit = (ptrdiff_t)numSeqs - ZL_Lz_kUnroll;
 
+    size_t historySize = state->src.historySize;
     do {
         assert(seq <= seqLimit);
         assert(litPos <= litLimit);
@@ -568,7 +581,18 @@ ZL_FORCE_INLINE ZL_LzError ZL_Lz_decode_fastLoop(
 
             const ptrdiff_t match = outMatch - offset;
             if (ZL_UNLIKELY(match < 0)) {
-                return ZL_LzError_offsetTooLarge;
+                // Matches may start in the history, but not before it. Without
+                // a dictionary the history is empty.
+                if (ZL_UNLIKELY(-match > (ptrdiff_t)historySize)) {
+                    return ZL_LzError_offsetTooLarge;
+                }
+                // ZL_Lz_decode_sequence copies matches from the history. This
+                // sequence hasn't been committed, so it is decoded from the
+                // start, re-copying its literals.
+                state->seq    = seq;
+                state->outPos = outPos;
+                state->litPos = litPos;
+                return ZL_LzError_ok;
             }
 
             // Copies the match using different strategies for the common case

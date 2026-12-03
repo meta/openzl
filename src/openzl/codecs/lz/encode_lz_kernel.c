@@ -262,6 +262,7 @@ ZL_FORCE_INLINE size_t storeSequence(
 ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* hashTableMem,
         const ZL_LzParameters* params,
@@ -277,6 +278,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
     assert(dst->sequencesCapacity >= ZL_Lz_maxNumSequences(srcSize));
     assert(dst->offsetWidth == sizeof(uint16_t)
            || dst->offsetWidth == sizeof(uint32_t));
+    assert(prefixSize + srcSize <= UINT32_MAX);
 
     const uint32_t windowLog    = params->windowLog;
     const uint32_t acceleration = params->acceleration;
@@ -289,10 +291,16 @@ ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
             ZL_MAX(ZL_LZ_LIT_OVER_LENGTH, ZL_LZ_MATCH_OVER_LENGTH);
 
     const uint8_t* const in = src;
-    const ptrdiff_t inEnd   = (ptrdiff_t)srcSize;
-    ptrdiff_t inLitStart    = 0;
-    ptrdiff_t inPos         = 1;
-    ptrdiff_t inLimit       = (ptrdiff_t)srcSize - kSrcOverLength;
+    const ptrdiff_t inEnd   = (ptrdiff_t)(prefixSize + srcSize);
+    ptrdiff_t inLitStart    = (ptrdiff_t)prefixSize;
+    ptrdiff_t inPos         = ZL_MAX(inLitStart, 1);
+    ptrdiff_t inLimit       = inEnd - kSrcOverLength;
+
+    if (inLitStart <= inLimit) {
+        for (ptrdiff_t pos = 0; pos < inLitStart; ++pos) {
+            ZS_FastTable_putT(&table, in + pos, (uint32_t)pos, kHashLen);
+        }
+    }
 
     // Cache output pointers locally to avoid reloading through dst
     uint8_t* lits             = dst->literals;
@@ -326,7 +334,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
             }
 
             ptrdiff_t ll = (inPos - inLitStart);
-            assert(inPos + ZL_LZ_LIT_OVER_LENGTH <= (ptrdiff_t)srcSize);
+            assert(inPos + ZL_LZ_LIT_OVER_LENGTH <= inEnd);
             seq = storeSequence(
                     lits,
                     litLens,
@@ -370,7 +378,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
     }
 
     // Handle trailing literals
-    const size_t lastLits = srcSize - (size_t)inLitStart;
+    const size_t lastLits = (size_t)(inEnd - inLitStart);
     memcpy(lits, in + inLitStart, lastLits);
     lits += lastLits;
 
@@ -381,16 +389,23 @@ ZL_FORCE_INLINE void ZL_Lz_encodeFastImpl(
     assert(dst->numSequences <= dst->sequencesCapacity);
 }
 
-#define ZL_LZ_ENCODE_DEFINITION(variant, kHashLen)                  \
-    ZL_FORCE_NOINLINE void ZL_Lz_encode##variant##kHashLen(         \
-            ZL_Lz_OutSequences* dst,                                \
-            const uint8_t* const src,                               \
-            size_t srcSize,                                         \
-            void* hashTableMem,                                     \
-            const ZL_LzParameters* params)                          \
-    {                                                               \
-        ZL_Lz_encode##variant##Impl(                                \
-                dst, src, srcSize, hashTableMem, params, kHashLen); \
+#define ZL_LZ_ENCODE_DEFINITION(variant, kHashLen)          \
+    ZL_FORCE_NOINLINE void ZL_Lz_encode##variant##kHashLen( \
+            ZL_Lz_OutSequences* dst,                        \
+            const uint8_t* const src,                       \
+            size_t prefixSize,                              \
+            size_t srcSize,                                 \
+            void* hashTableMem,                             \
+            const ZL_LzParameters* params)                  \
+    {                                                       \
+        ZL_Lz_encode##variant##Impl(                        \
+                dst,                                        \
+                src,                                        \
+                prefixSize,                                 \
+                srcSize,                                    \
+                hashTableMem,                               \
+                params,                                     \
+                kHashLen);                                  \
     }
 
 ZL_LZ_ENCODE_DEFINITION(Fast, 4)
@@ -401,19 +416,20 @@ ZL_LZ_ENCODE_DEFINITION(Fast, 7)
 static void ZL_Lz_encodeFast(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* hashTableMem,
         const ZL_LzParameters* params)
 {
     const uint32_t hashLen = params->hashLength;
     if (hashLen <= 4) {
-        ZL_Lz_encodeFast4(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeFast4(dst, src, prefixSize, srcSize, hashTableMem, params);
     } else if (hashLen == 5) {
-        ZL_Lz_encodeFast5(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeFast5(dst, src, prefixSize, srcSize, hashTableMem, params);
     } else if (hashLen == 6) {
-        ZL_Lz_encodeFast6(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeFast6(dst, src, prefixSize, srcSize, hashTableMem, params);
     } else {
-        ZL_Lz_encodeFast7(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeFast7(dst, src, prefixSize, srcSize, hashTableMem, params);
     }
 }
 
@@ -428,6 +444,7 @@ static void ZL_Lz_encodeFast(
 ZL_FORCE_INLINE void ZL_Lz_encodeDoubleFastImpl(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* hashTableMem,
         const ZL_LzParameters* params,
@@ -443,6 +460,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeDoubleFastImpl(
     assert(dst->sequencesCapacity >= ZL_Lz_maxNumSequences(srcSize));
     assert(dst->offsetWidth == sizeof(uint16_t)
            || dst->offsetWidth == sizeof(uint32_t));
+    assert(prefixSize + srcSize <= UINT32_MAX);
 
     const uint32_t windowLog    = params->windowLog;
     const uint32_t acceleration = params->acceleration;
@@ -463,10 +481,17 @@ ZL_FORCE_INLINE void ZL_Lz_encodeDoubleFastImpl(
             ZL_MAX(ZL_LZ_LIT_OVER_LENGTH, ZL_LZ_MATCH_OVER_LENGTH);
 
     const uint8_t* const in = src;
-    const ptrdiff_t inEnd   = (ptrdiff_t)srcSize;
-    ptrdiff_t inLitStart    = 0;
-    ptrdiff_t inPos         = 1;
-    ptrdiff_t inLimit       = (ptrdiff_t)srcSize - kSrcOverLength;
+    const ptrdiff_t inEnd   = (ptrdiff_t)(prefixSize + srcSize);
+    ptrdiff_t inLitStart    = (ptrdiff_t)prefixSize;
+    ptrdiff_t inPos         = ZL_MAX(inLitStart, 1);
+    ptrdiff_t inLimit       = inEnd - kSrcOverLength;
+
+    if (inPos <= inLimit) {
+        for (ptrdiff_t pos = 0; pos < inLitStart; ++pos) {
+            ZS_FastTable_putT(&tableL, in + pos, (uint32_t)pos, 8);
+            ZS_FastTable_putT(&tableS, in + pos, (uint32_t)pos, kHashLen);
+        }
+    }
 
     // Cache output pointers locally to avoid reloading through dst
     uint8_t* lits             = dst->literals;
@@ -558,7 +583,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeDoubleFastImpl(
         }
 
         ptrdiff_t ll = (inPos - inLitStart);
-        assert(inPos + ZL_LZ_LIT_OVER_LENGTH <= (ptrdiff_t)srcSize);
+        assert(inPos + ZL_LZ_LIT_OVER_LENGTH <= inEnd);
         seq = storeSequence(
                 lits,
                 litLens,
@@ -590,7 +615,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeDoubleFastImpl(
     }
 
     // Handle trailing literals
-    const size_t lastLits = srcSize - (size_t)inLitStart;
+    const size_t lastLits = (size_t)(inEnd - inLitStart);
     memcpy(lits, in + inLitStart, lastLits);
     lits += lastLits;
 
@@ -609,19 +634,24 @@ ZL_LZ_ENCODE_DEFINITION(DoubleFast, 7)
 static void ZL_Lz_encodeDoubleFast(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* hashTableMem,
         const ZL_LzParameters* params)
 {
     const uint32_t hashLen = params->hashLength;
     if (hashLen <= 4) {
-        ZL_Lz_encodeDoubleFast4(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeDoubleFast4(
+                dst, src, prefixSize, srcSize, hashTableMem, params);
     } else if (hashLen == 5) {
-        ZL_Lz_encodeDoubleFast5(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeDoubleFast5(
+                dst, src, prefixSize, srcSize, hashTableMem, params);
     } else if (hashLen == 6) {
-        ZL_Lz_encodeDoubleFast6(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeDoubleFast6(
+                dst, src, prefixSize, srcSize, hashTableMem, params);
     } else {
-        ZL_Lz_encodeDoubleFast7(dst, src, srcSize, hashTableMem, params);
+        ZL_Lz_encodeDoubleFast7(
+                dst, src, prefixSize, srcSize, hashTableMem, params);
     }
 }
 
@@ -669,6 +699,7 @@ ZL_FORCE_INLINE ZS_RowTable_Match rowSearch(
 ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* hashTableMem,
         const ZL_LzParameters* params,
@@ -685,6 +716,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
     assert(dst->sequencesCapacity >= ZL_Lz_maxNumSequences(srcSize));
     assert(dst->offsetWidth == sizeof(uint16_t)
            || dst->offsetWidth == sizeof(uint32_t));
+    assert(prefixSize + srcSize <= UINT32_MAX);
 
     const uint32_t windowLog    = params->windowLog;
     const uint32_t acceleration = ZL_MAX(params->acceleration, 1);
@@ -697,13 +729,13 @@ ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
             ZL_MAX(ZL_LZ_LIT_OVER_LENGTH, ZL_LZ_MATCH_OVER_LENGTH);
 
     const uint8_t* const in = src;
-    const ptrdiff_t inEnd   = (ptrdiff_t)srcSize;
-    const ptrdiff_t inLimit = (ptrdiff_t)srcSize - kSrcOverLength;
+    const ptrdiff_t inEnd   = (ptrdiff_t)(prefixSize + srcSize);
+    const ptrdiff_t inLimit = inEnd - kSrcOverLength;
 
     // Position 0 is indistinguishable from an empty table entry, so never
-    // insert it.
-    ptrdiff_t inLitStart = 0;
-    ptrdiff_t inPos      = 1;
+    // insert it. The first search fills in the prefix positions.
+    ptrdiff_t inLitStart = (ptrdiff_t)prefixSize;
+    ptrdiff_t inPos      = ZL_MAX(inLitStart, 1);
     table.nextToFill     = 1;
 
     // Cache output pointers locally to avoid reloading through dst
@@ -774,7 +806,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
         }
 
         const ptrdiff_t ll = start - inLitStart;
-        assert(inLitStart + ZL_LZ_LIT_OVER_LENGTH <= (ptrdiff_t)srcSize);
+        assert(inLitStart + ZL_LZ_LIT_OVER_LENGTH <= inEnd);
         seq = storeSequence(
                 lits,
                 litLens,
@@ -794,7 +826,7 @@ ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
     }
 
     // Handle trailing literals
-    const size_t lastLits = srcSize - (size_t)inLitStart;
+    const size_t lastLits = (size_t)(inEnd - inLitStart);
     memcpy(lits, in + inLitStart, lastLits);
     lits += lastLits;
 
@@ -805,71 +837,91 @@ ZL_FORCE_INLINE void ZL_Lz_encodeLazyImpl(
     assert(dst->numSequences <= dst->sequencesCapacity);
 }
 
-#define ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, kHashLen)             \
-    ZL_FORCE_NOINLINE void ZL_Lz_encode##variant##kHashLen(                 \
-            ZL_Lz_OutSequences* dst,                                        \
-            const uint8_t* const src,                                       \
-            size_t srcSize,                                                 \
-            void* hashTableMem,                                             \
-            const ZL_LzParameters* params)                                  \
-    {                                                                       \
-        ZL_Lz_encodeLazyImpl(                                               \
-                dst, src, srcSize, hashTableMem, params, kHashLen, kDepth); \
+#define ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, kHashLen) \
+    ZL_FORCE_NOINLINE void ZL_Lz_encode##variant##kHashLen(     \
+            ZL_Lz_OutSequences* dst,                            \
+            const uint8_t* const src,                           \
+            size_t prefixSize,                                  \
+            size_t srcSize,                                     \
+            void* hashTableMem,                                 \
+            const ZL_LzParameters* params)                      \
+    {                                                           \
+        ZL_Lz_encodeLazyImpl(                                   \
+                dst,                                            \
+                src,                                            \
+                prefixSize,                                     \
+                srcSize,                                        \
+                hashTableMem,                                   \
+                params,                                         \
+                kHashLen,                                       \
+                kDepth);                                        \
     }
 
-#define ZL_LZ_ENCODE_LAZY_DISPATCH(variant, kDepth)                            \
-    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 4)                           \
-    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 5)                           \
-    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 6)                           \
-    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 7)                           \
-                                                                               \
-    static void ZL_Lz_encode##variant(                                         \
-            ZL_Lz_OutSequences* dst,                                           \
-            const uint8_t* const src,                                          \
-            size_t srcSize,                                                    \
-            void* hashTableMem,                                                \
-            const ZL_LzParameters* params)                                     \
-    {                                                                          \
-        const uint32_t hashLen = params->hashLength;                           \
-        if (hashLen <= 4) {                                                    \
-            ZL_Lz_encode##variant##4(dst, src, srcSize, hashTableMem, params); \
-        } else if (hashLen == 5) {                                             \
-            ZL_Lz_encode##variant##5(dst, src, srcSize, hashTableMem, params); \
-        } else if (hashLen == 6) {                                             \
-            ZL_Lz_encode##variant##6(dst, src, srcSize, hashTableMem, params); \
-        } else {                                                               \
-            ZL_Lz_encode##variant##7(dst, src, srcSize, hashTableMem, params); \
-        }                                                                      \
+#define ZL_LZ_ENCODE_LAZY_DISPATCH(variant, kDepth)                       \
+    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 4)                      \
+    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 5)                      \
+    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 6)                      \
+    ZL_LZ_ENCODE_LAZY_DEFINITION(variant, kDepth, 7)                      \
+                                                                          \
+    static void ZL_Lz_encode##variant(                                    \
+            ZL_Lz_OutSequences* dst,                                      \
+            const uint8_t* const src,                                     \
+            size_t prefixSize,                                            \
+            size_t srcSize,                                               \
+            void* hashTableMem,                                           \
+            const ZL_LzParameters* params)                                \
+    {                                                                     \
+        const uint32_t hashLen = params->hashLength;                      \
+        if (hashLen <= 4) {                                               \
+            ZL_Lz_encode##variant##4(                                     \
+                    dst, src, prefixSize, srcSize, hashTableMem, params); \
+        } else if (hashLen == 5) {                                        \
+            ZL_Lz_encode##variant##5(                                     \
+                    dst, src, prefixSize, srcSize, hashTableMem, params); \
+        } else if (hashLen == 6) {                                        \
+            ZL_Lz_encode##variant##6(                                     \
+                    dst, src, prefixSize, srcSize, hashTableMem, params); \
+        } else {                                                          \
+            ZL_Lz_encode##variant##7(                                     \
+                    dst, src, prefixSize, srcSize, hashTableMem, params); \
+        }                                                                 \
     }
 
 ZL_LZ_ENCODE_LAZY_DISPATCH(Greedy, 0)
 ZL_LZ_ENCODE_LAZY_DISPATCH(Lazy, 1)
 ZL_LZ_ENCODE_LAZY_DISPATCH(Lazy2, 2)
 
+size_t ZL_Lz_maxPrefixSize(const ZL_LzParameters* params, size_t offsetWidth)
+{
+    return (size_t)getMaxOffset(offsetWidth, params->windowLog) - 1;
+}
+
 void ZL_Lz_encode(
         ZL_Lz_OutSequences* dst,
         const uint8_t* const src,
+        size_t prefixSize,
         size_t srcSize,
         void* scratch,
         const ZL_LzParameters* params)
 {
     switch (params->strategy) {
         case ZL_LzStrategy_greedy:
-            ZL_Lz_encodeGreedy(dst, src, srcSize, scratch, params);
+            ZL_Lz_encodeGreedy(dst, src, prefixSize, srcSize, scratch, params);
             break;
         case ZL_LzStrategy_lazy:
-            ZL_Lz_encodeLazy(dst, src, srcSize, scratch, params);
+            ZL_Lz_encodeLazy(dst, src, prefixSize, srcSize, scratch, params);
             break;
         case ZL_LzStrategy_lazy2:
-            ZL_Lz_encodeLazy2(dst, src, srcSize, scratch, params);
+            ZL_Lz_encodeLazy2(dst, src, prefixSize, srcSize, scratch, params);
             break;
         case ZL_LzStrategy_doubleFast:
-            ZL_Lz_encodeDoubleFast(dst, src, srcSize, scratch, params);
+            ZL_Lz_encodeDoubleFast(
+                    dst, src, prefixSize, srcSize, scratch, params);
             break;
         case ZL_LzStrategy_fast:
         default:
             assert(params->strategy == ZL_LzStrategy_fast);
-            ZL_Lz_encodeFast(dst, src, srcSize, scratch, params);
+            ZL_Lz_encodeFast(dst, src, prefixSize, srcSize, scratch, params);
             break;
     }
 }
