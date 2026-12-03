@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -16,6 +17,7 @@
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "openzl/common/errors_internal.h"
+#include "openzl/common/opaque.h"
 #include "openzl/common/operation_context.h"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/poly/Span.hpp"
@@ -429,6 +431,28 @@ void DCtxPool::giveBack(poly::span<PreparedGPUChunk> chunks)
     }
 }
 
+ZL_Report PerCallDeviceMemoryProvider::acquire(
+        const Stream& stream,
+        size_t size,
+        size_t alignment,
+        std::byte*& block_d)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    void* allocated_d = nullptr;
+    ZL_ERR_IF_ERR(stream.allocate(size, alignment, allocated_d));
+    block_d = static_cast<std::byte*>(allocated_d);
+    return ZL_returnSuccess();
+}
+
+void PerCallDeviceMemoryProvider::release(
+        const Stream& stream,
+        std::byte* block_d) noexcept
+{
+    if (block_d != nullptr) {
+        stream.deallocate(block_d);
+    }
+}
+
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
         const ParsedFrames& frames,
         DCtxPool& pool)
@@ -467,38 +491,6 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk)
 }
 
 namespace {
-
-/// Frees each device allocation in the order of the stream, after the work
-/// enqueued on it so far, including on an error path.
-class StreamOrderedAllocations {
-   public:
-    explicit StreamOrderedAllocations(const Stream& stream) : stream_(stream) {}
-    StreamOrderedAllocations(const StreamOrderedAllocations&) = delete;
-    StreamOrderedAllocations& operator=(const StreamOrderedAllocations&) =
-            delete;
-    StreamOrderedAllocations(StreamOrderedAllocations&&)            = delete;
-    StreamOrderedAllocations& operator=(StreamOrderedAllocations&&) = delete;
-    ~StreamOrderedAllocations()
-    {
-        for (void* const ptr_d : ptrs_d_) {
-            stream_.deallocate(ptr_d);
-        }
-    }
-
-    ZL_Report allocate(size_t size, size_t alignment, void*& ptr_d)
-    {
-        ptrs_d_.reserve(ptrs_d_.size() + 1);
-        ZL_Report const result = stream_.allocate(size, alignment, ptr_d);
-        if (!ZL_isError(result)) {
-            ptrs_d_.push_back(ptr_d);
-        }
-        return result;
-    }
-
-   private:
-    const Stream& stream_;
-    std::vector<void*> ptrs_d_;
-};
 
 /**
  * The plan for decompressing one @c ParsedFrames. It holds no device
@@ -626,9 +618,35 @@ ZL_Report placeFramesOnDevice(
 }
 
 /**
+ * Calls @c DeviceMemoryProvider::release when it goes out of scope, so every
+ * return after @c DeviceMemoryProvider::acquire releases the block.
+ */
+class ReleaseOnExit {
+   public:
+    ReleaseOnExit(
+            DeviceMemoryProvider& provider,
+            const Stream& stream,
+            std::byte* block_d) noexcept
+            : provider_{ provider }, stream_{ stream }, block_d_{ block_d }
+    {
+    }
+    ReleaseOnExit(const ReleaseOnExit&)            = delete;
+    ReleaseOnExit& operator=(const ReleaseOnExit&) = delete;
+    ~ReleaseOnExit()
+    {
+        provider_.release(stream_, block_d_);
+    }
+
+   private:
+    DeviceMemoryProvider& provider_;
+    const Stream& stream_;
+    std::byte* block_d_;
+};
+
+/**
  * Places @p frames on the device, then launches @p plan so that frame i decodes
- * into @c dsts_d[i]. The workspace and then the uploads take one block that it
- * allocates in the order of @p stream.
+ * into @c dsts_d[i]. The workspace and then the uploads take one block from
+ * @p deviceMemory.
  *
  * @param dstSizes Receives the decompressed size of each frame on success, and
  * 0 for a frame without chunks, or is empty.
@@ -638,7 +656,8 @@ ZL_Report launchDecompress(
         const ParsedFrames& frames,
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
-        poly::span<size_t> dstSizes)
+        poly::span<size_t> dstSizes,
+        DeviceMemoryProvider& deviceMemory)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const PlannedDecode& decode = plan.decode;
@@ -648,15 +667,10 @@ ZL_Report launchDecompress(
     ZL_ERR_IF(
             ZL_overflowAddST(workspaceSize, uploadSize, &blockSize),
             integerOverflow);
-    // Declared before the decode, so the free follows it on the stream.
-    StreamOrderedAllocations allocations{ stream };
     std::byte* block_d = nullptr;
-    if (blockSize != 0) {
-        void* allocated_d = nullptr;
-        ZL_ERR_IF_ERR(allocations.allocate(
-                blockSize, workspaceAlignmentOf(decode.layout), allocated_d));
-        block_d = static_cast<std::byte*>(allocated_d);
-    }
+    ZL_ERR_IF_ERR(deviceMemory.acquire(
+            stream, blockSize, workspaceAlignmentOf(decode.layout), block_d));
+    const ReleaseOnExit releaseBlock{ deviceMemory, stream, block_d };
     std::vector<const std::byte*> frames_d;
     ZL_ERR_IF_ERR(placeFramesOnDevice(
             stream, frames, block_d + workspaceSize, frames_d));
@@ -694,7 +708,8 @@ ZL_Report decompressChunks(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
         const ParsedFrames& frames,
-        DCtxPool& pool)
+        DCtxPool& pool,
+        DeviceMemoryProvider& deviceMemory)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const size_t numFrames = frames.frames.size();
@@ -711,8 +726,8 @@ ZL_Report decompressChunks(
     // a corrupt frame must fail in planning, before any upload starts.
     Result<DecompressPlan> plan = planDecompress(stream.device(), frames, pool);
     ZL_ERR_IF_ERR(plan.report());
-    const ZL_Report launched =
-            launchDecompress(stream, frames, plan.value(), dsts_d, dstSizes);
+    const ZL_Report launched = launchDecompress(
+            stream, frames, plan.value(), dsts_d, dstSizes, deviceMemory);
     // The launched decode reads no host state of the plan.
     pool.giveBack(plan.value().chunks);
     return launched;
@@ -904,6 +919,14 @@ ZL_Report parseFrames(
     return ZL_returnSuccess();
 }
 
+DeviceMemoryProvider& DCtx::deviceMemory()
+{
+    if (memory_ == nullptr) {
+        return perCallMemory_;
+    }
+    return *memory_;
+}
+
 ZL_Report DCtx::decompress(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
@@ -916,14 +939,136 @@ ZL_Report DCtx::decompress(
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
     ParsedFrames parsed;
     ZL_ERR_IF_ERR(parseFrames(*gpuStream, frames, parsed));
-    return decompressChunks(*gpuStream, dsts_d, dstSizes, parsed, dctxPool_);
+    return decompressChunks(
+            *gpuStream, dsts_d, dstSizes, parsed, dctxPool_, deviceMemory());
 }
+
+namespace {
+
+/// A @c DeviceMemoryProvider that calls the functions of a C caller, and owns
+/// the opaque pointer of their description.
+class CallbackDeviceMemoryProvider final : public DeviceMemoryProvider {
+   public:
+    explicit CallbackDeviceMemoryProvider(
+            const ZL_GPU_MemoryProviderDesc& desc) noexcept
+            : desc_{ desc }
+    {
+    }
+    CallbackDeviceMemoryProvider(const CallbackDeviceMemoryProvider&) = delete;
+    CallbackDeviceMemoryProvider& operator=(
+            const CallbackDeviceMemoryProvider&) = delete;
+
+    ~CallbackDeviceMemoryProvider() override
+    {
+        ZL_OpaquePtr_free(desc_.opaque);
+    }
+
+    ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR_IF(
+                alignment == 0 || (alignment & (alignment - 1)) != 0,
+                parameter_invalid,
+                "The alignment %zu is not a power of two",
+                alignment);
+        if (size == 0) {
+            block_d = nullptr;
+            return ZL_returnSuccess();
+        }
+        void* const allocated_d = desc_.allocate(
+                desc_.opaque.ptr,
+                ZL_GPU_MemoryKind_device,
+                size,
+                alignment,
+                stream.native());
+        ZL_ERR_IF_NULL(
+                allocated_d,
+                allocation,
+                "The caller's memory provider returned no memory");
+        if ((reinterpret_cast<uintptr_t>(allocated_d) & (alignment - 1)) != 0) {
+            desc_.release(
+                    desc_.opaque.ptr,
+                    ZL_GPU_MemoryKind_device,
+                    allocated_d,
+                    stream.native());
+            ZL_ERR(allocation,
+                   "The caller's memory provider returned an address that is "
+                   "not aligned to %zu",
+                   alignment);
+        }
+        block_d = static_cast<std::byte*>(allocated_d);
+        return ZL_returnSuccess();
+    }
+
+    void release(const Stream& stream, std::byte* block_d) noexcept override
+    {
+        if (block_d != nullptr) {
+            desc_.release(
+                    desc_.opaque.ptr,
+                    ZL_GPU_MemoryKind_device,
+                    block_d,
+                    stream.native());
+        }
+    }
+
+   private:
+    ZL_GPU_MemoryProviderDesc desc_;
+};
+
+/// A new C provider that owns a new @c Provider, or NULL if an allocation
+/// fails.
+template <typename Provider, typename... Args>
+ZL_GPU_MemoryProvider* newMemoryProvider(const Args&... args) noexcept
+{
+    std::unique_ptr<openzl::gpu::DeviceMemoryProvider> provider{ new (
+            std::nothrow) Provider{ args... } };
+    if (provider == nullptr) {
+        return nullptr;
+    }
+    return new (std::nothrow) ZL_GPU_MemoryProvider_s{ std::move(provider) };
+}
+
+} // namespace
 
 } // namespace openzl::gpu
 
 extern "C" void ZL_GPU_Device_free(ZL_GPU_Device* device)
 {
     delete device;
+}
+
+extern "C" ZL_GPU_MemoryProvider* ZL_GPU_MemoryProvider_create(
+        const ZL_GPU_MemoryProviderDesc* desc)
+{
+    if (desc == nullptr) {
+        return nullptr;
+    }
+    if (desc->allocate == nullptr || desc->release == nullptr) {
+        ZL_OpaquePtr_free(desc->opaque);
+        return nullptr;
+    }
+    std::unique_ptr<openzl::gpu::DeviceMemoryProvider> provider{ new (
+            std::nothrow) openzl::gpu::CallbackDeviceMemoryProvider{ *desc } };
+    if (provider == nullptr) {
+        ZL_OpaquePtr_free(desc->opaque);
+        return nullptr;
+    }
+    return new (std::nothrow) ZL_GPU_MemoryProvider_s{ std::move(provider) };
+}
+
+extern "C" ZL_GPU_MemoryProvider* ZL_GPU_MemoryProvider_createPerCall(void)
+{
+    return openzl::gpu::newMemoryProvider<
+            openzl::gpu::PerCallDeviceMemoryProvider>();
+}
+
+extern "C" void ZL_GPU_MemoryProvider_free(ZL_GPU_MemoryProvider* provider)
+{
+    delete provider;
 }
 
 extern "C" ZL_GPU_DCtx* ZL_GPU_DCtx_create(void)
@@ -939,6 +1084,14 @@ extern "C" void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx)
 extern "C" void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device)
 {
     dctx->dctx.refDevice(*device->device);
+}
+
+extern "C" void ZL_GPU_DCtx_refMemoryProvider(
+        ZL_GPU_DCtx* dctx,
+        ZL_GPU_MemoryProvider* memory)
+{
+    dctx->dctx.refMemoryProvider(
+            memory == nullptr ? nullptr : memory->provider.get());
 }
 
 extern "C" ZL_Report ZL_GPU_DCtx_decompress(

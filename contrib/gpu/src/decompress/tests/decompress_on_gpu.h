@@ -22,9 +22,11 @@ std::string decompressOnGpu(
         size_t dstCapacity,
         ZL_ErrorCode& code);
 
-/// As decompressOnGpu, but decodes with ZL_GPU_DCtx_decompress and @p dctx.
+/// As decompressOnGpu, but decodes with ZL_GPU_DCtx_decompress, @p dctx, and
+/// @p stream.
 std::string decompressOnGpuWithDCtx(
         ZL_GPU_DCtx* dctx,
+        void* stream,
         const std::string& frame,
         size_t dstCapacity,
         ZL_ErrorCode& code);
