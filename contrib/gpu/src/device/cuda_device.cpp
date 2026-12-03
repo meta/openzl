@@ -266,6 +266,13 @@ class CudaDevice final : public Device {
     ZL_Report doCheckStream(void* native) override
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        // A context knows its stream by the handle, and these handles name a
+        // different stream on each GPU or thread.
+        ZL_ERR_IF(
+                native == nullptr || native == cudaStreamLegacy
+                        || native == cudaStreamPerThread,
+                parameter_invalid,
+                "Pass a stream that the caller created, not a default stream");
         int streamDevice         = 0;
         int currentDevice        = 0;
         cudaError_t const result = cudaStreamGetDevice(
@@ -306,9 +313,10 @@ class CudaDevice final : public Device {
                 copies, static_cast<cudaStream_t>(native));
     }
 
-    ZL_Report doDecodeBatch(
+    ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* native) override
@@ -316,8 +324,13 @@ class CudaDevice final : public Device {
         // Clears only an error that the batch set. An error that the caller
         // left pending before the call stays for the caller.
         cudaError_t const pending = cudaPeekAtLastError();
-        ZL_Report const result    = Device::doDecodeBatch(
-                kernel, runs, scratch_d, scratchBytes, native);
+        ZL_Report const result    = Device::doLaunchBatch(
+                kernel,
+                choices,
+                descriptors_h,
+                scratch_d,
+                scratchBytes,
+                native);
         if (cudaPeekAtLastError() != pending) {
             clearLastError();
         }

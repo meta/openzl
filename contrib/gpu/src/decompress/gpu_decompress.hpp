@@ -4,8 +4,10 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "contrib/gpu/src/common/executor.hpp"
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/device/device.hpp"
@@ -102,10 +104,10 @@ struct PreparedGPUChunk {
 
 /**
  * Core decompression contexts (@c openzl::DCtx, not the GPU context
- * @c gpu::DCtx) that planning reuses from one decompression to the next. A
- * new context allocates and touches fresh memory, which costs more than
- * planning a small chunk. Core clears a context's chunk state at the start of
- * each chunk, so a context can serve any chunk of any frame.
+ * @c gpu::DCtx) that parsing and planning reuse from one decompression to the
+ * next. A new context allocates and touches fresh memory, which costs more
+ * than planning a small chunk. Core clears a context's chunk state at the
+ * start of each chunk, so a context can serve any chunk of any frame.
  *
  * The pool keeps every context that it takes back, so it holds as many
  * contexts as the largest batch so far.
@@ -120,6 +122,9 @@ class DCtxPool {
     /// after this call.
     void giveBack(poly::span<PreparedGPUChunk> chunks);
 
+    /// Takes back @p dctxs, which must not be used after this call.
+    void giveBack(poly::span<openzl::DCtx> dctxs);
+
     /// The number of contexts that the pool holds.
     size_t size() const noexcept
     {
@@ -131,6 +136,127 @@ class DCtxPool {
 };
 
 /**
+ * Gives a decompression its device memory. The decompression asks once, on
+ * the calling thread, after planning, and releases the memory after it
+ * enqueues the last work that uses it.
+ */
+class DeviceMemoryProvider {
+   public:
+    virtual ~DeviceMemoryProvider() = default;
+
+    /**
+     * Sets @p block_d to @p size bytes of device memory, aligned to
+     * @p alignment, for work that the caller then enqueues on @p stream.
+     *
+     * @returns Success, or an error such as @c allocation.
+     */
+    virtual ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) = 0;
+
+    /**
+     * Tells the provider that the caller enqueued the last work that uses
+     * @p block_d on @p stream. This is not a free: the provider keeps the
+     * memory valid until that work completes.
+     */
+    virtual void release(const Stream& stream, std::byte* block_d) noexcept = 0;
+};
+
+/**
+ * The default @c DeviceMemoryProvider: one block of device memory that a GPU
+ * decompression context keeps from one call to the next. Threads that each
+ * allocate stream-ordered memory on every call wait on a lock in the CUDA
+ * runtime.
+ *
+ * The block belongs to the stream that allocated it. An @c acquire on the
+ * same stream reuses the block without waiting, because the stream runs the
+ * new work after the old. Two streams are the same when they have the same
+ * device and native handle. On the CUDA device, @c Device::wrapStream rejects
+ * handles, such as NULL, that name a different stream on each GPU or thread.
+ * An @c acquire on another stream frees the block in the order of the old
+ * stream, so the old stream must stay valid until then, or until @c reset.
+ *
+ * On one stream, the block grows to the largest size and alignment that a call
+ * needed so far, so calls that alternate between needs reuse it. It does not
+ * shrink until @c reset.
+ */
+class DeviceMemoryBlock final : public DeviceMemoryProvider {
+   public:
+    DeviceMemoryBlock()                                    = default;
+    DeviceMemoryBlock(const DeviceMemoryBlock&)            = delete;
+    DeviceMemoryBlock& operator=(const DeviceMemoryBlock&) = delete;
+    DeviceMemoryBlock(DeviceMemoryBlock&& other) noexcept;
+    DeviceMemoryBlock& operator=(DeviceMemoryBlock&& other) noexcept;
+    ~DeviceMemoryBlock() override;
+
+    /**
+     * The block stays valid for work on @p stream until the next @c acquire or
+     * @c reset.
+     *
+     * @returns Success, or the error of @c Stream::allocate, after which this
+     * object holds no block.
+     */
+    ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override;
+
+    /// Keeps the block for the next call.
+    void release(const Stream&, std::byte*) noexcept override {}
+
+    /// Frees the block in the order of the stream that allocated it.
+    void reset() noexcept;
+
+   private:
+    /// The stream that allocated the block, set only while there is a block.
+    std::optional<Stream> stream_;
+    std::byte* block_d_ = nullptr;
+    size_t size_        = 0;
+    size_t alignment_   = 1;
+};
+
+/**
+ * Consecutive whole frames of a batch and their chunks. One task prepares them
+ * and plans their decode, in order. The tasks of a batch run at the same time
+ * on an executor.
+ */
+struct PlanningTask {
+    size_t firstFrame = 0;
+    size_t numFrames  = 0;
+    size_t firstChunk = 0;
+    size_t numChunks  = 0;
+
+    bool operator==(const PlanningTask& other) const
+    {
+        return firstFrame == other.firstFrame && numFrames == other.numFrames
+                && firstChunk == other.firstChunk
+                && numChunks == other.numChunks;
+    }
+};
+
+/**
+ * The most chunks that a planning task takes, unless one frame has more. In a
+ * benchmark with 16 threads, tasks of 64 to 128 one-chunk frames planned
+ * fastest: smaller tasks pay more fixed costs per chunk, and larger tasks lose
+ * the CPU cache and leave too few tasks to balance across threads.
+ */
+inline constexpr size_t kChunksPerPlanningTask = 64;
+
+/**
+ * Splits @p frames into planning tasks, in frame order. A task takes whole
+ * frames while it holds at most @c kChunksPerPlanningTask chunks, so a frame
+ * with more chunks is a task of its own. The tasks do not depend on the
+ * executor, so neither do the plans.
+ *
+ * @returns The tasks, or @c parameter_invalid if the chunks do not come in
+ * increasing frame index or if a chunk names no frame.
+ */
+Result<std::vector<PlanningTask>> planningTasksOf(const ParsedFrames& frames);
+
+/**
  * Reads the frame, formal chunk, and transform headers from the host ranges of
  * @p frames, and prepares one DCTX per chunk. Also reads the first and last
  * bytes of each stored stream that a codec planner reads, such as zstd's frame
@@ -140,16 +266,20 @@ class DCtxPool {
  * streams point into that range. The plan records them as offsets.
  *
  * @param pool Gives the DCTX of each chunk, and takes them back on an error.
+ * @param executor Prepares the planning tasks of @p frames at the same time
+ * when it is parallel. The result and the error do not depend on it.
  * @returns One prepared chunk per entry of @c frames.chunks, in the same
- * order, or an error. @c parameter_invalid if a frame has no host range, if a
- * host range has no address or is out of order or outside its frame, if a
- * header or chunk is outside its frame, or if no single host range holds a
- * chunk. @c corruption if no host range holds bytes that planning reads.
+ * order, or the error of the first task that fails. @c parameter_invalid if a
+ * frame has no host range, if a host range has no address or is out of order or
+ * outside its frame, if a header or chunk is outside its frame, or if no single
+ * host range holds a chunk. @c corruption if no host range holds bytes that
+ * planning reads.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(
         const ParsedFrames& frames,
-        DCtxPool& pool);
+        DCtxPool& pool,
+        const Executor& executor = Executor{});
 
 /// The planner's view of @p chunk, valid while @p chunk is alive and unchanged.
 PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
@@ -182,13 +312,27 @@ ZL_Report parseFrames(
         ParsedFrames& parsed);
 
 /**
- * Decompresses the chunks of every frame of @p frames on @p stream with one
- * plan. Frame i decodes into @c dsts_d[i].
+ * Same as the form without a pool, with core contexts from @p pool. Parses
+ * the frames at the same time when @p executor is parallel, with one context
+ * for each task. The result and the error do not depend on @p executor: the
+ * error is the error of the first frame that does not parse.
+ */
+ZL_Report parseFrames(
+        const Stream& stream,
+        poly::span<const ZL_GPU_Frame> frames,
+        ParsedFrames& parsed,
+        DCtxPool& pool,
+        const Executor& executor = Executor{});
+
+/**
+ * Decompresses the chunks of every frame of @p frames on @p stream. Frame i
+ * decodes into @c dsts_d[i].
  *
- * It plans first, from host memory only, with the DCTX of each chunk from
- * @p pool. It then allocates one block in the order of @p stream for the
- * workspace and for the frames without a device copy, copies those frames to
- * the block, and launches the decode. The contexts go back to @p pool, also
+ * It plans first, from host memory only, with one plan for each planning task
+ * (see @c planningTasksOf) and the DCTX of each chunk from @p pool. It then
+ * takes one block from @p deviceMemory for the workspaces and for the frames
+ * without a device copy, copies those frames to the block, and launches the
+ * decode of each task, in task order. The contexts go back to @p pool, also
  * after an error.
  *
  * @param dsts_d One device buffer per frame.
@@ -196,6 +340,9 @@ ZL_Report parseFrames(
  * is empty.
  * @param frames Every copy of every frame must stay valid and unchanged until
  * the enqueued work has completed on @p stream, also after an error.
+ * @param executor Prepares and plans the planning tasks at the same time when
+ * it is parallel. The result and the error do not depend on it: the error is
+ * the error of the first task that fails.
  * @returns The decompressed size of every frame together on success, or an
  * error. An empty batch, or @p dsts_d or a non-empty @p dstSizes of another
  * length than the number of frames, returns @c parameter_invalid. A frame with
@@ -208,7 +355,9 @@ ZL_Report decompressChunks(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
         const ParsedFrames& frames,
-        DCtxPool& pool);
+        DCtxPool& pool,
+        DeviceMemoryProvider& deviceMemory,
+        const Executor& executor = Executor{});
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
@@ -216,7 +365,7 @@ ZL_Report decompressChunks(
  * The context decodes on the device that the caller attaches. Unlike
  * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
  * allocation failure still throws, as @c decompress documents. It keeps core
- * contexts from one call to the next.
+ * contexts and device memory from one call to the next.
  *
  * Several contexts can reference one device at the same time on different
  * threads. Do not call one context from two threads at the same time.
@@ -230,10 +379,24 @@ class DCtx {
     DCtx& operator=(DCtx&&)      = default;
     ~DCtx()                      = default;
 
-    /// The device is referenced, not owned. It must outlive this context.
+    /**
+     * The device is referenced, not owned. It must outlive this context. This
+     * context frees its device memory through the device, so destroy this
+     * context before the device. Another device than the current one first
+     * frees the device memory that this context keeps.
+     */
     void refDevice(Device& device)
     {
+        if (&device != device_) {
+            deviceMemory_.reset();
+        }
         device_ = &device;
+    }
+
+    /// Same as @c ZL_GPU_DCtx_refExecutor.
+    void refExecutor(const ZL_GPU_Executor* executor)
+    {
+        executor_ = Executor{ executor };
     }
 
     /**
@@ -252,7 +415,9 @@ class DCtx {
 
    private:
     Device* device_ = nullptr;
+    Executor executor_;
     DCtxPool dctxPool_;
+    DeviceMemoryBlock deviceMemory_;
 };
 
 } // namespace openzl::gpu

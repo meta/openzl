@@ -33,6 +33,7 @@ cpp_library(
     exported_deps = [
         "../../../..:zstronglib",
         "../../../../cpp:openzl_cpp",
+        "../common:executor",
         "../common:result",
         "../device:device",
         "../planning:decode_planner",
@@ -85,6 +86,7 @@ cpp_unittest(
         "../../testkit:host_frame",
         "../../testkit:host_memory_device",
         "../../testkit:testkit",
+        "../../testkit:thread_pool_executor",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
     ],

@@ -68,6 +68,28 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Runs independent host tasks on the caller's executor, or serially.
+cpp_library(
+    name = "executor",
+    headers = relative_headers([
+        "executor.hpp",
+        "gpu_executor.h",
+    ]),
+    header_namespace = "",
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "executor_test",
+    srcs = ["tests/ExecutorTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../testkit:thread_pool_executor",
+        "fbsource//third-party/googletest:gtest",
+        ":executor",
+    ],
+)
+
 cpp_library(
     name = "result",
     headers = relative_headers(["result.hpp"]),

@@ -70,23 +70,24 @@ class Stream {
             poly::span<const DeviceToHostCopy> copies) const;
 
     /**
-     * Enqueues the decode of @p runs with @p kernel, and returns without
-     * waiting for the device.
+     * Enqueues the decode of a merged batch with @p kernel's
+     * @c DecodeKernel::launch, and returns without waiting for the device.
+     * Empty @p descriptors_h enqueue nothing.
      *
-     * @p kernel comes from this device's @c chooseDecodeBatches, and @p runs
-     * are the runs of that batch with addresses. @p scratch_d holds
-     * @p scratchBytes bytes, as @c DecodeKernel::decode describes. Host memory
-     * that @p runs references may be reused when this returns. Device buffers
-     * must stay valid until the work on this stream completes.
+     * @p kernel comes from this device's @c chooseDecodeBatches.
+     * @p scratch_d holds @p scratchBytes bytes, as @c DecodeKernel::launch
+     * describes. @p descriptors_h may be reused when this returns. Device
+     * buffers must stay valid until the work on this stream completes.
      *
      * @returns Success, or a kernel's error, after which earlier work may still
      * be running, so the caller must synchronize this stream before freeing its
      * buffers. A kernel's @c temporaryLibraryLimitation becomes
      * @c transform_executionFailure.
      */
-    ZL_Report decodeBatch(
+    ZL_Report launchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes) const;
 
@@ -212,13 +213,14 @@ class Device {
     }
 
     /**
-     * Wraps @p native, a stream of this device's runtime, in @p stream.
+     * Wraps @p native, a caller's stream of this device's runtime, in
+     * @p stream.
      *
-     * @param native The runtime's native stream handle, or NULL for the
-     * default stream.
+     * @param native The runtime's native stream handle.
      * @param stream Receives the stream on success, and is unchanged on error.
      * @returns Success, or @c parameter_invalid if the runtime reports that
-     * @p native belongs to another device.
+     * @p native belongs to another device, or that it names a different stream
+     * on each thread or GPU, such as a default stream.
      */
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
@@ -246,8 +248,9 @@ class Device {
     explicit Device(DecodeKernelTable decodeKernels) noexcept;
 
     /**
-     * Checks that @p native, a non-null native stream, belongs to this device.
-     * The default accepts every stream, for runtimes that cannot tell.
+     * Checks that @p native, a caller's native stream that can be NULL, names
+     * one stream of this device. The default accepts every handle, for
+     * runtimes that cannot tell.
      */
     virtual ZL_Report doCheckStream(void* native);
 
@@ -275,10 +278,12 @@ class Device {
             void* native,
             poly::span<const Stream> branches) noexcept;
 
-    // Runs the kernel. A runtime can override it to add work around each batch.
-    virtual ZL_Report doDecodeBatch(
+    // Runs the kernel. A runtime can override it to add work around each
+    // batch.
+    virtual ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* native);
