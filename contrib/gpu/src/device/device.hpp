@@ -212,13 +212,14 @@ class Device {
     }
 
     /**
-     * Wraps @p native, a stream of this device's runtime, in @p stream.
+     * Wraps @p native, a caller's stream of this device's runtime, in
+     * @p stream.
      *
-     * @param native The runtime's native stream handle, or NULL for the
-     * default stream.
+     * @param native The runtime's native stream handle.
      * @param stream Receives the stream on success, and is unchanged on error.
      * @returns Success, or @c parameter_invalid if the runtime reports that
-     * @p native belongs to another device.
+     * @p native belongs to another device, or that it names a different stream
+     * on each thread or GPU, such as a default stream.
      */
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
@@ -246,8 +247,9 @@ class Device {
     explicit Device(DecodeKernelTable decodeKernels) noexcept;
 
     /**
-     * Checks that @p native, a non-null native stream, belongs to this device.
-     * The default accepts every stream, for runtimes that cannot tell.
+     * Checks that @p native, a caller's native stream that can be NULL, names
+     * one stream of this device. The default accepts every handle, for
+     * runtimes that cannot tell.
      */
     virtual ZL_Report doCheckStream(void* native);
 

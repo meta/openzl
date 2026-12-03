@@ -266,6 +266,13 @@ class CudaDevice final : public Device {
     ZL_Report doCheckStream(void* native) override
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        // A context knows its stream by the handle, and these handles name a
+        // different stream on each GPU or thread.
+        ZL_ERR_IF(
+                native == nullptr || native == cudaStreamLegacy
+                        || native == cudaStreamPerThread,
+                parameter_invalid,
+                "Pass a stream that the caller created, not a default stream");
         int streamDevice         = 0;
         int currentDevice        = 0;
         cudaError_t const result = cudaStreamGetDevice(

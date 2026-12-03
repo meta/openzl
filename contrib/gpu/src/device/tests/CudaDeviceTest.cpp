@@ -324,20 +324,19 @@ TEST(CudaDeviceTest, WrapsAStreamOfTheCurrentDevice)
     ZL_CUDA_CHECK(cudaStreamDestroy(native));
 }
 
-TEST(CudaDeviceTest, WrapsTheSpecialDefaultStreams)
+TEST(CudaDeviceTest, RejectsTheDefaultStreams)
 {
-    // Callers may pass the per-thread or the legacy default stream. This fails
-    // if the device check rejects either handle.
+    // Each of these handles names a different stream on each GPU or thread,
+    // so a context that knows its stream by the handle cannot use them.
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
 
     for (cudaStream_t const native :
-         { cudaStreamPerThread, cudaStreamLegacy }) {
+         { cudaStream_t{}, cudaStreamPerThread, cudaStreamLegacy }) {
         std::optional<Stream> stream;
         ZL_Report const result = device->wrapStream(native, stream);
-        EXPECT_FALSE(ZL_isError(result))
-                << ZL_ErrorCode_toString(ZL_errorCode(result));
-        EXPECT_TRUE(stream.has_value());
+        EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+        EXPECT_FALSE(stream.has_value());
     }
 }
 

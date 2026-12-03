@@ -109,9 +109,7 @@ Device::Device(DecodeKernelTable decodeKernels) noexcept
 ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (native != nullptr) {
-        ZL_ERR_IF_ERR(doCheckStream(native));
-    }
+    ZL_ERR_IF_ERR(doCheckStream(native));
     stream = Stream{ *this, native };
     return ZL_returnSuccess();
 }

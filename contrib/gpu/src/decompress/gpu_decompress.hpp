@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/common/result.hpp"
@@ -131,6 +132,89 @@ class DCtxPool {
 };
 
 /**
+ * Gives a decompression its device memory. The decompression asks once, on
+ * the calling thread, after planning, and releases the memory after it
+ * enqueues the last work that uses it.
+ */
+class DeviceMemoryProvider {
+   public:
+    virtual ~DeviceMemoryProvider() = default;
+
+    /**
+     * Sets @p block_d to @p size bytes of device memory, aligned to
+     * @p alignment, for work that the caller then enqueues on @p stream.
+     *
+     * @returns Success, or an error such as @c allocation.
+     */
+    virtual ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) = 0;
+
+    /**
+     * Tells the provider that the caller enqueued the last work that uses
+     * @p block_d on @p stream. This is not a free: the provider keeps the
+     * memory valid until that work completes.
+     */
+    virtual void release(const Stream& stream, std::byte* block_d) noexcept = 0;
+};
+
+/**
+ * The default @c DeviceMemoryProvider: one block of device memory that a GPU
+ * decompression context keeps from one call to the next. Threads that each
+ * allocate stream-ordered memory on every call wait on a lock in the CUDA
+ * runtime.
+ *
+ * The block belongs to the stream that allocated it. An @c acquire on the
+ * same stream reuses the block without waiting, because the stream runs the
+ * new work after the old. Two streams are the same when they have the same
+ * device and native handle. On the CUDA device, @c Device::wrapStream rejects
+ * handles, such as NULL, that name a different stream on each GPU or thread.
+ * An @c acquire on another stream frees the block in the order of the old
+ * stream, so the old stream must stay valid until then, or until @c reset.
+ *
+ * On one stream, the block grows to the largest size and alignment that a call
+ * needed so far, so calls that alternate between needs reuse it. It does not
+ * shrink until @c reset.
+ */
+class DeviceMemoryBlock final : public DeviceMemoryProvider {
+   public:
+    DeviceMemoryBlock()                                    = default;
+    DeviceMemoryBlock(const DeviceMemoryBlock&)            = delete;
+    DeviceMemoryBlock& operator=(const DeviceMemoryBlock&) = delete;
+    DeviceMemoryBlock(DeviceMemoryBlock&& other) noexcept;
+    DeviceMemoryBlock& operator=(DeviceMemoryBlock&& other) noexcept;
+    ~DeviceMemoryBlock() override;
+
+    /**
+     * The block stays valid for work on @p stream until the next @c acquire or
+     * @c reset.
+     *
+     * @returns Success, or the error of @c Stream::allocate, after which this
+     * object holds no block.
+     */
+    ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override;
+
+    /// Keeps the block for the next call.
+    void release(const Stream&, std::byte*) noexcept override {}
+
+    /// Frees the block in the order of the stream that allocated it.
+    void reset() noexcept;
+
+   private:
+    /// The stream that allocated the block, set only while there is a block.
+    std::optional<Stream> stream_;
+    std::byte* block_d_ = nullptr;
+    size_t size_        = 0;
+    size_t alignment_   = 1;
+};
+
+/**
  * Reads the frame, formal chunk, and transform headers from the host ranges of
  * @p frames, and prepares one DCTX per chunk. Also reads the first and last
  * bytes of each stored stream that a codec planner reads, such as zstd's frame
@@ -186,10 +270,9 @@ ZL_Report parseFrames(
  * plan. Frame i decodes into @c dsts_d[i].
  *
  * It plans first, from host memory only, with the DCTX of each chunk from
- * @p pool. It then allocates one block in the order of @p stream for the
- * workspace and for the frames without a device copy, copies those frames to
- * the block, and launches the decode. The contexts go back to @p pool, also
- * after an error.
+ * @p pool. It then takes one block from @p deviceMemory for the workspace and
+ * for the frames without a device copy, copies those frames to the block, and
+ * launches the decode. The contexts go back to @p pool, also after an error.
  *
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, or
@@ -208,7 +291,8 @@ ZL_Report decompressChunks(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
         const ParsedFrames& frames,
-        DCtxPool& pool);
+        DCtxPool& pool,
+        DeviceMemoryProvider& deviceMemory);
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
@@ -216,7 +300,7 @@ ZL_Report decompressChunks(
  * The context decodes on the device that the caller attaches. Unlike
  * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
  * allocation failure still throws, as @c decompress documents. It keeps core
- * contexts from one call to the next.
+ * contexts and device memory from one call to the next.
  *
  * Several contexts can reference one device at the same time on different
  * threads. Do not call one context from two threads at the same time.
@@ -230,9 +314,17 @@ class DCtx {
     DCtx& operator=(DCtx&&)      = default;
     ~DCtx()                      = default;
 
-    /// The device is referenced, not owned. It must outlive this context.
+    /**
+     * The device is referenced, not owned. It must outlive this context. This
+     * context frees its device memory through the device, so destroy this
+     * context before the device. Another device than the current one first
+     * frees the device memory that this context keeps.
+     */
     void refDevice(Device& device)
     {
+        if (&device != device_) {
+            deviceMemory_.reset();
+        }
         device_ = &device;
     }
 
@@ -253,6 +345,7 @@ class DCtx {
    private:
     Device* device_ = nullptr;
     DCtxPool dctxPool_;
+    DeviceMemoryBlock deviceMemory_;
 };
 
 } // namespace openzl::gpu

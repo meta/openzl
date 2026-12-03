@@ -40,7 +40,9 @@ ZL_GPU_DCtx* ZL_GPU_DCtx_create(void);
 /**
  * @brief Frees a GPU decompression context.
  *
- * Does nothing if @p dctx is NULL.
+ * It frees the device memory that the context keeps in the order of the
+ * stream that allocated it, as `ZL_GPU_DCtx_decompress` describes. Does
+ * nothing if @p dctx is NULL.
  */
 void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
 
@@ -48,7 +50,10 @@ void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
  * @brief Attach the device that decompresses for the context.
  *
  * The device is referenced (not owned) by the DCtx. The caller must ensure the
- * device outlives the DCtx.
+ * device outlives the DCtx. The context frees its device memory through the
+ * device, so free the context before the device. If the context references
+ * another device, it first frees the device memory that it keeps on that
+ * device.
  */
 void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
 
@@ -58,8 +63,7 @@ void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
  * At least one copy must be non-NULL, and two copies must hold the same bytes.
  * The decoder plans from the host copy when there is one, so it reads nothing
  * back from the device. It decodes from the device copy. Without one, it
- * copies the host copy to device memory that it allocates in the order of the
- * stream.
+ * copies the host copy to device memory of the context.
  *
  * Without a host copy, the decoder copies the whole frame to the host to plan
  * it, and waits once for all such frames of a call. This is temporary: a
@@ -87,9 +91,21 @@ typedef struct {
  * is not valid fails before an upload starts.
  *
  * The frames decode with one plan, so they share the host work and the
- * kernel launches of one decode. The frames without a device copy go to one
- * device allocation, and frames that are back to back in host memory share one
- * copy.
+ * kernel launches of one decode. The frames without a device copy go back to
+ * back to device memory, and frames that are back to back in host memory share
+ * one copy.
+ *
+ * The context keeps one block of device memory for those frames and for the
+ * workspace of the decode. A later call on the same stream reuses the block
+ * without waiting. A call that needs more memory, or that runs on another
+ * stream, frees the block in the order of the stream that allocated it, and
+ * allocates a new block in the order of @p stream. So @p stream must stay
+ * valid until a later call on another stream succeeds, until
+ * `ZL_GPU_DCtx_refDevice` with another device, or until `ZL_GPU_DCtx_free`.
+ * The context knows a stream by its handle, so the handle must name one
+ * stream. On a CUDA device, NULL, `cudaStreamLegacy`, and `cudaStreamPerThread`
+ * return `parameter_invalid`, because they name a different stream on each GPU
+ * or thread.
  *
  * It decodes only frames with one serial output. Any other frame returns
  * `temporaryLibraryLimitation`.
@@ -99,13 +115,12 @@ typedef struct {
  * @param dstSizes Receives the decompressed size of each frame on success, or
  * NULL.
  * @param stream Native stream of the device's runtime, such as a
- * `cudaStream_t`, or NULL for the runtime's default stream.
+ * `cudaStream_t` that the caller created.
  * @returns The decompressed size of every frame together, or the first error.
  * It returns `parameter_invalid` if the context has no device, if
- * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, or
- * if a frame has no copy. The frames without a device copy need the sum of
- * their @c srcSize in device memory, in one allocation in the order of
- * @p stream. If the runtime cannot allocate it, the result is `allocation`, or
+ * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, if
+ * a frame has no copy, or if the device rejects @p stream. If the runtime
+ * cannot allocate a new block, the result is `allocation`, or
  * `temporaryLibraryLimitation` if the runtime cannot allocate at all.
  */
 ZL_Report ZL_GPU_DCtx_decompress(

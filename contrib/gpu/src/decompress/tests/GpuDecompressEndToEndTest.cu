@@ -184,9 +184,10 @@ TEST(GpuDecompressEndToEndTest, FramesRejectAFrameWithoutACopy)
     const ZL_GPU_Frame frame{ .src_d   = nullptr,
                               .src_h   = nullptr,
                               .srcSize = 16 };
+    const CudaStream stream;
 
-    const ZL_Report result =
-            ZL_CUDA_decompress(dsts_d, &capacity, nullptr, &frame, 1, nullptr);
+    const ZL_Report result = ZL_CUDA_decompress(
+            dsts_d, &capacity, nullptr, &frame, 1, stream.get());
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -207,6 +208,9 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
     };
     const std::vector<std::string> inputs{ pattern(70000, 7),
                                            pattern(30000, 5) };
+    // The context keeps device memory in the order of this stream until it is
+    // freed.
+    const CudaStream stream;
     ZL_GPU_Device* const device = ZL_GPU_Device_createCuda();
     ASSERT_NE(device, nullptr);
     ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
@@ -221,7 +225,7 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
         ZL_ErrorCode code = ZL_ErrorCode_no_error;
 
         const std::string decoded = testkit::decompressOnGpuWithDCtx(
-                dctx, frame, input.size(), code);
+                dctx, stream.get(), frame, input.size(), code);
 
         ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
         EXPECT_EQ(decoded, input);
@@ -377,11 +381,12 @@ TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
         .src_h   = nullptr,
         .srcSize = size,
     };
+    const CudaStream stream;
 
     const ZL_Report noFrames =
-            ZL_CUDA_decompress(&dst_d, &size, nullptr, &frame, 0, nullptr);
-    const ZL_Report nullDsts =
-            ZL_CUDA_decompress(nullptr, &size, nullptr, &frame, 1, nullptr);
+            ZL_CUDA_decompress(&dst_d, &size, nullptr, &frame, 0, stream.get());
+    const ZL_Report nullDsts = ZL_CUDA_decompress(
+            nullptr, &size, nullptr, &frame, 1, stream.get());
 
     EXPECT_EQ(ZL_errorCode(noFrames), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(nullDsts), ZL_ErrorCode_parameter_invalid);

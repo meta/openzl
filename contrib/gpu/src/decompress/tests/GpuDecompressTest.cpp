@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -45,13 +47,19 @@ gpu::Stream hostStream()
     return hostDevice().defaultStream();
 }
 
-/// A device over host memory that counts its allocations and uploads.
+/// A device over host memory that counts its allocations, frees, and uploads,
+/// and keeps the native stream of its last allocation and its last free. Each
+/// block has exactly the alignment that the caller asks for, never more, so a
+/// test sees every block that is not aligned enough for a later call.
 class CountingDevice final : public gpu::Device {
    public:
     CountingDevice() : gpu::Device(gpu::DecodeKernelTable{}) {}
 
-    size_t allocations = 0;
-    size_t uploads     = 0;
+    size_t allocations         = 0;
+    size_t frees               = 0;
+    size_t uploads             = 0;
+    void* lastAllocationStream = nullptr;
+    void* lastFreeStream       = nullptr;
 
    protected:
     ZL_Report doCopyToHostAndSynchronize(
@@ -61,16 +69,29 @@ class CountingDevice final : public gpu::Device {
         return ZL_returnSuccess();
     }
 
-    ZL_Report doAllocate(size_t size, size_t, void*, void*& ptr_d) override
+    ZL_Report doAllocate(
+            size_t size,
+            size_t alignment,
+            void* native,
+            void*& ptr_d) override
     {
         ++allocations;
-        ptr_d = std::malloc(size);
+        lastAllocationStream = native;
+        const size_t doubled = 2 * alignment;
+        auto* const base     = static_cast<std::byte*>(std::aligned_alloc(
+                doubled, (size + alignment + doubled - 1) / doubled * doubled));
+        ptr_d                = base + alignment;
+        bases_[ptr_d]        = base;
         return ZL_returnSuccess();
     }
 
-    void doDeallocate(void* ptr_d, void*) noexcept override
+    void doDeallocate(void* ptr_d, void* native) noexcept override
     {
-        std::free(ptr_d);
+        ++frees;
+        lastFreeStream  = native;
+        const auto base = bases_.find(ptr_d);
+        std::free(base->second);
+        bases_.erase(base);
     }
 
     ZL_Report doCopyDeviceToDevice(
@@ -87,6 +108,40 @@ class CountingDevice final : public gpu::Device {
         uploads += copies.size();
         return ZL_returnSuccess();
     }
+
+   private:
+    /// The start of each block's allocation, by the block's address.
+    std::map<void*, std::byte*> bases_;
+};
+
+/// The default device memory provider, and the blocks that a decode acquires
+/// from it and releases to it, in call order.
+class RecordingProvider final : public gpu::DeviceMemoryProvider {
+   public:
+    std::vector<std::byte*> acquired_d;
+    std::vector<std::byte*> released_d;
+
+    ZL_Report acquire(
+            const gpu::Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override
+    {
+        const ZL_Report result =
+                block_.acquire(stream, size, alignment, block_d);
+        acquired_d.push_back(block_d);
+        return result;
+    }
+
+    void release(const gpu::Stream& stream, std::byte* block_d) noexcept
+            override
+    {
+        released_d.push_back(block_d);
+        block_.release(stream, block_d);
+    }
+
+   private:
+    gpu::DeviceMemoryBlock block_;
 };
 
 std::string makeTwoChunkFrameWithMultiCodecChunk()
@@ -316,9 +371,10 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
     const std::vector<poly::span<std::byte>> outputs(1);
     std::vector<size_t> sizes(1);
     gpu::DCtxPool pool;
+    gpu::DeviceMemoryBlock deviceMemory;
 
-    ZL_Report const result =
-            gpu::decompressChunks(hostStream(), outputs, sizes, frames, pool);
+    ZL_Report const result = gpu::decompressChunks(
+            hostStream(), outputs, sizes, frames, pool, deviceMemory);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -429,9 +485,15 @@ TEST(GPUDecompressTest, PlansFrameOnHostDevice)
     const poly::span<std::byte> output;
     size_t size = 0;
     gpu::DCtxPool pool;
+    gpu::DeviceMemoryBlock deviceMemory;
 
     ZL_Report const result = gpu::decompressChunks(
-            hostStream(), { &output, 1 }, { &size, 1 }, parsed, pool);
+            hostStream(),
+            { &output, 1 },
+            { &size, 1 },
+            parsed,
+            pool,
+            deviceMemory);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
 }
@@ -729,11 +791,17 @@ TEST(GPUDecompressTest, DCtxPoolTakesBackTheContextsOfACallThatFailsToPlan)
     ASSERT_FALSE(ZL_isError(
             gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
     gpu::DCtxPool pool;
+    gpu::DeviceMemoryBlock deviceMemory;
     const poly::span<std::byte> output;
     size_t size = 0;
 
     ZL_Report const result = gpu::decompressChunks(
-            hostStream(), { &output, 1 }, { &size, 1 }, parsed, pool);
+            hostStream(),
+            { &output, 1 },
+            { &size, 1 },
+            parsed,
+            pool,
+            deviceMemory);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
     EXPECT_EQ(pool.size(), 2);
@@ -765,6 +833,155 @@ TEST(GPUDecompressTest, DCtxDecodesWithContextsThatAnEarlierCallUsed)
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
         EXPECT_EQ(decoded, value);
     }
+}
+
+TEST(GPUDecompressTest,
+     DeviceMemoryBlockAllocatesOnlyWhenACallNeedsMoreThanItHolds)
+{
+    // This fails if the block allocates for a call that it can serve, or
+    // serves a call that needs more than it holds.
+    CountingDevice device;
+    const gpu::Stream stream = device.defaultStream();
+    gpu::DeviceMemoryBlock deviceMemory;
+    std::byte* first_d  = nullptr;
+    std::byte* second_d = nullptr;
+    std::byte* third_d  = nullptr;
+
+    ASSERT_FALSE(ZL_isError(deviceMemory.acquire(stream, 100, 1, first_d)));
+    ASSERT_FALSE(ZL_isError(deviceMemory.acquire(stream, 50, 1, second_d)));
+    ASSERT_FALSE(ZL_isError(deviceMemory.acquire(stream, 200, 1, third_d)));
+
+    EXPECT_EQ(second_d, first_d);
+    EXPECT_EQ(device.allocations, 2u);
+    EXPECT_EQ(device.frees, 1u);
+}
+
+TEST(GPUDecompressTest, DeviceMemoryBlockKeepsEveryEarlierNeedInANewBlock)
+{
+    // Calls can alternate between a large block with a small alignment and a
+    // small block with a large alignment. This fails if a new block drops the
+    // size or the alignment of an earlier call, so that each call allocates.
+    CountingDevice device;
+    const gpu::Stream stream = device.defaultStream();
+    gpu::DeviceMemoryBlock deviceMemory;
+    std::byte* block_d = nullptr;
+    // The device aligns this block to exactly 1 byte.
+    ASSERT_FALSE(ZL_isError(deviceMemory.acquire(stream, 1000, 1, block_d)));
+
+    for (int call = 0; call < 2; ++call) {
+        ASSERT_FALSE(ZL_isError(deviceMemory.acquire(stream, 10, 2, block_d)));
+        ASSERT_FALSE(
+                ZL_isError(deviceMemory.acquire(stream, 1000, 1, block_d)));
+    }
+
+    EXPECT_EQ(device.allocations, 2u);
+}
+
+TEST(GPUDecompressTest,
+     DeviceMemoryBlockFreesItsBlockOnTheStreamThatAllocatedIt)
+{
+    // Only the stream that allocated a block orders the work that used it.
+    // This fails if a call on another stream reuses the block, or frees it on
+    // the new stream.
+    void* const firstNative  = reinterpret_cast<void*>(uintptr_t{ 0x10 });
+    void* const secondNative = reinterpret_cast<void*>(uintptr_t{ 0x20 });
+    CountingDevice device;
+    std::optional<gpu::Stream> first;
+    std::optional<gpu::Stream> second;
+    ASSERT_FALSE(ZL_isError(device.wrapStream(firstNative, first)));
+    ASSERT_FALSE(ZL_isError(device.wrapStream(secondNative, second)));
+    std::byte* block_d = nullptr;
+    {
+        gpu::DeviceMemoryBlock deviceMemory;
+
+        ASSERT_FALSE(ZL_isError(deviceMemory.acquire(*first, 100, 1, block_d)));
+        ASSERT_FALSE(
+                ZL_isError(deviceMemory.acquire(*second, 100, 1, block_d)));
+
+        EXPECT_EQ(device.allocations, 2u);
+        EXPECT_EQ(device.lastAllocationStream, secondNative);
+        EXPECT_EQ(device.frees, 1u);
+        EXPECT_EQ(device.lastFreeStream, firstNative);
+    }
+    EXPECT_EQ(device.frees, 2u);
+    EXPECT_EQ(device.lastFreeStream, secondNative);
+}
+
+TEST(GPUDecompressTest, DecompressChunksReleasesTheBlockAlsoAfterAnError)
+{
+    // The second call finds that its output is too small after it acquires
+    // the block. This fails if a call does not release the block that it
+    // acquired, or releases another address.
+    const std::string frame = makeStoredFrame(std::string(3000, 'a'));
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
+    std::vector<std::byte> output(3000);
+    const poly::span<std::byte> fits{ output.data(), output.size() };
+    const poly::span<std::byte> tooSmall{ output.data(), output.size() - 1 };
+    gpu::DCtxPool pool;
+    RecordingProvider deviceMemory;
+
+    ZL_Report const decoded = gpu::decompressChunks(
+            hostStream(), { &fits, 1 }, {}, parsed, pool, deviceMemory);
+    ZL_Report const failed = gpu::decompressChunks(
+            hostStream(), { &tooSmall, 1 }, {}, parsed, pool, deviceMemory);
+
+    EXPECT_FALSE(ZL_isError(decoded))
+            << ZL_ErrorCode_toString(ZL_errorCode(decoded));
+    EXPECT_EQ(ZL_errorCode(failed), ZL_ErrorCode_dstCapacity_tooSmall);
+    EXPECT_EQ(deviceMemory.acquired_d.size(), 2u);
+    EXPECT_EQ(deviceMemory.released_d, deviceMemory.acquired_d);
+}
+
+TEST(GPUDecompressTest, DCtxKeepsItsDeviceMemoryForTheNextCallOnTheSameStream)
+{
+    // Each call uploads the host frame. This fails if the second call
+    // allocates device memory instead of reusing the first call's.
+    const std::string frame = makeStoredFrame(std::string(3000, 'a'));
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame.data(),
+                               .srcSize = frame.size() };
+    std::vector<std::byte> output(3000);
+    const poly::span<std::byte> dst_d{ output.data(), output.size() };
+    CountingDevice device;
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    for (int call = 0; call < 2; ++call) {
+        ZL_Report const result =
+                dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+        ASSERT_FALSE(ZL_isError(result))
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+    }
+
+    EXPECT_EQ(device.allocations, 1u);
+    EXPECT_EQ(device.frees, 0u);
+}
+
+TEST(GPUDecompressTest, DCtxFreesItsDeviceMemoryWhenItTakesAnotherDevice)
+{
+    // The memory of the first call belongs to the first device. This fails if
+    // the context keeps it after it moves to the second device.
+    const std::string frame = makeStoredFrame(std::string(3000, 'a'));
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame.data(),
+                               .srcSize = frame.size() };
+    std::vector<std::byte> output(3000);
+    const poly::span<std::byte> dst_d{ output.data(), output.size() };
+    CountingDevice firstDevice;
+    CountingDevice secondDevice;
+    gpu::DCtx dctx;
+    dctx.refDevice(firstDevice);
+    ZL_Report const result =
+            dctx.decompress({ &dst_d, 1 }, {}, { &source, 1 }, nullptr);
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+
+    dctx.refDevice(secondDevice);
+
+    EXPECT_EQ(firstDevice.allocations, 1u);
+    EXPECT_EQ(firstDevice.frees, 1u);
 }
 
 TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
@@ -919,9 +1136,10 @@ TEST(GPUDecompressTest, DecompressChunksNeedsOneOutputPerFrame)
     const poly::span<std::byte> outputs[2] = {};
     size_t sizes[2]                        = {};
     gpu::DCtxPool pool;
+    gpu::DeviceMemoryBlock deviceMemory;
 
-    const ZL_Report result =
-            gpu::decompressChunks(hostStream(), outputs, sizes, parsed, pool);
+    const ZL_Report result = gpu::decompressChunks(
+            hostStream(), outputs, sizes, parsed, pool, deviceMemory);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
