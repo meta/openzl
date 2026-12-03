@@ -3,6 +3,7 @@
 #include "parquet_graph.h"
 
 #include "custom_parsers/parquet/parquet_lexer.h"
+#include "openzl/compress/dyngraph_interface.h"
 #include "openzl/compress/graphs/generic_clustering_graph.h"
 #include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
@@ -58,8 +59,15 @@ static ZL_Report parquetGraphFn(ZL_Graph* graph, ZL_Edge* ins[], size_t nbIns)
     ZL_RESULT_DECLARE_SCOPE_REPORT(graph);
 
     // Get the tokens
+    // Each token points into the input buffer, so only a reference
+    // parameter can supply them.
     ZL_RefParam const tokensParam =
-            ZL_Graph_getLocalRefParam(graph, ZL_PARQUET_TOKENS_PID);
+            GCTX_getLocalRefParamOnly(graph, ZL_PARQUET_TOKENS_PID);
+    ZL_ERR_IF_NE(
+            tokensParam.paramId,
+            ZL_PARQUET_TOKENS_PID,
+            graphParameter_invalid,
+            "parquet requires a tokens reference parameter");
     const ZL_ParquetToken* tokens = tokensParam.paramRef;
     ZL_ERR_IF_NE(tokensParam.paramSize % sizeof(ZL_ParquetToken), 0, GENERIC);
     size_t const nbTokens = tokensParam.paramSize / sizeof(ZL_ParquetToken);

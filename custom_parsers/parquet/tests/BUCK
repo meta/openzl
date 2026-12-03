@@ -33,6 +33,7 @@ zs_unittest(
         "-Wno-cast-qual",
     ],
     deps = [
+        "..:parquet_graph",
         "..:parquet_lexer",
         "../../..:zstronglib",
         "fbsource//third-party/apache-arrow:arrow",
