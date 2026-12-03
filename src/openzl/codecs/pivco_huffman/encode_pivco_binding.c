@@ -1,6 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/codecs/pivco_huffman/encode_pivco_binding.h"
+#include "openzl/compress/localparams.h"
 
 #define HUF_STATIC_LINKING_ONLY
 
@@ -37,10 +38,12 @@ static ZL_Report buildWeights(
     // down as a parameter, instead of recomputing it from the input.
     ZL_Histogram8 hist;
     const ZL_Histogram* histogram;
-    ZL_RefParam const param =
-            ZL_Encoder_getLocalParam(eictx, ENTROPY_HISTORAM_PID);
-    if (param.paramRef != NULL) {
-        histogram = (const ZL_Histogram*)param.paramRef;
+    const void* const given =
+            LP_getRefParamOnly(
+                    ZL_Encoder_getLocalParams(eictx), ENTROPY_HISTORAM_PID)
+                    .paramRef;
+    if (given != NULL) {
+        histogram = (const ZL_Histogram*)given;
     } else {
         ZL_ERR_IF_NULL(src, node_invalid_input);
         ZL_ERR_IF_GT(
@@ -70,10 +73,12 @@ static ZL_Report buildWeights(
     HUF_CREATE_STATIC_CTABLE(builtCtable, HUF_SYMBOLVALUE_MAX);
     const HUF_CElt* ctable;
     unsigned tableLog;
-    ZL_RefParam const ctableParam =
-            ZL_Encoder_getLocalParam(eictx, ENTROPY_HUF_CTABLE_PID);
-    if (ctableParam.paramRef != NULL) {
-        ctable   = (const HUF_CElt*)ctableParam.paramRef;
+    const void* const givenCtable =
+            LP_getRefParamOnly(
+                    ZL_Encoder_getLocalParams(eictx), ENTROPY_HUF_CTABLE_PID)
+                    .paramRef;
+    if (givenCtable != NULL) {
+        ctable   = (const HUF_CElt*)givenCtable;
         tableLog = (unsigned)ctable[0];
     } else {
         tableLog =
