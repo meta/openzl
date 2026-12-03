@@ -719,7 +719,35 @@ describe('ConfigureRunCard', () => {
     expect(train).toBeDisabled();
     expect(train.closest('label')).toHaveAttribute('data-state', 'unchecked');
     expect(screen.getByRole('combobox', {name: 'OpenZL level for row 1'})).toBeEnabled();
-    expect(screen.getByText('Training is not supported for the pytorch profile')).toBeInTheDocument();
+    expect(screen.getByText('not supported for the pytorch profile.')).toBeInTheDocument();
+  });
+
+  it('collapses and expands the setup info box', async () => {
+    const user = userEvent.setup();
+    renderConfigureRunCard();
+
+    const guide = screen.getByRole('button', {name: 'How to set up OpenZL'});
+    const trainingText = screen.getByText(
+      'builds a compression graph tailored to your file. Note that training can be slow.',
+    );
+    expect(guide).toHaveAttribute('aria-expanded', 'true');
+    expect(trainingText).toBeVisible();
+
+    await user.click(guide);
+    await waitFor(() => expect(guide).toHaveAttribute('aria-expanded', 'false'));
+    await waitFor(() => expect(trainingText).not.toBeVisible());
+
+    await user.click(guide);
+    await waitFor(() => expect(guide).toHaveAttribute('aria-expanded', 'true'));
+    await waitFor(() => expect(trainingText).toBeVisible());
+  });
+
+  it('opens the setup info box only on the first OpenZL row', () => {
+    renderConfigureRunCard([createCompressorRow(1, 'OpenZL'), createCompressorRow(2, 'OpenZL')]);
+
+    const [first, second] = screen.getAllByRole('button', {name: 'How to set up OpenZL'});
+    expect(first).toHaveAttribute('aria-expanded', 'true');
+    expect(second).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('pins tick labels to the dot travel with the thumb inset', () => {
