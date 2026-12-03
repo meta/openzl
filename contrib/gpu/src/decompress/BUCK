@@ -27,6 +27,7 @@ cpp_library(
     },
     header_namespace = "",
     deps = [
+        "../allocation:decode_resources",
         "../execution:decode_executor",
     ],
     exported_deps = [

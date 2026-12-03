@@ -110,7 +110,7 @@ ZL_Report launch(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        poly::span<const poly::span<std::byte>> outputs)
+        const DecodeBuffers& buffers)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NE(
@@ -119,14 +119,12 @@ ZL_Report launch(
             parameter_invalid,
             "launchDecode needs one address for each planned chunk");
     ZL_ERR_IF_NE(
-            outputs.size(),
+            buffers.outputs.size(),
             decode.plan.numFinalOutputs(),
             parameter_invalid,
             "The decode needs one buffer per final output");
-    // The resources free the workspace in stream order, after every use
-    // enqueued below, including on an error path.
-    Result<DecodeResources> created = DecodeResources::create(
-            stream, decode.layout, { .outputs = outputs });
+    Result<DecodeResources> created =
+            DecodeResources::create(decode.layout, buffers);
     ZL_ERR_IF_ERR(created.report());
     const DecodeResources resources = std::move(created).value();
 
@@ -172,11 +170,16 @@ ZL_Report launchDecode(
         const Stream& stream,
         const PlannedDecode& decode,
         poly::span<const void* const> chunks_d,
-        poly::span<const poly::span<std::byte>> outputs)
+        poly::span<const poly::span<std::byte>> outputs,
+        poly::span<std::byte> workspace_d)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return launch(stream, decode, chunks_d, outputs);
+        return launch(
+                stream,
+                decode,
+                chunks_d,
+                { .outputs = outputs, .workspace_d = workspace_d });
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
