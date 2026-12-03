@@ -61,7 +61,7 @@ std::vector<LadderStep> buildU64Workloads()
                                    .maxCopyLength   = 80 } }),
           .frameBytes = 256 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric64(
                               c,
                               fieldLz(c,
@@ -69,16 +69,17 @@ std::vector<LadderStep> buildU64Workloads()
                                               c,
                                               { store(),
                                                 store(),
-                                                huffman(c),
+                                                huffman(c, codecs),
                                                 store(),
                                                 store(),
                                                 store(),
-                                                deltaBytes(c, huffman(c)),
+                                                deltaBytes(
+                                                        c, huffman(c, codecs)),
                                                 zstd(c) }),
-                                      tokenizeTokens(c, huffman(c)),
-                                      quantOffsets(c, fse(c)),
-                                      quantLengths(c, fse(c)),
-                                      quantLengths(c, fse(c))));
+                                      tokenizeTokens(c, huffman(c, codecs)),
+                                      quantOffsets(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs))));
                   },
           // clang-format off
           //                   bitpack_int[n1] --#0--> huffman_v2[b] --#2--+--> transpose_split[s8] --#0--+--> field_lz[s8]
@@ -118,7 +119,7 @@ std::vector<LadderStep> buildU64Workloads()
                                    .maxCopyLength   = 40 } }),
           .frameBytes = 1024 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric64(
                               c,
                               fieldLz(c,
@@ -129,13 +130,13 @@ std::vector<LadderStep> buildU64Workloads()
                                                 store(),
                                                 store(),
                                                 store(),
-                                                huffman(c),
-                                                huffman(c),
+                                                huffman(c, codecs),
+                                                huffman(c, codecs),
                                                 constant(c) }),
-                                      huffmanStruct(c),
-                                      quantOffsets(c, fse(c)),
-                                      quantLengths(c, fse(c)),
-                                      quantLengths(c, fse(c))));
+                                      huffmanStruct(c, codecs),
+                                      quantOffsets(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs))));
                   },
           // clang-format off
           // bitpack_int[n1] --#0--> huffman_v2[b] --#5--+--> transpose_split[s8] --#0--+--> field_lz[s8]
@@ -166,7 +167,7 @@ std::vector<LadderStep> buildU64Workloads()
                         .parse = { .runs = 1, .runLength = 2 } }),
           .frameBytes = 128 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric64(
                               c,
                               fieldLz(c,
@@ -177,8 +178,8 @@ std::vector<LadderStep> buildU64Workloads()
                                                 store(),
                                                 store(),
                                                 store(),
-                                                huffman(c),
-                                                huffman(c),
+                                                huffman(c, codecs),
+                                                huffman(c, codecs),
                                                 constant(c) }),
                                       storeStruct(c),
                                       storeNum(c),
@@ -210,7 +211,7 @@ std::vector<LadderStep> buildU64Workloads()
                                    .copyOffsetCodes = 6 } }),
           .frameBytes = 8 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric64(
                               c,
                               fieldLz(c,
@@ -221,8 +222,8 @@ std::vector<LadderStep> buildU64Workloads()
                                                 store(),
                                                 store(),
                                                 store(),
-                                                huffman(c),
-                                                huffman(c),
+                                                huffman(c, codecs),
+                                                huffman(c, codecs),
                                                 constant(c) }),
                                       bitpackTokens(c),
                                       quantOffsets(c, store()),
@@ -260,7 +261,7 @@ std::vector<LadderStep> buildU64Workloads()
                                    .maxCopyLength   = 40 } }),
           .frameBytes = 2048 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric64(
                               c,
                               fieldLz(c,
@@ -271,13 +272,15 @@ std::vector<LadderStep> buildU64Workloads()
                                                 store(),
                                                 store(),
                                                 store(),
-                                                splitSerial(c, huffman(c)),
-                                                splitSerial(c, huffman(c)),
+                                                splitSerial(
+                                                        c, huffman(c, codecs)),
+                                                splitSerial(
+                                                        c, huffman(c, codecs)),
                                                 constant(c) }),
-                                      tokenizeTokens(c, huffman(c)),
-                                      quantOffsets(c, fse(c)),
-                                      quantLengths(c, fse(c)),
-                                      quantLengths(c, fse(c))));
+                                      tokenizeTokens(c, huffman(c, codecs)),
+                                      quantOffsets(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs))));
                   },
           // clang-format off
           // bitpack_int[n1] --#0--> huffman_v2[b] --#0--> splitn[b]* --#5--+--> transpose_split[s8] --#0--+--> field_lz[s8]

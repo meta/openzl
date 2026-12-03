@@ -46,13 +46,16 @@ struct MixedFrames {
     std::vector<std::string> compressed;
 };
 
-// Writes the frames of a mixed workload with compressStep(), in an order that
-// `seed` shuffles, so that any run of frames mixes the parts. Part i gets
-// round(share * decodedBytes / step frameBytes) frames, at least one. Frame j
-// of a part is frame j of its step's workload with seed `seed`. The frames do
-// not depend on `threads`. Throws what generateFrame() or compressStep()
-// throws.
-MixedFrames
-makeMixedFrames(const MixedWorkload& mix, uint64_t seed, size_t threads = 1);
+// Writes the frames of a mixed workload with compressStep() and `codecs`, in
+// an order that `seed` shuffles, so that any run of frames mixes the parts.
+// Part i gets round(share * decodedBytes / step frameBytes) frames, at least
+// one. Frame j of a part is frame j of its step's workload with seed `seed`.
+// The frames do not depend on `threads`. Throws what generateFrame() or
+// compressStep() throws.
+MixedFrames makeMixedFrames(
+        const MixedWorkload& mix,
+        uint64_t seed,
+        size_t threads              = 1,
+        const EntropyCodecs& codecs = {});
 
 } // namespace openzl::gpu::testkit
