@@ -109,9 +109,9 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/deps/zstd/build/cmake" zstd_build)
 list(APPEND OPENZL_LINK_LIBRARIES libzstd)
 
 # Same two-tier lz4 dependency resolution with automated hash verification
-set(LZ4_VERSION "1.10.0")
+set(LZ4_VERSION "1.11.1")
 set(LZ4_DIRNAME "lz4-${LZ4_VERSION}")
-set(LZ4_TARBALL_SHA256 "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b")
+set(LZ4_TARBALL_SHA256 "683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7")
 set(LZ4_EXPECTED_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/deps/lz4/lib/lz4.h")
 set(LZ4_EXPECTED_CMAKE "${CMAKE_CURRENT_SOURCE_DIR}/deps/lz4/build/cmake/CMakeLists.txt")
 
