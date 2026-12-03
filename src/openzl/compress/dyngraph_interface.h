@@ -14,6 +14,19 @@
 ZL_BEGIN_C_DECLS
 
 /**
+ * Like ZL_Graph_getLocalRefParam(), but reads only reference parameters.
+ *
+ * ZL_Graph_getLocalRefParam() also reports a copy parameter of the same ID,
+ * so a caller, or a compressor rebuilt from bytes, can supply the payload.
+ * A graph whose parameter payload holds pointers must use this function: a
+ * pointer that came from bytes is not one this process set.
+ *
+ * Internal on purpose: every component that needs it is in this repository,
+ * and the public accessor stays the one external graphs use.
+ */
+ZL_RefParam GCTX_getLocalRefParamOnly(const ZL_Graph* gctx, int refParamId);
+
+/**
  * @brief Destination status for Edges within Graphs.
  *
  * This enum tracks the lifecycle state of Edges within a dynamic graph,

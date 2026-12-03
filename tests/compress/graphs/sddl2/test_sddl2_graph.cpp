@@ -3,6 +3,8 @@
 #include <limits>
 #include <string>
 
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "tests/compress/graphs/sddl2/utils.h"
@@ -12,6 +14,7 @@
 
 #include "openzl/codecs/zl_generic.h"
 #include "openzl/compress/graphs/sddl2/sddl2.h"
+#include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 #include "openzl/cpp/CCtx.hpp"
 #include "openzl/cpp/CompressIntrospectionHooks.hpp"
 #include "openzl/cpp/Compressor.hpp"
@@ -940,6 +943,126 @@ TEST_F(SDDL2GraphTest, RecordWithNestedConditionalFieldsClusteringTagsStable)
 }
 
 #endif
+
+// ============================================================================
+// Private replay graph: parameter source
+// ============================================================================
+
+/**
+ * The private replay graph's segment list carries types whose payload is a
+ * pointer the segmenter set. A copy parameter's bytes come from whoever built
+ * the compressor, including a deserialized one, so the graph must refuse them
+ * rather than read a pointer out of them.
+ */
+namespace {
+class SDDL2ReplayParamTest : public SDDL2TestBase {
+   protected:
+    Compressor compressor_;
+
+    static constexpr size_t kInputSize = 64;
+
+    // A pointer the graph must never follow: one byte of heap, so reading
+    // an SDDL2_Struct_data through it over-reads the allocation, which a
+    // sanitizer build reports.
+    static std::string poisonedSegmentBytes(const std::vector<char>& scratch)
+    {
+        SDDL2_ReplaySegment segment{};
+        // Must cover the whole input: a short segment fails the split before
+        // the graph ever looks at the type.
+        segment.size_bytes  = kInputSize;
+        segment.type.kind   = SDDL2_TYPE_STRUCTURE;
+        segment.type.width  = 1;
+        const char* const p = scratch.data();
+        memcpy(&segment.type.struct_data, &p, sizeof(p));
+        return std::string((const char*)&segment, sizeof(segment));
+    }
+
+    // The graph must reject the parameter, not merely fail somewhere: a
+    // wrong size or a bad split would also throw.
+    static void expectRefusedWithGraphParameterInvalid(
+            CCtx& cctx,
+            const std::string& input)
+    {
+        try {
+            (void)cctx.compressSerial(input);
+            ADD_FAILURE() << "compression should have been refused";
+        } catch (const ::openzl::Exception& e) {
+            EXPECT_EQ(e.code(), ZL_ErrorCode_graphParameter_invalid)
+                    << "refused for the wrong reason: " << e.what();
+        }
+    }
+
+    GraphID replayGraphWithCopyParam(const std::string& segments)
+    {
+        const auto replay = compressor_.getGraph("zl.private.sddl2_chunk");
+        if (!replay.has_value()) {
+            ADD_FAILURE() << "the private replay graph should resolve by name";
+            return ZL_GRAPH_STORE;
+        }
+        LocalParams local_params;
+        local_params.addCopyParam(
+                SDDL2_REPLAY_SEGMENTS_PARAM, segments.data(), segments.size());
+        return compressor_.parameterizeGraph(
+                *replay, { .localParams = std::move(local_params) });
+    }
+};
+
+TEST_F(SDDL2ReplayParamTest, ReplaySegmentsFromCopyParamAreRefused)
+{
+    const std::vector<char> scratch(1, 'z');
+    const auto segments = poisonedSegmentBytes(scratch);
+    const auto graphID  = replayGraphWithCopyParam(segments);
+    compressor_.selectStartingGraph(graphID);
+
+    CCtx cctx;
+    cctx.refCompressor(compressor_);
+    cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string input(kInputSize, 'a');
+    // Without the fix the graph takes the pointer from the copy parameter
+    // and dereferences it.
+    expectRefusedWithGraphParameterInvalid(cctx, input);
+}
+
+TEST_F(SDDL2ReplayParamTest, ReplaySegmentsFromSerializedCompressorAreRefused)
+{
+    const std::vector<char> scratch(1, 'z');
+    const auto segments = poisonedSegmentBytes(scratch);
+    const auto graphID  = replayGraphWithCopyParam(segments);
+    compressor_.selectStartingGraph(graphID);
+
+    // Round-tripping through serialization is the route a loader takes: the
+    // segments survive as bytes, so the pointer in them is whatever the
+    // bytes say.
+    Compressor loaded;
+    loaded.deserialize(compressor_.serialize());
+
+    CCtx cctx;
+    cctx.refCompressor(loaded);
+    cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string input(kInputSize, 'a');
+    expectRefusedWithGraphParameterInvalid(cctx, input);
+}
+
+} // namespace
+
+TEST_F(SDDL2GraphTest, ChunkedCompressionStillUsesTheReplayGraph)
+{
+    // The segmenter passes its segments as a reference parameter, which the
+    // graph must still accept; this is the path the two tests above deny to
+    // a caller. Chunked input exercises replay rather than the single-chunk
+    // fallback.
+    constexpr size_t kChunkSize  = ZL_MIN_CHUNK_SIZE;
+    constexpr size_t kNumEntries = 3 * (kChunkSize / sizeof(uint32_t)) + 7;
+    const std::string code       = R"(
+        record Entry() {
+            value: UInt32LE,
+        }
+        entries: Entry[)"
+            + std::to_string(kNumEntries) + R"(]
+    )";
+    const auto input = gen<uint32_t>(kNumEntries);
+    expect_chunked_success(code, input, kChunkSize);
+}
 
 } // namespace testing
 } // namespace sddl2

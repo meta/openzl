@@ -9,6 +9,7 @@
 #include "openzl/codecs/zl_clustering.h" // ZL_CLUSTERING_TAG_METADATA_ID
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h"
+#include "openzl/compress/dyngraph_interface.h"
 #include "openzl/compress/graphs/sddl2/sddl2_interpreter.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/zl_compressor.h"  // ZL_Compressor_registerParameterizedGraph
@@ -940,8 +941,10 @@ static ZL_Report sddl2_get_replay_segments(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(graph);
 
+    // Each segment carries a type whose payload is a pointer this process
+    // set, so only a reference parameter can supply them.
     const ZL_RefParam replaySegments =
-            ZL_Graph_getLocalRefParam(graph, SDDL2_REPLAY_SEGMENTS_PARAM);
+            GCTX_getLocalRefParamOnly(graph, SDDL2_REPLAY_SEGMENTS_PARAM);
     ZL_ERR_IF_NE(
             replaySegments.paramId,
             SDDL2_REPLAY_SEGMENTS_PARAM,
