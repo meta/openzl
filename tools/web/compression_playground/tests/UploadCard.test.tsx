@@ -31,6 +31,12 @@ describe('UploadCard', () => {
     expect(screen.getByLabelText(/browse your computer/)).toHaveAttribute('type', 'file');
   });
 
+  it('names the file input', () => {
+    renderWithPlaygroundTheme(<UploadCard file={null} onFileChange={vi.fn()} />);
+
+    expect(screen.getByLabelText(/browse your computer/)).toHaveAttribute('name', 'sample-file');
+  });
+
   it('renders the selected file from props', () => {
     renderWithPlaygroundTheme(<UploadCard file={textFile('sample.bin', 5_000_000)} onFileChange={vi.fn()} />);
 
