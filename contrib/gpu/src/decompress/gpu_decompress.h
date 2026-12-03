@@ -4,7 +4,9 @@
 
 #include <stddef.h>
 
-#include "openzl/zl_errors.h" // ZL_Report
+#include "openzl/zl_common_types.h" // ZL_OpaquePtr
+#include "openzl/zl_errors.h"       // ZL_Report
+#include "openzl/zl_portability.h"  // ZL_NOEXCEPT_FUNC_PTR
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +28,103 @@ typedef struct ZL_GPU_Device_s ZL_GPU_Device;
  * Does nothing if @p device is NULL.
  */
 void ZL_GPU_Device_free(ZL_GPU_Device* device);
+
+/** A kind of memory that a decompression requests from its provider. */
+typedef enum {
+    /// Device memory of the device that the context references.
+    ZL_GPU_MemoryKind_device = 0,
+} ZL_GPU_MemoryKind;
+
+/**
+ * Functions that a C caller implements to give its decompressions their
+ * memory, for example from the caller's own arena.
+ *
+ * A decompression calls `allocate` on the calling thread, before it enqueues
+ * work that uses the memory. It does not call `allocate` for a kind of which
+ * it needs 0 bytes. A provider must not depend on the number of `allocate`
+ * calls in one decompression. After each `allocate` that returns a pointer,
+ * the decompression calls `release` once, also after an error. If several
+ * contexts on several threads use one provider at the same time, both
+ * functions must be thread-safe.
+ */
+typedef struct {
+    /**
+     * The caller's state. Its `ptr` is passed back to `allocate` and
+     * `release`. The provider takes ownership of it, even if
+     * `ZL_GPU_MemoryProvider_create` fails.
+     */
+    ZL_OpaquePtr opaque;
+    /**
+     * Returns @p size bytes of memory of @p kind, aligned to @p alignment, a
+     * power of two. The decompression enqueues work that uses the memory on
+     * @p stream. Returns NULL if the provider cannot give the memory, which
+     * makes the decompression return `allocation`. An address that is not
+     * aligned also makes it return `allocation`, after it releases the
+     * address.
+     */
+    void* (*allocate)(
+            void* opaque,
+            ZL_GPU_MemoryKind kind,
+            size_t size,
+            size_t alignment,
+            void* stream)ZL_NOEXCEPT_FUNC_PTR;
+    /**
+     * Tells the provider that the decompression enqueues no more work that
+     * uses @p ptr, which `allocate` returned for @p kind and @p stream. This
+     * is not a free: the memory must stay valid until the work on @p stream
+     * completes. If @p stream is being captured into a CUDA graph, the memory
+     * must stay valid until every executable graph instantiated from the
+     * capture is destroyed and all of its launches have completed.
+     */
+    void (*release)(
+            void* opaque,
+            ZL_GPU_MemoryKind kind,
+            void* ptr,
+            void* stream) ZL_NOEXCEPT_FUNC_PTR;
+} ZL_GPU_MemoryProviderDesc;
+
+/**
+ * Gives a decompression its memory: the workspace of the decode, and the
+ * frames without a device copy. A context references a provider (see
+ * `ZL_GPU_DCtx_refMemoryProvider`), and keeps no device memory between calls.
+ *
+ * A provider can serve several contexts. Only a provider from
+ * `ZL_GPU_MemoryProvider_createPerCall`, or from a description whose functions
+ * are thread-safe, can serve two calls at the same time.
+ */
+typedef struct ZL_GPU_MemoryProvider_s ZL_GPU_MemoryProvider;
+
+/**
+ * @brief Creates a provider that calls the functions of @p desc.
+ *
+ * The provider copies @p desc and takes ownership of `desc->opaque`, even if
+ * this function fails. It calls `opaque.freeFn` exactly once: in
+ * `ZL_GPU_MemoryProvider_free`, or before it returns NULL.
+ *
+ * @return Pointer to new provider, or NULL if @p desc, its `allocate`, or its
+ * `release` is NULL, or on allocation failure.
+ */
+ZL_GPU_MemoryProvider* ZL_GPU_MemoryProvider_create(
+        const ZL_GPU_MemoryProviderDesc* desc);
+
+/**
+ * @brief Creates a provider that allocates the memory of each call in the
+ * order of the call's stream, and frees it in the same order when the call
+ * releases it.
+ *
+ * No memory outlives its call. The provider keeps no state, so several threads
+ * can use it at the same time.
+ *
+ * @return Pointer to new provider, or NULL on allocation failure.
+ */
+ZL_GPU_MemoryProvider* ZL_GPU_MemoryProvider_createPerCall(void);
+
+/**
+ * @brief Frees a provider.
+ *
+ * Does nothing if @p provider is NULL.
+ */
+void ZL_GPU_MemoryProvider_free(ZL_GPU_MemoryProvider* provider);
 
 /** A GPU decompression context. */
 typedef struct ZL_GPU_DCtx_s ZL_GPU_DCtx;
@@ -53,13 +152,26 @@ void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
 void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
 
 /**
+ * @brief Attach the provider that gives the device memory of each
+ * decompression of the context.
+ *
+ * The provider is referenced (not owned) by the DCtx. The caller must ensure
+ * the provider stays valid until the DCtx is freed or references another
+ * provider. NULL selects the built-in per-call provider, which is the default.
+ * The built-in provider allocates and frees the memory of each call as a
+ * provider from `ZL_GPU_MemoryProvider_createPerCall` does.
+ */
+void ZL_GPU_DCtx_refMemoryProvider(
+        ZL_GPU_DCtx* dctx,
+        ZL_GPU_MemoryProvider* memory);
+
+/**
  * One compressed frame, in device memory, in host memory, or in both.
  *
  * At least one copy must be non-NULL, and two copies must hold the same bytes.
  * The decoder plans from the host copy when there is one, so it reads nothing
  * back from the device. It decodes from the device copy. Without one, it
- * copies the host copy to device memory that it allocates in the order of the
- * stream.
+ * copies the host copy to device memory from the provider of the context.
  *
  * Without a host copy, the decoder copies the whole frame to the host to plan
  * it, and waits once for all such frames of a call. This is temporary: a
@@ -87,9 +199,15 @@ typedef struct {
  * is not valid fails before an upload starts.
  *
  * The frames decode with one plan, so they share the host work and the
- * kernel launches of one decode. The frames without a device copy go to one
- * device allocation, and frames that are back to back in host memory share one
- * copy.
+ * kernel launches of one decode. The frames without a device copy go back to
+ * back to device memory, and frames that are back to back in host memory share
+ * one copy.
+ *
+ * The decode takes the device memory for those frames and for its workspace
+ * from the provider that the context references, by default the built-in
+ * per-call provider (see `ZL_GPU_DCtx_refMemoryProvider`). The context keeps
+ * no device memory between calls. The caller chooses the provider, so the
+ * caller decides whether the memory outlives the call.
  *
  * It decodes only frames with one serial output. Any other frame returns
  * `temporaryLibraryLimitation`.
@@ -102,11 +220,11 @@ typedef struct {
  * `cudaStream_t`, or NULL for the runtime's default stream.
  * @returns The decompressed size of every frame together, or the first error.
  * It returns `parameter_invalid` if the context has no device, if
- * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, or
- * if a frame has no copy. The frames without a device copy need the sum of
- * their @c srcSize in device memory, in one allocation in the order of
- * @p stream. If the runtime cannot allocate it, the result is `allocation`, or
- * `temporaryLibraryLimitation` if the runtime cannot allocate at all.
+ * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, if
+ * a frame has no copy, or if @p stream belongs to another device. If the
+ * provider cannot give the memory, the result is `allocation`. The built-in
+ * per-call provider and a provider from `ZL_GPU_MemoryProvider_createPerCall`
+ * return `temporaryLibraryLimitation` if the runtime cannot allocate at all.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,

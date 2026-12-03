@@ -4,8 +4,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <vector>
 
@@ -70,7 +72,141 @@ ZL_Report copyToHostOnCurrentDevice(
     return ZL_returnSuccess();
 }
 
+/**
+ * Creates a memory pool on @p device whose release threshold is
+ * @c UINT64_MAX, so that the pool keeps the memory of freed blocks for later
+ * allocations. With the default threshold of 0, a pool returns that memory to
+ * the driver at each synchronization.
+ */
+cudaError_t createPrivatePool(int device, cudaMemPool_t& pool)
+{
+    cudaMemPoolProps props{};
+    props.allocType     = cudaMemAllocationTypePinned;
+    props.handleTypes   = cudaMemHandleTypeNone;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id   = device;
+    // During a stream capture in global mode, the runtime rejects the creation
+    // of a pool. Relaxed mode on this thread allows it, and the creation
+    // enqueues no work on a stream.
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaError_t result         = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (result != cudaSuccess) {
+        return result;
+    }
+    cudaMemPool_t created = nullptr;
+    result                = cudaMemPoolCreate(&created, &props);
+    if (result == cudaSuccess) {
+        uint64_t threshold = UINT64_MAX;
+        result             = cudaMemPoolSetAttribute(
+                created, cudaMemPoolAttrReleaseThreshold, &threshold);
+        if (result == cudaSuccess) {
+            pool = created;
+        } else {
+            (void)cudaMemPoolDestroy(created);
+        }
+    }
+    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    return result;
+}
+
+/**
+ * The private pool of each CUDA device that one @c CudaDevice allocates on, by
+ * device ordinal. The first call to @c ofCurrentDevice sizes the table, so a
+ * device that never allocates never queries the device count.
+ */
+class PrivatePools {
+   public:
+    PrivatePools()                               = default;
+    PrivatePools(const PrivatePools&)            = delete;
+    PrivatePools& operator=(const PrivatePools&) = delete;
+    PrivatePools(PrivatePools&&)                 = delete;
+    PrivatePools& operator=(PrivatePools&&)      = delete;
+
+    ~PrivatePools()
+    {
+        // Work that is still queued on a stream can use a block whose
+        // cudaFreeAsync has not completed. Destroying the pool is still safe:
+        // while a block of the pool is not freed, or its free has not
+        // completed, cudaMemPoolDestroy returns at once, and CUDA releases the
+        // memory of the pool when no such block remains. During a stream
+        // capture in global mode, the runtime rejects the destruction of a
+        // pool and invalidates the capture, so the destruction also runs in
+        // relaxed mode on this thread.
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool relaxed =
+                cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+        for (std::atomic<cudaMemPool_t>& slot : pools_) {
+            cudaMemPool_t const pool = slot.load(std::memory_order_relaxed);
+            if (pool != nullptr && cudaMemPoolDestroy(pool) != cudaSuccess) {
+                clearLastError();
+            }
+        }
+        if (relaxed) {
+            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        } else {
+            clearLastError();
+        }
+    }
+
+    /**
+     * Sets @p pool to the private pool of the current device, and creates the
+     * pool at the first call for that device. Several threads can call it at
+     * the same time.
+     */
+    cudaError_t ofCurrentDevice(cudaMemPool_t& pool);
+
+   private:
+    std::mutex creating_;
+    std::atomic<bool> sized_{ false };
+    std::vector<std::atomic<cudaMemPool_t>> pools_;
+};
+
+cudaError_t PrivatePools::ofCurrentDevice(cudaMemPool_t& pool)
+{
+    int device         = 0;
+    cudaError_t result = cudaGetDevice(&device);
+    if (result != cudaSuccess) {
+        return result;
+    }
+    if (device < 0) {
+        return cudaErrorInvalidDevice;
+    }
+    const auto ordinal = static_cast<size_t>(device);
+    if (sized_.load(std::memory_order_acquire) && ordinal < pools_.size()) {
+        pool = pools_.at(ordinal).load(std::memory_order_acquire);
+        if (pool != nullptr) {
+            return cudaSuccess;
+        }
+    }
+    const std::lock_guard<std::mutex> lock{ creating_ };
+    if (!sized_.load(std::memory_order_relaxed)) {
+        int count = 0;
+        result    = cudaGetDeviceCount(&count);
+        if (result != cudaSuccess) {
+            return result;
+        }
+        pools_ = std::vector<std::atomic<cudaMemPool_t>>(
+                static_cast<size_t>(count));
+        sized_.store(true, std::memory_order_release);
+    }
+    if (ordinal >= pools_.size()) {
+        return cudaErrorInvalidDevice;
+    }
+    std::atomic<cudaMemPool_t>& slot = pools_.at(ordinal);
+    pool                             = slot.load(std::memory_order_relaxed);
+    if (pool != nullptr) {
+        return cudaSuccess;
+    }
+    result = createPrivatePool(device, pool);
+    if (result != cudaSuccess) {
+        return result;
+    }
+    slot.store(pool, std::memory_order_release);
+    return cudaSuccess;
+}
+
 ZL_Report allocateOnCurrentDevice(
+        PrivatePools& pools,
         size_t size,
         size_t alignment,
         cudaStream_t stream,
@@ -82,18 +218,22 @@ ZL_Report allocateOnCurrentDevice(
         ptr_d = nullptr;
         return ZL_returnSuccess();
     }
-    void* allocation_d       = nullptr;
-    cudaError_t const result = cudaMallocAsync(&allocation_d, size, stream);
+    void* allocation_d = nullptr;
+    cudaMemPool_t pool = nullptr;
+    cudaError_t result = pools.ofCurrentDevice(pool);
+    if (result == cudaSuccess) {
+        result = cudaMallocFromPoolAsync(&allocation_d, size, pool, stream);
+    }
     if (result == cudaErrorNotSupported) {
         // The device has no stream-ordered memory pool.
         clearLastError();
         ZL_ERR(temporaryLibraryLimitation,
-               "cudaMallocAsync is not supported on this device");
+               "Stream-ordered memory pools are not supported on this device");
     }
     if (result != cudaSuccess) {
         clearLastError();
         ZL_ERR(allocation,
-               "cudaMallocAsync(%zu) failed: %s",
+               "Allocating %zu bytes from the private pool failed: %s",
                size,
                cudaGetErrorString(result));
     }
@@ -104,7 +244,7 @@ ZL_Report allocateOnCurrentDevice(
             clearLastError();
         }
         ZL_ERR(allocation,
-               "cudaMallocAsync returned an address not aligned to %zu",
+               "cudaMallocFromPoolAsync returned an address not aligned to %zu",
                alignment);
     }
     ptr_d = allocation_d;
@@ -331,7 +471,11 @@ class CudaDevice final : public Device {
             void*& ptr_d) override
     {
         return allocateOnCurrentDevice(
-                size, alignment, static_cast<cudaStream_t>(native), ptr_d);
+                pools_,
+                size,
+                alignment,
+                static_cast<cudaStream_t>(native),
+                ptr_d);
     }
 
     void doDeallocate(void* ptr_d, void* native) noexcept override
@@ -373,6 +517,9 @@ class CudaDevice final : public Device {
     {
         return joinOnCurrentDevice(static_cast<cudaStream_t>(native), branches);
     }
+
+   private:
+    PrivatePools pools_;
 };
 
 } // namespace

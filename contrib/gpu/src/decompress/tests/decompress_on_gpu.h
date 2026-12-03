@@ -22,9 +22,11 @@ std::string decompressOnGpu(
         size_t dstCapacity,
         ZL_ErrorCode& code);
 
-/// As decompressOnGpu, but decodes with ZL_GPU_DCtx_decompress and @p dctx.
+/// As decompressOnGpu, but decodes with ZL_GPU_DCtx_decompress, @p dctx, and
+/// @p stream.
 std::string decompressOnGpuWithDCtx(
         ZL_GPU_DCtx* dctx,
+        void* stream,
         const std::string& frame,
         size_t dstCapacity,
         ZL_ErrorCode& code);
@@ -37,8 +39,8 @@ std::string decompressHostFrameOnGpu(
         ZL_ErrorCode& code);
 
 /**
- * Copies each of @p frames and its jump table to device memory, decodes them
- * all with one ZL_CUDA_decompress call, frame i into a device buffer of
+ * Copies each of @p frames to device memory, decodes them all with one
+ * ZL_CUDA_decompress call, frame i into a device buffer of
  * @p dstCapacities[i] bytes, and returns the decoded bytes of each frame.
  * Sets @p code to the error code, and returns nothing on an error.
  */
