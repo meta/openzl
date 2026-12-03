@@ -12,6 +12,9 @@
 // histogram param carries a `ZL_Histogram const*`; the ctable param a
 // `HUF_CElt const*`. Consumed by nodes outside this codec (e.g. pivco_huffman),
 // so they live in the header rather than the binding's .c file.
+// They are an internal hand-off between the graph and the nodes it drives,
+// and only ever travel by reference, so read them from the ref params only:
+// a copy param under these IDs is not one of ours and must not be used.
 #define ENTROPY_HISTORAM_PID 246
 #define ENTROPY_HUF_CTABLE_PID 247
 
