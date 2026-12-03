@@ -4,9 +4,6 @@ import type {RunConfig, RunState} from './benchmarkTypes.ts';
 import {fetchSample} from './fetchSample.ts';
 import {runBenchmark} from './runBenchmark.ts';
 
-/** A run's setup without its input, which the sample brings with it. */
-export type RunSetup = Omit<RunConfig, 'input'>;
-
 /**
  * What a build changes about the page. Every field is optional: the browser
  * leaves them all out and gets the defaults, and the desktop app fills in its
@@ -40,8 +37,8 @@ export interface Backend {
   /** Where the profiles come from when it is not the WASM worker. */
   readonly loadProfiles: (() => Promise<unknown>) | undefined;
   run(config: RunConfig, onState: (state: RunState) => void): void;
-  /** Gets the sample, and resolves to what runs it. */
-  loadSample(): Promise<(setup: RunSetup, onState: (state: RunState) => void) => void>;
+  /** Gets the sample */
+  loadSample(): Promise<File>;
 }
 
 export const webBackend: Backend = {
@@ -50,12 +47,7 @@ export const webBackend: Backend = {
   run: (config, onState) => {
     runBenchmark(config, onState);
   },
-  loadSample: async () => {
-    const input = await fetchSample();
-    return (setup, onState) => {
-      runBenchmark({input, ...setup}, onState);
-    };
-  },
+  loadSample: fetchSample,
 };
 
 /** Whether this is the desktop app, known without loading any of its code. */
