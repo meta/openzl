@@ -5,8 +5,8 @@
 'use strict';
 
 // Run with Electron after `yarn build:renderer` and `yarn build:native`:
-// drives the real page the way a user would. It turns training off, clicks the
-// sample button, and waits for the run to fill in the results table and the
+// drives the real page the way a user would. It picks the sample in step 1,
+// checks the page shows it, then runs it and waits for the results table and the
 // charts, so the whole path from the page through the backend to `zli` and
 // back is exercised together. Then it runs every profile the app offers on
 // its own, each on a file it can parse.
@@ -35,6 +35,7 @@ app.on('web-contents-created', (_event, contents) => {
 require('../main.cjs');
 const {DESKTOP_PROFILES} = require('../profiles.cjs');
 const {profileInput} = require('./profile-inputs.cjs');
+const sample = require('../../../../tools/web/compression_playground/src/bundledSample.json');
 
 const TIMEOUT_MS = 5 * 60_000;
 // For the whole test, which a hung page call would otherwise never end.
@@ -48,7 +49,10 @@ const DONE_LINE = `(() => {
 })()`;
 
 const SAMPLE_BUTTON = `[...document.querySelectorAll('button')]
-  .find((button) => button.textContent.trim() === 'Try a sample')`;
+  .find((button) => button.textContent.trim() === 'Use a sample')`;
+const RUN_BUTTON = `[...document.querySelectorAll('button')]
+  .find((button) => button.textContent.trim() === 'Run benchmark')`;
+const DROPZONE_TEXT = `document.querySelector('[data-testid="upload-dropzone"]').innerText`;
 
 async function mainWindow() {
   const deadline = Date.now() + TIMEOUT_MS;
@@ -163,37 +167,53 @@ async function readResults(window, points) {
   }
 }
 
-async function main() {
-  const window = await mainWindow();
-  const page = (expression) => window.webContents.executeJavaScript(expression);
-
+/** Clicks the sample link and checks step 1 now shows the sample as the chosen file. */
+async function chooseSample(window) {
   await waitFor(window, `${SAMPLE_BUTTON} !== undefined`, 'the sample button');
-  await turnOffTraining(window);
+  await window.webContents.executeJavaScript(`${SAMPLE_BUTTON}.click()`);
+  const chosen = await waitFor(
+    window,
+    `${DROPZONE_TEXT}.includes(${JSON.stringify(sample.name)}) && ${DROPZONE_TEXT}`,
+    `${sample.name} to be chosen`,
+  );
+  // The dropzone shows the file's size before "Choose another file".
+  const shownSize = /([\d.]+ [KMGT]?B) ·/.exec(chosen)?.[1];
+  assert.ok(shownSize !== undefined, `No size shown for the sample in: ${chosen}`);
+  return shownSize;
+}
 
+/** Runs OpenZL, zstd and gzip on the chosen sample and checks the app measured the installed file. */
+async function runSample(window, shownSize) {
+  await turnOffTraining(window);
   // zstd and gzip default to six levels each. One each makes the expected
-  // result exact: one measurement per compressor, so a compressor that
-  // measured nothing cannot hide behind the others' extra rows.
+  // result exact: one measurement per compressor.
   await pickOnlyLevelOne(window, 2, 'zstd');
   await pickOnlyLevelOne(window, 3, 'gzip');
 
-  await page(`${SAMPLE_BUTTON}.click()`);
+  await window.webContents.executeJavaScript(`${RUN_BUTTON}.click()`);
 
   const done = await waitFor(window, DONE_LINE, 'the run to finish');
   const {rows, ...results} = await readResults(window, 3);
-  // The first row header names the compressor.
   results.compressors = rows.map(([compressor]) => compressor).sort();
 
-  // Exactly one measurement each for OpenZL, zstd and gzip, in the table and
-  // in both charts.
   assert.deepEqual({succeeded: done.succeeded, failed: done.failed}, {succeeded: 3, failed: 0});
-  assert.doesNotMatch(results.chosen, /sra0\.bin/);
+  // The page's placeholder has no bytes, so a matching size means the backend read the installed sample.
+  assert.equal(done.size, shownSize, 'measured input size');
   assert.deepEqual(results.compressors, ['OpenZL', 'gzip', 'zstd']);
   assert.equal(results.compressionPoints, 3, 'compression chart points');
   assert.equal(results.decompressionPoints, 3, 'decompression chart points');
+  return {...done, ...results};
+}
+
+async function main() {
+  const window = await mainWindow();
+
+  const shownSize = await chooseSample(window);
+  const sampleRun = await runSample(window, shownSize);
 
   const profiles = await runEveryProfile(window);
 
-  process.stdout.write(`${JSON.stringify({ok: true, ...done, ...results, profiles}, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify({ok: true, ...sampleRun, profiles}, null, 2)}\n`);
 }
 
 /**
@@ -271,9 +291,7 @@ function profileSmokeTest(profile, input) {
       `document.querySelector('[data-testid="upload-dropzone"]').innerText.includes(${JSON.stringify(path.basename(input))})`,
       `${path.basename(input)} to be chosen`,
     );
-    await page(
-      `[...document.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Run benchmark').click()`,
-    );
+    await page(`${RUN_BUTTON}.click()`);
 
     // A run whose every measurement failed ends in an error, not a done line.
     const done = await waitFor(
