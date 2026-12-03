@@ -132,6 +132,7 @@ function OpenZlOptions({
                     flexShrink={0}
                     disabled={isTraining}>
                     <NativeSelect.Field
+                      name={`openzl-level-${row.id}`}
                       aria-label={`OpenZL level for row ${position}`}
                       height="32px"
                       fontSize="13px"
@@ -189,6 +190,7 @@ function OpenZlOptions({
                 </Text>
                 <NativeSelect.Root width="72px" flexShrink={0} disabled={!row.trainRequested || !canTrain}>
                   <NativeSelect.Field
+                    name={`trained-candidates-${row.id}`}
                     aria-label={`Number of trained candidates for row ${position}`}
                     height="28px"
                     fontSize="12px"
@@ -327,6 +329,7 @@ function ProfileSelect({row, position, onPatch, unavailableHeading}: OpenZlRowPr
           onPatch(row.id, row.compressor, {profile: next});
         }
       }}>
+      <Select.HiddenSelect />
       <Select.Label srOnly>Profile for row {position}</Select.Label>
       {/* The indicator group must sit beside the trigger inside the control:
           it is absolutely positioned and the control is the only positioned
@@ -603,6 +606,7 @@ function CompressorRowCard({
                 onCompressorChange(row.id, name as CompressorName);
               }
             }}>
+            <Select.HiddenSelect />
             <Select.Label srOnly>Compressor for row {position}</Select.Label>
             <Select.Control>
               <Select.Trigger
