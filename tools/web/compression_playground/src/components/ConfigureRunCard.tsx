@@ -6,6 +6,7 @@ import {
   Box,
   Button,
   Checkbox,
+  Collapsible,
   IconButton,
   NativeSelect,
   Popover,
@@ -87,6 +88,7 @@ function OpenZlOptions({
   // pytorch, which the browser cannot run at all.
   const canTrain = isTrainableProfile(row.profile);
   const isTraining = row.trainRequested && canTrain;
+  const [guideOpen, setGuideOpen] = useState(position === 1);
   return (
     <Box borderRadius="6px" overflow="hidden">
       <chakra.button
@@ -130,6 +132,7 @@ function OpenZlOptions({
                     flexShrink={0}
                     disabled={isTraining}>
                     <NativeSelect.Field
+                      name={`openzl-level-${row.id}`}
                       aria-label={`OpenZL level for row ${position}`}
                       height="32px"
                       fontSize="13px"
@@ -187,6 +190,7 @@ function OpenZlOptions({
                 </Text>
                 <NativeSelect.Root width="72px" flexShrink={0} disabled={!row.trainRequested || !canTrain}>
                   <NativeSelect.Field
+                    name={`trained-candidates-${row.id}`}
                     aria-label={`Number of trained candidates for row ${position}`}
                     height="28px"
                     fontSize="12px"
@@ -206,25 +210,61 @@ function OpenZlOptions({
               </Box>
             </Box>
 
-            <Box
-              display="flex"
-              gap="8px"
-              alignItems="center"
+            <Collapsible.Root
+              open={guideOpen}
+              onOpenChange={(details) => setGuideOpen(details.open)}
               bg="pg.accentBg"
               borderWidth="1px"
               borderColor="pg.infoBorder"
               borderRadius="6px"
               px="10px"
               py="8px">
-              <Box aria-hidden="true" color="pg.accent" flexShrink={0}>
-                <LuInfo size={14} />
-              </Box>
-              <Text color="pg.secondary" fontSize="11px" lineHeight="1.4" m={0}>
-                {canTrain
-                  ? 'Training builds a compression graph optimized for your data, using the selected profile as a starting point. This can take a while.'
-                  : `Training is not supported for the ${row.profile} profile`}
-              </Text>
-            </Box>
+              <Collapsible.Trigger
+                display="flex"
+                gap="8px"
+                alignItems="center"
+                width="100%"
+                cursor="pointer"
+                color="pg.ink"
+                fontSize="12px"
+                fontWeight="semibold">
+                <Box aria-hidden="true" color="pg.accent">
+                  <LuInfo size={14} />
+                </Box>
+                <Box flex="1" textAlign="left">
+                  How to set up OpenZL
+                </Box>
+                <Box aria-hidden="true" color="pg.secondary">
+                  {guideOpen ? <LuChevronDown size={12} /> : <LuChevronRight size={12} />}
+                </Box>
+              </Collapsible.Trigger>
+              <Collapsible.Content>
+                <VStack
+                  align="stretch"
+                  gap="8px"
+                  color="pg.secondary"
+                  fontSize="11px"
+                  lineHeight="1.4"
+                  mt="6px"
+                  pl="22px">
+                  <Text>
+                    OpenZL builds a compressor specialized for your data&apos;s format, so it shines on structured data.
+                  </Text>
+                  <Text>
+                    <b>Profile: </b>pick the one that matches your file.
+                  </Text>
+                  <Text>
+                    <b>Training: </b>
+                    {canTrain
+                      ? 'builds a compression graph tailored to your file. Note that training can be slow.'
+                      : `not supported for the ${row.profile} profile.`}
+                  </Text>
+                  <Text>
+                    Not sure? Start with the default: <b>serial</b> profile with <b>training</b> on.
+                  </Text>
+                </VStack>
+              </Collapsible.Content>
+            </Collapsible.Root>
           </VStack>
         </Box>
       )}
@@ -289,6 +329,7 @@ function ProfileSelect({row, position, onPatch, unavailableHeading}: OpenZlRowPr
           onPatch(row.id, row.compressor, {profile: next});
         }
       }}>
+      <Select.HiddenSelect />
       <Select.Label srOnly>Profile for row {position}</Select.Label>
       {/* The indicator group must sit beside the trigger inside the control:
           it is absolutely positioned and the control is the only positioned
@@ -565,6 +606,7 @@ function CompressorRowCard({
                 onCompressorChange(row.id, name as CompressorName);
               }
             }}>
+            <Select.HiddenSelect />
             <Select.Label srOnly>Compressor for row {position}</Select.Label>
             <Select.Control>
               <Select.Trigger

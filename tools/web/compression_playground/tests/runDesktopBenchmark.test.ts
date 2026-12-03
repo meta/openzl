@@ -3,9 +3,15 @@
 // @vitest-environment node
 
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import type {BenchmarkJob, CompressorConfig, JobResult, RunMessage, RunState} from '../src/benchmarkTypes.ts';
-import type {DesktopRunConfig, DesktopRunRequest, OpenZLDesktopBridge} from '../src/desktop.ts';
-import {BUNDLED_SAMPLE} from '../src/sample.ts';
+import type {
+  BenchmarkJob,
+  CompressorConfig,
+  JobResult,
+  RunConfig,
+  RunMessage,
+  RunState,
+} from '../src/benchmarkTypes.ts';
+import type {DesktopRunConfig, OpenZLDesktopBridge} from '../src/desktop.ts';
 
 /**
  * A stand-in for the preload bridge. The test decides when the backend says
@@ -51,10 +57,7 @@ const OPENZL_JOB: BenchmarkJob = {
   training: null,
 };
 
-function configWith(
-  compressors: readonly CompressorConfig[],
-  input: DesktopRunRequest['input'] = new File(['x'], 'data.bin'),
-): DesktopRunRequest {
+function configWith(compressors: readonly CompressorConfig[], input: File = new File(['x'], 'data.bin')): RunConfig {
   return {input, compressors, iterations: 3};
 }
 
@@ -89,8 +92,9 @@ const settle = () => vi.advanceTimersByTimeAsync(0);
 // Fresh each time: the executor refuses a second run while one is in flight,
 // and that is module state a test must not inherit from the one before.
 let runDesktopBenchmark: typeof import('../src/runDesktopBenchmark.ts').runDesktopBenchmark;
+let BUNDLED_SAMPLE_PLACEHOLDER: File;
 
-function run(config: DesktopRunRequest, bridge: OpenZLDesktopBridge) {
+function run(config: RunConfig, bridge: OpenZLDesktopBridge) {
   const states: RunState[] = [];
   runDesktopBenchmark(config, bridge, (state) => states.push(state));
   return {states, last: () => states[states.length - 1]};
@@ -100,6 +104,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.resetModules();
   ({runDesktopBenchmark} = await import('../src/runDesktopBenchmark.ts'));
+  ({BUNDLED_SAMPLE_PLACEHOLDER} = await import('../src/sample.ts'));
 });
 
 afterEach(() => {
@@ -216,10 +221,14 @@ describe('runDesktopBenchmark', () => {
 
   it('asks the backend for the bundled sample, leaving its path to the main process', async () => {
     const {bridge, started} = fakeBridge();
-    run(configWith([OPENZL], BUNDLED_SAMPLE), bridge);
+    run(configWith([OPENZL], BUNDLED_SAMPLE_PLACEHOLDER), bridge);
     await settle();
 
-    expect(started[0]?.config.input).toEqual(BUNDLED_SAMPLE);
+    expect(started[0]?.config.input).toEqual({
+      kind: 'bundled-sample',
+      name: BUNDLED_SAMPLE_PLACEHOLDER.name,
+      size: BUNDLED_SAMPLE_PLACEHOLDER.size,
+    });
   });
 
   it('starts no second run while one is in flight, and frees the next once it ends', async () => {

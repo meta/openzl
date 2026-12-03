@@ -1,11 +1,14 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import type {BundledSample} from './desktop.ts';
 import sample from './bundledSample.json';
 
 /**
- * The OpenZL example file the desktop app installs. `bundledSample.json` names
- * it for both the page and the main process; the page only needs its name and
- * size, to name it to the backend.
+ * Represents the desktop app's bundled sample so UI can display it like
+ * any other file. The backend reads the sample directly, so this placeholder
+ * has no contents. Its `size` is overridden to match the installed file.
+ *
+ * Always pass this exact object. `inputForFile` recognizes it with `===`
+ * and treats a copy as an ordinary file.
  */
-export const BUNDLED_SAMPLE: BundledSample = {kind: 'bundled-sample', name: sample.name, size: sample.size};
+export const BUNDLED_SAMPLE_PLACEHOLDER = new File([], sample.name);
+Object.defineProperty(BUNDLED_SAMPLE_PLACEHOLDER, 'size', {value: sample.size});

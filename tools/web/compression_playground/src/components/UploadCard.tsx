@@ -1,25 +1,44 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useRef, useState} from 'react';
-import {Box, IconButton, Input, Text, VStack} from '@chakra-ui/react';
-import {LuCloudUpload, LuX} from 'react-icons/lu';
+import {useId, useRef, useState} from 'react';
+import {Box, IconButton, Input, Link, Portal, Text, Tooltip, VStack, useRecipe, useSlotRecipe} from '@chakra-ui/react';
+import {LuArrowRight, LuCloudUpload, LuX} from 'react-icons/lu';
 import StepCard from './StepCard.tsx';
 import {formatFileSize} from '../fileSize.ts';
+
+/** What the sample is, and where it comes from. */
+const SAMPLE_DESCRIPTION = 'Part of the SAO star catalog, from the';
+const SAMPLE_CORPUS = 'Silesia compression corpus';
+const SAMPLE_CORPUS_URL = 'https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia';
 
 interface UploadCardProps {
   file: File | null;
   onFileChange: (file: File | null) => void;
-  /** Set while a run is in flight, so the file cannot change under it. */
+  /** Chooses the sample as the file, rejecting if it cannot; null hides the link. */
+  onTrySample?: (() => Promise<void>) | null;
+  sampleLoading?: boolean;
+  /** Set while a run or the sample is in flight, so the file cannot change under it. */
   disabled?: boolean;
 }
 
-export default function UploadCard({file, onFileChange, disabled = false}: UploadCardProps) {
+export default function UploadCard({
+  file,
+  onFileChange,
+  onTrySample = null,
+  sampleLoading = false,
+  disabled = false,
+}: UploadCardProps) {
   const [isDragging, setIsDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const helperTooltip = useSlotRecipe({key: 'helperTooltip'})();
+  const inlineLink = useRecipe({key: 'inlineLink'})();
+  const sampleDescriptionId = useId();
+  const [sampleError, setSampleError] = useState<string | null>(null);
 
   // The input holds onto the last file it picked, so a selection changed from
   // anywhere else has to clear it or re-picking that file fires no onChange.
   const selectFile = (next: File | null) => {
+    setSampleError(null);
     onFileChange(next);
     if (inputRef.current) {
       inputRef.current.value = '';
@@ -97,9 +116,11 @@ export default function UploadCard({file, onFileChange, disabled = false}: Uploa
           <Input
             ref={inputRef}
             type="file"
+            name="sample-file"
             disabled={disabled}
             srOnly
             onChange={(event) => {
+              setSampleError(null);
               onFileChange(event.target.files?.[0] ?? null);
             }}
           />
@@ -121,14 +142,14 @@ export default function UploadCard({file, onFileChange, disabled = false}: Uploa
             {file === null ? (
               <>
                 or{' '}
-                <Text as="span" color="pg.accent" textDecoration="underline" textUnderlinePosition="from-font">
+                <Text as="span" css={inlineLink} textDecoration="underline" textUnderlinePosition="from-font">
                   browse your computer
                 </Text>
               </>
             ) : (
               <>
                 {formatFileSize(file.size)} ·{' '}
-                <Text as="span" color="pg.accent" textDecoration="underline" textUnderlinePosition="from-font">
+                <Text as="span" css={inlineLink} textDecoration="underline" textUnderlinePosition="from-font">
                   Choose another file
                 </Text>
               </>
@@ -150,6 +171,64 @@ export default function UploadCard({file, onFileChange, disabled = false}: Uploa
           </IconButton>
         )}
       </Box>
+
+      {onTrySample !== null && (
+        <Text color="pg.secondary" fontSize="14px" m={0}>
+          No file handy?{' '}
+          <Tooltip.Root openDelay={200} interactive positioning={{placement: 'top', gutter: 8}}>
+            <Tooltip.Trigger asChild>
+              <Link asChild css={inlineLink} aria-disabled={disabled || undefined}>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-describedby={sampleDescriptionId}
+                  style={{cursor: disabled ? 'not-allowed' : 'pointer'}}
+                  onClick={() => {
+                    setSampleError(null);
+                    // The sample replaces the file from outside the input, as `selectFile` does.
+                    if (inputRef.current) {
+                      inputRef.current.value = '';
+                    }
+                    onTrySample().catch((error: unknown) => {
+                      setSampleError(error instanceof Error ? error.message : String(error));
+                    });
+                  }}>
+                  {sampleLoading ? 'Loading sample…' : 'Use a sample'}
+                  {!sampleLoading && <LuArrowRight aria-hidden="true" />}
+                </button>
+              </Link>
+            </Tooltip.Trigger>
+            <Portal>
+              <Tooltip.Positioner>
+                <Tooltip.Content css={helperTooltip.content}>
+                  <Tooltip.Arrow>
+                    <Tooltip.ArrowTip css={helperTooltip.arrowTip} />
+                  </Tooltip.Arrow>
+                  {SAMPLE_DESCRIPTION}{' '}
+                  <Link
+                    href={SAMPLE_CORPUS_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    color="inherit"
+                    textDecoration="underline">
+                    {SAMPLE_CORPUS}
+                  </Link>
+                </Tooltip.Content>
+              </Tooltip.Positioner>
+            </Portal>
+          </Tooltip.Root>
+          {/* The tooltip only opens on hover or focus, so what it says is also
+              kept here for a screen reader to announce with the button. */}
+          <Box as="span" id={sampleDescriptionId} srOnly>
+            {`${SAMPLE_DESCRIPTION} ${SAMPLE_CORPUS}`}
+          </Box>
+          {sampleError !== null && (
+            <Text as="span" role="alert" ml="8px" color="pg.danger" fontSize="13px" fontWeight="semibold">
+              {sampleError}
+            </Text>
+          )}
+        </Text>
+      )}
 
       {/* Announced separately: a live region inside the label would compete with
           the label text for the file input's accessible name. */}

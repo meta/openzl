@@ -2,6 +2,7 @@
 
 import type {ProfileMetadata} from '../../../wasm/js/wasm_api.js';
 import type {RunConfig, RunMessage} from './benchmarkTypes.ts';
+import {BUNDLED_SAMPLE_PLACEHOLDER} from './sample.ts';
 import {setWasmProfiles} from './wasmProfiles.ts';
 
 /**
@@ -102,26 +103,15 @@ export const DESKTOP_TRAINED_CANDIDATE_COUNTS: readonly number[] = Array.from({l
 export const DESKTOP_DEFAULT_TRAINED_CANDIDATES = 10;
 
 /**
- * A `RunConfig` for the desktop backend, which can also run the bundled
- * sample. Only desktop code sees the sample as an input; the browser's
- * `RunConfig` is always a `File`.
- */
-export interface DesktopRunRequest extends Omit<RunConfig, 'input'> {
-  readonly input: File | BundledSample;
-}
-
-/**
  * Names the input for the backend, which reads it from disk. A file the user
  * picked or dropped always has a path in Electron; one made in the page does
- * not, and the backend has no way to read it. The bundled sample goes as it
- * is, and the main process supplies its path.
+ * not, and the backend has no way to read it. The bundled sample goes by
+ * name, and the main process supplies its path.
  */
-export function inputForFile(
-  input: DesktopRunRequest['input'],
-  bridge: OpenZLDesktopBridge,
-): DesktopRunConfig['input'] {
-  if ('kind' in input) {
-    return input;
+export function inputForFile(input: File, bridge: OpenZLDesktopBridge): DesktopRunConfig['input'] {
+  // The sample chosen in step 1 has no bytes; the app runs its installed copy.
+  if (input === BUNDLED_SAMPLE_PLACEHOLDER) {
+    return {kind: 'bundled-sample', name: input.name, size: input.size};
   }
   const path = bridge.getPathForFile(input);
   if (path === '') {

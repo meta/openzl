@@ -1,7 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useMemo} from 'react';
-import {Box, Text, useToken} from '@chakra-ui/react';
+import {Fragment, useMemo, useState} from 'react';
+import {Box, HStack, Text, chakra, useToken} from '@chakra-ui/react';
+import {LuDownload} from 'react-icons/lu';
 import {
   CartesianGrid,
   DefaultZIndexes,
@@ -15,19 +16,20 @@ import {
   YAxis,
 } from 'recharts';
 import type {CompressorName} from '../compressors.ts';
-import type {JobResult} from '../benchmarkTypes.ts';
+import type {Candidate, JobResult, OpenZlBenchmarkJob} from '../benchmarkTypes.ts';
 import {
   buildAxis,
   buildSeries,
   chartAxisScales,
   formatRatioTick,
   formatSpeedTick,
+  type AxisScale,
   type ChartScale,
   type ChartPoint,
   type Series,
   type SpeedAxis,
 } from '../charts.ts';
-import {formatRatio, formatSpeed} from '../measurements.ts';
+import {formatRatio, formatSpeed, measurementKey} from '../measurements.ts';
 import {CODEC_COLOR} from '../theme.ts';
 
 /**
@@ -52,19 +54,185 @@ function useChartColors() {
   return {codec, line, label, surface};
 }
 
-function PointTooltip({active, payload}: {active?: boolean; payload?: {payload: ChartPoint}[]}) {
+/** Browsers start the download asynchronously after `click()`, so revoking immediately can cancel it. */
+const REVOKE_DOWNLOAD_URL_DELAY_MS = 30_000;
+
+function getTrainedCompressorFileName(job: OpenZlBenchmarkJob, candidate: Candidate): string {
+  return `${job.profile}-trained-${String(candidate.index)}.zlc`;
+}
+
+function downloadCompressor(serializedCompressor: Uint8Array, job: OpenZlBenchmarkJob, candidate: Candidate) {
+  const url = URL.createObjectURL(new Blob([new Uint8Array(serializedCompressor)]));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = getTrainedCompressorFileName(job, candidate);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), REVOKE_DOWNLOAD_URL_DELAY_MS);
+}
+
+/** The `zli compress` flags that reproduce a point: a trained candidate runs from its downloaded file. */
+function getZliCommand(job: OpenZlBenchmarkJob, candidate: Candidate | null): string {
+  const compressor = candidate === null ? `--profile ${job.profile}` : '--compressor <trained-compressor>';
+  const level = candidate === null ? ` --level ${String(job.level)}` : ``;
+  return `zli compress <input> ${compressor}${level}`;
+}
+
+/** A log axis's midpoint is the geometric mean of its ends. */
+function axisMidpoint([low, high]: readonly [number, number], scale: AxisScale): number {
+  return scale === 'log' ? Math.sqrt(low * high) : (low + high) / 2;
+}
+
+function PointTooltip({
+  active,
+  payload,
+  results,
+  xDomain,
+  yDomain,
+  xScale,
+  yScale,
+  onPointerInside,
+}: {
+  active?: boolean;
+  payload?: {payload: ChartPoint}[];
+  results: readonly JobResult[];
+  xDomain: readonly [number, number];
+  yDomain: readonly [number, number];
+  xScale: AxisScale;
+  yScale: AxisScale;
+  onPointerInside: (inside: boolean) => void;
+}) {
   const point = payload?.[0]?.payload;
   if (active !== true || point === undefined) {
     return null;
   }
+  const measured = results.find((one) => measurementKey(one) === point.key);
+  if (measured === undefined) {
+    return null;
+  }
+  const job = measured.job.compressor === 'OpenZL' ? measured.job : null;
+  const candidate = measured.candidate;
+  const serializedCompressor = measured.serializedCompressor;
+  const downloadable = job !== null && candidate !== null && serializedCompressor !== undefined;
+  const metrics = [
+    ['Ratio', formatRatio(measured.ratio)],
+    ['Compress speed', formatSpeed(measured.compressMBps)],
+    ['Decompress speed', formatSpeed(measured.decompressMBps)],
+  ];
+  // Opens away from the middle vertically, so it covers the edge rather than
+  // other points, and toward it horizontally, so it stays inside the plot.
+  // The caret is 10px wide and inset 12px, so shifting the card 17px puts the caret on the point.
+  const above = point.y >= axisMidpoint(yDomain, yScale);
+  const right = point.x < axisMidpoint(xDomain, xScale);
   return (
-    <Box bg="pg.surface" borderWidth="1px" borderColor="pg.border" borderRadius="6px" px="10px" py="6px" boxShadow="sm">
-      <Text fontSize="12px" fontWeight="bold" color="pg.ink" m={0}>
-        {point.label}
-      </Text>
-      <Text fontSize="12px" color="pg.secondary" m={0} whiteSpace="nowrap">
-        {formatRatio(point.y)} at {formatSpeed(point.x)}
-      </Text>
+    <Box
+      role="group"
+      aria-label={point.label}
+      data-placement={above ? 'above' : 'below'}
+      data-align={right ? 'start' : 'end'}
+      display="flex"
+      flexDirection={above ? 'column' : 'column-reverse'}
+      transform={`translate(${right ? '-17px' : 'calc(-100% + 17px)'}, ${above ? '-100%' : '0'})`}
+      pointerEvents="auto"
+      onMouseEnter={() => {
+        onPointerInside(true);
+      }}
+      onMouseLeave={() => {
+        onPointerInside(false);
+      }}>
+      <Box
+        bg="pg.surface"
+        borderWidth="1px"
+        borderColor="pg.border"
+        borderRadius="6px"
+        boxShadow="sm"
+        fontSize="12px"
+        maxW="220px">
+        <HStack gap="6px" px="10px" py="6px">
+          <Box
+            boxSize="8px"
+            flexShrink={0}
+            borderRadius="full"
+            bg={CODEC_COLOR[measured.job.compressor]}
+            aria-hidden="true"
+          />
+          <Text fontWeight="bold" color="pg.ink" m={0}>
+            {point.label}
+          </Text>
+        </HStack>
+        <Box borderTopWidth="1px" borderColor="pg.border" px="10px" py="6px">
+          {metrics.map(([label, value]) => (
+            <HStack key={label} justify="space-between" gap="16px">
+              <Text color="pg.secondary" m={0}>
+                {label}
+              </Text>
+              <Text fontWeight="bold" color="pg.ink" m={0}>
+                {value}
+              </Text>
+            </HStack>
+          ))}
+        </Box>
+        {downloadable && (
+          <Box borderTopWidth="1px" borderColor="pg.border" px="10px" py="6px">
+            <chakra.button
+              type="button"
+              display="inline-flex"
+              alignItems="center"
+              gap="4px"
+              color="pg.accent"
+              textDecoration="underline"
+              cursor="pointer"
+              onClick={() => {
+                downloadCompressor(serializedCompressor, job, candidate);
+              }}>
+              <LuDownload aria-hidden />
+              Download trained compressor
+            </chakra.button>
+          </Box>
+        )}
+        {job !== null && (candidate === null || downloadable) && (
+          <Box borderTopWidth="1px" borderColor="pg.border" px="10px" py="6px">
+            <Text
+              color="pg.muted"
+              fontSize="11px"
+              fontWeight="bold"
+              textTransform="uppercase"
+              letterSpacing="0.04em"
+              m={0}
+              mb="4px">
+              Run this yourself
+            </Text>
+            <Text
+              fontFamily="mono"
+              color="pg.ink"
+              bg="pg.canvas"
+              borderRadius="4px"
+              px="8px"
+              py="6px"
+              m={0}
+              userSelect="text">
+              {getZliCommand(job, candidate)
+                .split(' ')
+                .map((part, index) => (
+                  <Fragment key={index}>
+                    {index > 0 && ' '}
+                    <chakra.span whiteSpace="nowrap">{part}</chakra.span>
+                  </Fragment>
+                ))}
+            </Text>
+          </Box>
+        )}
+      </Box>
+      <Box
+        boxSize="10px"
+        mx="12px"
+        alignSelf={right ? 'flex-start' : 'flex-end'}
+        {...(above
+          ? {mt: '-6px', borderRightWidth: '1px', borderBottomWidth: '1px'}
+          : {mb: '-6px', borderLeftWidth: '1px', borderTopWidth: '1px'})}
+        bg="pg.surface"
+        borderColor="pg.border"
+        transform="rotate(45deg)"
+      />
     </Box>
   );
 }
@@ -105,10 +273,11 @@ export default function ScatterPlot({
   scale: ChartScale;
 }) {
   const {codec, line, label, surface} = useChartColors();
+  const [pointerInTooltip, setPointerInTooltip] = useState(false);
   // recharts remounts a series' points whenever the series renders again, and
   // a point swapped out under the pointer never hears it leave. A highlight
   // only adds to what is drawn, so the series do not render again for one.
-  const {series, layers} = useMemo(() => {
+  const {series, layers, xDomain, yDomain, xScale, yScale} = useMemo(() => {
     const tickStyle = {fill: label, fontSize: 11};
     const shown = results.filter((result) => !hidden.has(result.job.compressor));
     const series = buildSeries(shown, axis);
@@ -146,7 +315,6 @@ export default function ScatterPlot({
           stroke={line}
           width={44}
         />
-        <Tooltip content={<PointTooltip />} cursor={false} />
         {[...series.entries()].map(([key, one]) => (
           <Scatter
             key={key}
@@ -160,14 +328,35 @@ export default function ScatterPlot({
         ))}
       </>
     );
-    return {series, layers};
+    return {series, layers, xDomain: xAxis.domain, yDomain: yAxis.domain, xScale, yScale};
   }, [results, axis, hidden, onHighlight, codec, line, label, scale]);
   const spot = findPoint(series, highlighted);
 
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <ScatterChart margin={{top: 8, right: 12, bottom: 4, left: 0}}>
+      <ScatterChart
+        margin={{top: 8, right: 12, bottom: 4, left: 0}}
+        onMouseLeave={() => {
+          setPointerInTooltip(false);
+        }}>
         {layers}
+        <Tooltip
+          content={
+            <PointTooltip
+              results={results}
+              xDomain={xDomain}
+              yDomain={yDomain}
+              xScale={xScale}
+              yScale={yScale}
+              onPointerInside={setPointerInTooltip}
+            />
+          }
+          cursor={false}
+          active={pointerInTooltip || undefined}
+          offset={0}
+          wrapperStyle={{zIndex: 1}}
+          allowEscapeViewBox={{x: true, y: true}}
+        />
         {spot !== null && <ReferenceLine x={spot.point.x} strokeDasharray="3 3" />}
         {spot !== null && <ReferenceLine y={spot.point.y} strokeDasharray="3 3" />}
         {/* Drawn again on top of every series, so a point under its neighbours

@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {describe, it, expect, afterEach, vi} from 'vitest';
-import {render, screen, cleanup, fireEvent, within, type RenderOptions} from '@testing-library/react';
+import {act, render, screen, cleanup, fireEvent, type RenderOptions} from '@testing-library/react';
 import {ChakraProvider} from '@chakra-ui/react';
 import React from 'react';
 import RunBenchmarkCard from '../src/components/RunBenchmarkCard.tsx';
@@ -35,7 +35,7 @@ describe('RunBenchmarkCard', () => {
   describe('while it runs', () => {
     it('shows no progress until a run starts', () => {
       renderWithPlaygroundTheme(
-        <RunBenchmarkCard runConfig={null} runState={idleState} onRun={null} onTrySample={null} runBlockers={[]} />,
+        <RunBenchmarkCard runConfig={null} runState={idleState} onRun={null} runBlockers={[]} />,
       );
       expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
       expect(screen.getByRole('button', {name: /run benchmark/i})).toBeInTheDocument();
@@ -43,7 +43,7 @@ describe('RunBenchmarkCard', () => {
 
     it('turns the run button into a running one', () => {
       renderWithPlaygroundTheme(
-        <RunBenchmarkCard runConfig={null} runState={running()} onRun={null} onTrySample={null} runBlockers={[]} />,
+        <RunBenchmarkCard runConfig={null} runState={running()} onRun={null} runBlockers={[]} />,
       );
       expect(screen.getByRole('button', {name: /running/i})).toBeDisabled();
       expect(screen.queryByRole('button', {name: /run benchmark/i})).not.toBeInTheDocument();
@@ -51,7 +51,7 @@ describe('RunBenchmarkCard', () => {
 
     it('counts jobs from one, because the first is the one in flight', () => {
       renderWithPlaygroundTheme(
-        <RunBenchmarkCard runConfig={null} runState={running()} onRun={null} onTrySample={null} runBlockers={[]} />,
+        <RunBenchmarkCard runConfig={null} runState={running()} onRun={null} runBlockers={[]} />,
       );
       expect(screen.getByText(/Running 1 out of 13/)).toBeInTheDocument();
       expect(barPercent()).toBe(0);
@@ -61,13 +61,7 @@ describe('RunBenchmarkCard', () => {
       // Training is one job that runs for minutes. Without this the bar would
       // sit on the same number for most of a trained run.
       const {rerender} = renderWithPlaygroundTheme(
-        <RunBenchmarkCard
-          runConfig={null}
-          runState={running({step: 0.5})}
-          onRun={null}
-          onTrySample={null}
-          runBlockers={[]}
-        />,
+        <RunBenchmarkCard runConfig={null} runState={running({step: 0.5})} onRun={null} runBlockers={[]} />,
       );
       // Half of the first job of thirteen.
       expect(barPercent()).toBe(4);
@@ -81,7 +75,6 @@ describe('RunBenchmarkCard', () => {
             runConfig={null}
             runState={running({completedJobs: 6, step: 1})}
             onRun={null}
-            onTrySample={null}
             runBlockers={[]}
           />
         </ChakraProvider>,
@@ -95,7 +88,6 @@ describe('RunBenchmarkCard', () => {
           runConfig={null}
           runState={running({completedJobs: 13, step: 1})}
           onRun={null}
-          onTrySample={null}
           runBlockers={[]}
         />,
       );
@@ -106,13 +98,7 @@ describe('RunBenchmarkCard', () => {
       // The last result and `finished` are two messages, so there is a frame
       // where every job is counted and the run has not ended yet.
       renderWithPlaygroundTheme(
-        <RunBenchmarkCard
-          runConfig={null}
-          runState={running({completedJobs: 13})}
-          onRun={null}
-          onTrySample={null}
-          runBlockers={[]}
-        />,
+        <RunBenchmarkCard runConfig={null} runState={running({completedJobs: 13})} onRun={null} runBlockers={[]} />,
       );
       expect(screen.getByText(/Running 13 out of 13/)).toBeInTheDocument();
     });
@@ -148,7 +134,6 @@ describe('RunBenchmarkCard', () => {
             } as RunState
           }
           onRun={null}
-          onTrySample={null}
           runBlockers={[]}
         />,
       );
@@ -162,13 +147,7 @@ describe('RunBenchmarkCard', () => {
 
     it('says it is loading, whether that is the module or the sample', () => {
       renderWithPlaygroundTheme(
-        <RunBenchmarkCard
-          runConfig={null}
-          runState={{status: 'loading'}}
-          onRun={null}
-          onTrySample={null}
-          runBlockers={[]}
-        />,
+        <RunBenchmarkCard runConfig={null} runState={{status: 'loading'}} onRun={null} runBlockers={[]} />,
       );
       expect(screen.getByText(/Preparing for benchmarks/)).toBeInTheDocument();
       expect(barPercent()).toBe(0);
@@ -176,12 +155,9 @@ describe('RunBenchmarkCard', () => {
   });
 
   it('disables actions without their controlled inputs and handlers', () => {
-    renderWithPlaygroundTheme(
-      <RunBenchmarkCard runConfig={null} runState={idleState} onRun={null} onTrySample={null} runBlockers={[]} />,
-    );
+    renderWithPlaygroundTheme(<RunBenchmarkCard runConfig={null} runState={idleState} onRun={null} runBlockers={[]} />);
 
     expect(screen.getByRole('button', {name: 'Run benchmark'})).toBeDisabled();
-    expect(screen.getByRole('button', {name: 'Try a sample'})).toBeDisabled();
   });
 
   it('passes the current configuration to the run handler', () => {
@@ -191,22 +167,13 @@ describe('RunBenchmarkCard', () => {
       iterations: 5,
     };
     const onRun = vi.fn();
-    const onTrySample = vi.fn();
     renderWithPlaygroundTheme(
-      <RunBenchmarkCard
-        runConfig={config}
-        runState={idleState}
-        onRun={onRun}
-        onTrySample={onTrySample}
-        runBlockers={[]}
-      />,
+      <RunBenchmarkCard runConfig={config} runState={idleState} onRun={onRun} runBlockers={[]} />,
     );
 
     fireEvent.click(screen.getByRole('button', {name: 'Run benchmark'}));
-    fireEvent.click(screen.getByRole('button', {name: 'Try a sample'}));
 
     expect(onRun).toHaveBeenCalledWith(config);
-    expect(onTrySample).toHaveBeenCalledOnce();
   });
 
   it('disables actions while a run is loading', () => {
@@ -216,18 +183,11 @@ describe('RunBenchmarkCard', () => {
       iterations: 5,
     };
     renderWithPlaygroundTheme(
-      <RunBenchmarkCard
-        runConfig={config}
-        runState={{status: 'loading'}}
-        onRun={vi.fn()}
-        onTrySample={vi.fn()}
-        runBlockers={[]}
-      />,
+      <RunBenchmarkCard runConfig={config} runState={{status: 'loading'}} onRun={vi.fn()} runBlockers={[]} />,
     );
 
     // Loading is already part of the run, so the button is the running one.
     expect(screen.getByRole('button', {name: 'Running…'})).toBeDisabled();
-    expect(screen.getByRole('button', {name: 'Try a sample'})).toBeDisabled();
   });
 
   it('says what to fix while Run is unavailable, on focus and to a screen reader', async () => {
@@ -237,7 +197,6 @@ describe('RunBenchmarkCard', () => {
         runConfig={null}
         runState={idleState}
         onRun={onRun}
-        onTrySample={null}
         runBlockers={['Choose a file in step 1 to run the benchmark.', 'Pick at least one level for row 3.']}
       />,
     );
@@ -252,25 +211,12 @@ describe('RunBenchmarkCard', () => {
     expect(onRun).not.toHaveBeenCalled();
 
     expect(run).toHaveAccessibleDescription(reason);
+    // The tooltip opens only on keyboard focus, which it starts tracking a tick
+    // after mount, so let that settle before tabbing onto the button.
+    await act(() => Promise.resolve());
+    fireEvent.keyDown(document.body, {key: 'Tab'});
     fireEvent.focus(run);
     expect(await screen.findByRole('tooltip')).toHaveTextContent(reason);
-  });
-
-  it('says what the sample is on focus and to a screen reader, and links to where it comes from', async () => {
-    renderWithPlaygroundTheme(
-      <RunBenchmarkCard runConfig={null} runState={idleState} onRun={null} onTrySample={vi.fn()} runBlockers={[]} />,
-    );
-    const sample = screen.getByRole('button', {name: 'Try a sample'});
-    const description = 'Part of the SAO star catalog, from the Silesia compression corpus';
-
-    expect(sample).toHaveAccessibleDescription(description);
-    fireEvent.focus(sample);
-    const tooltip = await screen.findByRole('tooltip');
-    expect(tooltip).toHaveTextContent(description);
-    expect(within(tooltip).getByRole('link', {name: 'Silesia compression corpus'})).toHaveAttribute(
-      'href',
-      'https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia',
-    );
   });
 
   it('says nothing about blockers while a run is in flight', () => {
@@ -280,7 +226,6 @@ describe('RunBenchmarkCard', () => {
         runConfig={null}
         runState={{status: 'loading'}}
         onRun={vi.fn()}
-        onTrySample={null}
         runBlockers={['Pick at least one level for row 3.']}
       />,
     );

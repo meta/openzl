@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {useState} from 'react';
-import {afterEach, beforeAll, describe, expect, it} from 'vitest';
+import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {ChakraProvider} from '@chakra-ui/react';
 import RatioSpeedCharts from '../src/components/RatioSpeedCharts.tsx';
@@ -28,7 +28,11 @@ beforeAll(async () => {
   await import('../src/components/ScatterPlot.tsx');
 }, 30_000);
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function result(
   job: Partial<BenchmarkJob> & Pick<BenchmarkJob, 'compressor'>,
@@ -142,6 +146,88 @@ describe('RatioSpeedCharts', () => {
     const {container} = await renderPlotted();
     // Two charts, four measurements each.
     expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(8);
+  });
+
+  it('downloads the hovered candidate compressor with its filename', async () => {
+    const compressor = new Uint8Array([0, 255, 42]);
+    const measurement = {...RESULTS[1], serializedCompressor: compressor};
+    const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:compressor');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL = createObjectURL;
+        static revokeObjectURL = revokeObjectURL;
+      },
+    );
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.href).toBe('blob:compressor');
+      expect(this.download).toBe('serial-trained-2.zlc');
+    });
+    const {container} = await renderPlotted([RESULTS[0], measurement]);
+
+    // The first candidate is the higher and slower of the two, so its tooltip
+    // opens upward and hangs right of it, and it lists both speeds although
+    // the chart plots only one.
+    fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[0]);
+    const tooltip = await screen.findByRole('group', {name: 'OpenZL serial #1'});
+    expect(tooltip).toHaveAttribute('data-placement', 'above');
+    expect(tooltip).toHaveAttribute('data-align', 'start');
+    expect(tooltip).toHaveTextContent('15235.00×');
+    expect(tooltip).toHaveTextContent('38 MB/s');
+    expect(tooltip).toHaveTextContent('200 MB/s');
+    expect(screen.queryByRole('button', {name: 'Download trained compressor'})).not.toBeInTheDocument();
+    expect(screen.queryByText(/zli compress/)).not.toBeInTheDocument();
+
+    fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[1]);
+    const button = await screen.findByRole('button', {name: 'Download trained compressor'});
+    expect(button.closest('[data-placement]')).toHaveAttribute('data-placement', 'below');
+    expect(button.closest('[data-placement]')).toHaveAttribute('data-align', 'end');
+    expect(screen.getByText('Run this yourself').nextElementSibling).toHaveTextContent(
+      'zli compress <input> --compressor <trained-compressor>',
+    );
+    expect(screen.queryByText(/--level/)).not.toBeInTheDocument();
+    vi.useFakeTimers();
+    fireEvent.click(button);
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    vi.useRealTimers();
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:compressor');
+
+    expect(click).toHaveBeenCalledOnce();
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    const contents = await new Promise<ArrayBuffer>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.readAsArrayBuffer(createObjectURL.mock.calls[0][0]);
+    });
+    expect(new Uint8Array(contents)).toEqual(compressor);
+  });
+
+  it('shows the profile command for an untrained compressor without a download', async () => {
+    const {container} = await renderPlotted([
+      {
+        ...result({id: 'untrained-6', compressor: 'OpenZL', level: 6}),
+        serializedCompressor: new Uint8Array([1]),
+      },
+    ]);
+
+    fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[0]);
+    expect((await screen.findByText('Run this yourself')).nextElementSibling).toHaveTextContent(
+      'zli compress <input> --profile serial --level 6',
+    );
+    expect(screen.queryByRole('button', {name: 'Download trained compressor'})).not.toBeInTheDocument();
+  });
+
+  it('hides the point card on Escape', async () => {
+    const {container} = await renderPlotted([RESULTS[0]]);
+
+    fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[0]);
+    expect(await screen.findByRole('group', {name: 'OpenZL serial #1'})).toBeVisible();
+    fireEvent.keyDown(document, {key: 'Escape'});
+    await waitFor(() => {
+      expect(screen.queryByRole('group', {name: 'OpenZL serial #1'})).not.toBeInTheDocument();
+    });
   });
 
   it('draws untrained OpenZL points without connecting lines', async () => {
