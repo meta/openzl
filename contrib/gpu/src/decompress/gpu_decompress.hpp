@@ -186,9 +186,10 @@ ZL_Report parseFrames(
  * plan. Frame i decodes into @c dsts_d[i].
  *
  * It plans first, from host memory only, with the DCTX of each chunk from
- * @p pool. It then copies each frame without a device copy to device memory
- * that it allocates in the order of @p stream, and launches the decode. The
- * contexts go back to @p pool, also after an error.
+ * @p pool. It then allocates one block in the order of @p stream for the
+ * workspace and for the frames without a device copy, copies those frames to
+ * the block, and launches the decode. The contexts go back to @p pool, also
+ * after an error.
  *
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, or
