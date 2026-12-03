@@ -48,10 +48,13 @@ bool ZS_tokenizeDecode(
 /**
  * Calculates the size of the original input variable-size field stream
  *
- * @returns the number of bytes used by the unencoded variable-size field stream
- *          (i.e., `ZL_Input_contentSize`)
+ * @param[out] contentSize Set to the number of bytes used by the unencoded
+ *             variable-size field stream (i.e., `ZL_Input_contentSize`).
+ * @returns false if that size overflows size_t, which means the input is
+ *          corrupted and @p contentSize must not be used, true otherwise.
  */
-size_t ZS_tokenizeComputeVSFContentSize(
+ZL_NODISCARD bool ZS_tokenizeComputeVSFContentSize(
+        size_t* contentSize,
         const uint8_t* indices,
         size_t idxWidth,
         size_t nbElts,
@@ -79,7 +82,7 @@ size_t ZS_tokenizeVSFDecodeWorkspaceSize(
  * @param alphabetFieldSizes The width of each element in @p alphabet
  * @param alphabetFieldSizesSum The sum of each element in @p alphabetFieldSizes
  * @param out The stream buffer into which elements in the indices
- * stream are replaced by their coresponding element in the alphabet
+ * stream are replaced by their corresponding element in the alphabet
  * stream
  * @param dstFieldSizes The width of each element of @p out that will be
  * set if decoding succeeds

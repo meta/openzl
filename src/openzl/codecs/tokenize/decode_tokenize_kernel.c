@@ -6,6 +6,7 @@
 
 #include "openzl/codecs/common/copy.h"
 #include "openzl/common/assertion.h"
+#include "openzl/shared/overflow.h"
 
 ZL_FORCE_INLINE uint64_t
 readIndexAt(void const* indices, size_t i, size_t idxWidth)
@@ -209,21 +210,28 @@ bool ZS_tokenizeDecode(
     }
 }
 
-size_t ZS_tokenizeComputeVSFContentSize(
+bool ZS_tokenizeComputeVSFContentSize(
+        size_t* const contentSize,
         const uint8_t* const indices,
         size_t const idxWidth,
         size_t const nbElts,
         const uint32_t* const alphabetFieldSizes,
         size_t alphabetSize)
 {
+    ZL_ASSERT_NN(contentSize);
     ZL_ASSERT(ZS_tokenizeValidateIndices(
             alphabetSize, indices, nbElts, idxWidth));
     ZL_ASSERT_EQ(sizeof(size_t), 8);
     size_t totalSize = 0;
+    bool overflow    = false;
     for (size_t i = 0; i < nbElts; ++i) {
-        totalSize += alphabetFieldSizes[readIndexAt(indices, i, idxWidth)];
+        overflow |= ZL_overflowAddST(
+                totalSize,
+                alphabetFieldSizes[readIndexAt(indices, i, idxWidth)],
+                &totalSize);
     }
-    return totalSize;
+    *contentSize = totalSize;
+    return !overflow;
 }
 
 size_t ZS_tokenizeVSFDecodeWorkspaceSize(
