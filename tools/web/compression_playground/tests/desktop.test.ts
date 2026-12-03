@@ -11,7 +11,7 @@ import {
   type OpenZLDesktopBridge,
 } from '../src/desktop.ts';
 import {profileDescription, setWasmProfiles} from '../src/wasmProfiles.ts';
-import {BUNDLED_SAMPLE} from '../src/sample.ts';
+import {BUNDLED_SAMPLE_PLACEHOLDER} from '../src/sample.ts';
 import {TEST_PROFILES} from './setup.ts';
 
 function bridgeWithPath(path: string): OpenZLDesktopBridge {
@@ -29,19 +29,22 @@ describe('desktop input', () => {
     );
   });
 
+  it('runs the installed sample for the sample chosen in step 1', () => {
+    expect(inputForFile(BUNDLED_SAMPLE_PLACEHOLDER, bridgeWithPath(''))).toEqual({
+      kind: 'bundled-sample',
+      name: BUNDLED_SAMPLE_PLACEHOLDER.name,
+      size: BUNDLED_SAMPLE_PLACEHOLDER.size,
+    });
+    // Only that file, not any pathless file that shares its name.
+    expect(() => inputForFile(new File(['x'], BUNDLED_SAMPLE_PLACEHOLDER.name), bridgeWithPath(''))).toThrow(
+      'is not a file on disk',
+    );
+  });
+
   it('takes a path for a file of any size, without reading it', () => {
     const file = {size: 10 * 1024 ** 3} as unknown as File;
 
     expect(inputForFile(file, bridgeWithPath('/tmp/big.bin'))).toEqual({path: '/tmp/big.bin'});
-  });
-
-  it('asks for the bundled sample by name, leaving its path to the main process', () => {
-    const getPathForFile = vi.fn(() => '/never');
-
-    expect(inputForFile(BUNDLED_SAMPLE, {getPathForFile, startBenchmark: vi.fn(), listProfiles: vi.fn()})).toEqual(
-      BUNDLED_SAMPLE,
-    );
-    expect(getPathForFile).not.toHaveBeenCalled();
   });
 });
 

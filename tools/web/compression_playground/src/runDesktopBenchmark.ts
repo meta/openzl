@@ -1,7 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import type {CompressorConfig, RunMessage, RunState} from './benchmarkTypes.ts';
-import {inputForFile, type DesktopRunConfig, type DesktopRunRequest, type OpenZLDesktopBridge} from './desktop.ts';
+import type {CompressorConfig, RunConfig, RunMessage, RunState} from './benchmarkTypes.ts';
+import {inputForFile, type DesktopRunConfig, type OpenZLDesktopBridge} from './desktop.ts';
 import {trackRun} from './runTracker.ts';
 import {isTrainableProfile} from './wasmProfiles.ts';
 
@@ -28,7 +28,7 @@ function forDesktop(compressor: CompressorConfig): CompressorConfig {
 }
 
 export function runDesktopBenchmark(
-  config: DesktopRunRequest,
+  config: RunConfig,
   bridge: OpenZLDesktopBridge,
   onState: (state: RunState) => void,
 ): void {

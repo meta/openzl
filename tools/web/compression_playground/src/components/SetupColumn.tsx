@@ -19,7 +19,11 @@ interface SetupColumnProps {
   runConfig: RunConfig | null;
   runState: RunState;
   onRun: ((config: RunConfig) => void) | null;
-  onTrySample: (() => void) | null;
+  onTrySample: (() => Promise<void>) | null;
+  /** Set while the sample is in flight, so the file cannot change under it. */
+  sampleLoading?: boolean;
+  /** Set once the sample has been loading long enough to say so. */
+  showSampleLoading?: boolean;
   runBlockers: readonly string[];
   /** What differs by build; see `Backend`. */
   settings?: BackendSettings;
@@ -36,6 +40,8 @@ export default function SetupColumn({
   runState,
   onRun,
   onTrySample,
+  sampleLoading = false,
+  showSampleLoading = false,
   runBlockers,
   settings = {},
   loadProfiles,
@@ -43,7 +49,13 @@ export default function SetupColumn({
   const [profilesReady, setProfilesReady] = useState(getOpenZlProfiles().length > 0);
   return (
     <VStack gap="20px" width={{base: '100%', lg: '520px'}} flexShrink={0} align="stretch">
-      <UploadCard file={file} onFileChange={onFileChange} disabled={isRunInProgress(runState)} />
+      <UploadCard
+        file={file}
+        onFileChange={onFileChange}
+        onTrySample={onTrySample}
+        sampleLoading={showSampleLoading}
+        disabled={sampleLoading || isRunInProgress(runState)}
+      />
       <ConfigureRunCard
         compressors={compressors}
         iterations={iterations}
@@ -57,8 +69,8 @@ export default function SetupColumn({
         runConfig={runConfig}
         runState={runState}
         onRun={profilesReady || compressors.rows.every((row) => row.compressor !== 'OpenZL') ? onRun : null}
-        onTrySample={profilesReady ? onTrySample : null}
         runBlockers={runBlockers}
+        sampleLoading={showSampleLoading}
       />
     </VStack>
   );

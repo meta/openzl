@@ -3,7 +3,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {describe, it, expect, afterEach, vi} from 'vitest';
-import {createEvent, fireEvent, render, screen, cleanup, within, type RenderOptions} from '@testing-library/react';
+import {act, createEvent, fireEvent, render, screen, cleanup, within, type RenderOptions} from '@testing-library/react';
 import {ChakraProvider} from '@chakra-ui/react';
 import React from 'react';
 import UploadCard from '../src/components/UploadCard.tsx';
@@ -140,5 +140,53 @@ describe('UploadCard', () => {
     fireEvent.click(screen.getByRole('button', {name: 'Remove data.bin'}));
 
     expect(onFileChange).toHaveBeenCalledWith(null);
+  });
+
+  it('clears the picker when the sample is chosen, so the same file can be picked again', () => {
+    renderWithPlaygroundTheme(
+      <UploadCard file={textFile('data.bin', 1)} onFileChange={vi.fn()} onTrySample={() => Promise.resolve()} />,
+    );
+    // jsdom will not set a file input's value, so stand in for a picked file.
+    const picker = screen.getByLabelText(/Choose another file/);
+    Object.defineProperty(picker, 'value', {value: 'C:\\fakepath\\data.bin', writable: true});
+
+    fireEvent.click(screen.getByRole('button', {name: 'Use a sample'}));
+
+    expect(picker).toHaveValue('');
+  });
+
+  it('says what the sample is on focus and to a screen reader, and links to where it comes from', async () => {
+    renderWithPlaygroundTheme(<UploadCard file={null} onFileChange={vi.fn()} onTrySample={() => Promise.resolve()} />);
+    const sample = screen.getByRole('button', {name: 'Use a sample'});
+    const description = 'Part of the SAO star catalog, from the Silesia compression corpus';
+
+    expect(sample).toHaveAccessibleDescription(description);
+    // The tooltip opens only on keyboard focus, which it starts tracking a tick
+    // after mount, so let that settle before tabbing onto the link.
+    await act(() => Promise.resolve());
+    fireEvent.keyDown(document.body, {key: 'Tab'});
+    fireEvent.focus(sample);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent(description);
+    expect(within(tooltip).getByRole('link', {name: 'Silesia compression corpus'})).toHaveAttribute(
+      'href',
+      'https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia',
+    );
+  });
+
+  it('clears a failed sample once a file is picked or dropped', async () => {
+    const failSample = () => Promise.reject(new Error('Could not download the sample: 404'));
+    renderWithPlaygroundTheme(<UploadCard file={null} onFileChange={vi.fn()} onTrySample={failSample} />);
+    const sample = screen.getByRole('button', {name: 'Use a sample'});
+
+    fireEvent.click(sample);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not download the sample: 404');
+    fireEvent.change(screen.getByLabelText(/browse your computer/), {target: {files: [textFile('picked.bin', 3)]}});
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    fireEvent.click(sample);
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    fireEvent.drop(screen.getByTestId('upload-dropzone'), {dataTransfer: {files: [textFile('dropped.bin', 3)]}});
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
