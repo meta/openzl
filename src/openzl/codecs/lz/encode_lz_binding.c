@@ -2,9 +2,12 @@
 
 #include "openzl/codecs/lz/encode_lz_binding.h"
 
+#include <string.h>
+
 #include "openzl/codecs/common/fast_table.h"
 #include "openzl/codecs/entropy/encode_entropy_binding.h"
 #include "openzl/codecs/lz/common_field_lz.h"
+#include "openzl/codecs/lz/common_lz_dict.h"
 #include "openzl/codecs/lz/encode_field_lz_literals_selector.h"
 #include "openzl/codecs/lz/encode_lz_kernel.h"
 #include "openzl/codecs/zl_entropy.h"
@@ -12,6 +15,7 @@
 #include "openzl/codecs/zl_mux_lengths.h"
 #include "openzl/codecs/zl_partition.h"
 #include "openzl/compress/dyngraph_interface.h"
+#include "openzl/shared/mem.h"
 #include "openzl/shared/utils.h"
 #include "openzl/shared/varint.h"
 #include "openzl/zl_ctransform.h"
@@ -215,8 +219,25 @@ ZL_Report EI_lz(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
             "LZ only supports up to 4B of input");
 
     size_t const maxNumSeq = ZL_Lz_maxNumSequences(srcSize);
+    const ZL_LzDict* const dict =
+            (const ZL_LzDict*)ZL_Encoder_getMaterializedDict(eictx);
+    size_t const historySize = dict == NULL ? 0 : dict->historySize;
+    if (dict != NULL) {
+        ZL_ERR_IF_LT(
+                ZL_Encoder_getCParam(eictx, ZL_CParam_formatVersion),
+                ZL_LZ_DICT_VERSION_MIN,
+                formatVersion_unsupported,
+                "LZ dictionaries require format version >= %d",
+                ZL_LZ_DICT_VERSION_MIN);
+    }
+    ZL_ERR_IF_GE(
+            srcSize,
+            SIZE_MAX - historySize,
+            srcSize_tooLarge,
+            "LZ input size with provided dictionary history size overflows");
+    // Size the parameters for the history as well, so the window covers it.
+    const ZL_LzParameters params = getLzParams(eictx, srcSize + historySize);
     // Offsets are up to than 2^windowLog-1; use 32-bits when they won't fit u16
-    const ZL_LzParameters params = getLzParams(eictx, srcSize);
     const size_t offsetEltWidth =
             (params.windowLog > 16) ? sizeof(uint32_t) : sizeof(uint16_t);
 
@@ -254,12 +275,27 @@ ZL_Report EI_lz(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
         .numSequences      = 0,
     };
 
-    ZL_Lz_encode(
-            &dst,
-            (const uint8_t*)ZL_Input_ptr(in),
-            srcSize,
-            scratchMem,
-            &params);
+    // The kernel requires the history to directly precede the input, so copy
+    // the reachable tail of the history and the input into one buffer.
+    const uint8_t* src = (const uint8_t*)ZL_Input_ptr(in);
+    size_t prefixSize  = 0;
+    if (historySize > 0 && srcSize > 0) {
+        prefixSize = ZL_MIN(
+                historySize, ZL_Lz_maxPrefixSize(&params, offsetEltWidth));
+        uint8_t* const buffer =
+                ZL_Encoder_getScratchSpace(eictx, prefixSize + srcSize);
+        ZL_ERR_IF_NULL(buffer, allocation);
+        ZL_memcpy(buffer, dict->history + historySize - prefixSize, prefixSize);
+        ZL_memcpy(buffer + prefixSize, src, srcSize);
+        src = buffer;
+    }
+
+    ZL_ERR_IF_GT(
+            prefixSize + srcSize,
+            UINT32_MAX,
+            srcSize_tooLarge,
+            "LZ input plus dictionary history must fit in 32 bits");
+    ZL_Lz_encode(&dst, src, prefixSize, srcSize, scratchMem, &params);
 
     // Write the original size as a varint codec header
     uint8_t header[ZL_VARINT_LENGTH_64];

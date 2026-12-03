@@ -110,12 +110,13 @@ std::vector<std::string> generateFuzzDecompressCorpus()
 
 std::optional<std::vector<std::string>> generateCorpus(std::string_view harness)
 {
-    if (harness == "FuzzCompress") {
+    if (harness == "FuzzCompress" || harness == "FuzzCompressWithDict") {
         // Generate an empty corpus, as this doesn't need a seed.
         return std::vector<std::string>{};
     } else if (harness == "FuzzDecompress") {
         return generateFuzzDecompressCorpus();
-    } else if (harness == "FuzzRoundTrip") {
+    } else if (
+            harness == "FuzzRoundTrip" || harness == "FuzzRoundTripWithDict") {
         // Generate an empty corpus, as this doesn't need a seed.
         return std::vector<std::string>{};
     } else {

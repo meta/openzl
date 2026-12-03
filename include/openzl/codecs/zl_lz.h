@@ -34,6 +34,9 @@ extern "C" {
 /// - The match length is >= 2^16 and (ml % 2^16 < min_match_length)
 #define ZL_LZ_MIN_MATCH_LENGTH_METADATA_ID 77
 
+/// Minimum wire format version required for LZ dictionaries.
+#define ZL_LZ_DICT_VERSION_MIN (28)
+
 typedef enum {
     ZL_LzStrategy_fast = 1,
     ZL_LzStrategy_doubleFast,

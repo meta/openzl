@@ -28,10 +28,25 @@ However, the decoder MAY only optimize for certain widths, e.g. 2-byte and 4-byt
 
 A single varint encoding the decompressed (original) size in bytes.
 
+## Dictionary
+
+The LZ node may be parameterized with a dictionary. The dictionary content is:
+
+| Size | Field   | Description                                  |
+|------|---------|----------------------------------------------|
+| 4    | version | Little-endian u32, must be 1                 |
+| N    | history | Bytes that logically precede the output      |
+
+The history may be of any length. With a dictionary, offsets may reach back
+beyond the start of the output into the history, and a match may start in the
+history and continue into the output.
+The codec header and streams are unchanged. Without a dictionary the history is
+empty.
+
 ## Decoding Algorithm
 
 ```python
-def decode(literals, offsets, literal_lengths, match_lengths):
+def decode(literals, offsets, literal_lengths, match_lengths, history=b""):
     assert len(offsets) == len(literal_lengths) == len(match_lengths)
 
     output = []
@@ -45,9 +60,12 @@ def decode(literals, offsets, literal_lengths, match_lengths):
         # Copy match
         # NOTE: match_len may be larger than offset
         assert offset != 0
-        assert offset <= len(output)
+        assert offset <= len(history) + len(output)
         for i in range(match_len):
-            output.append(output[-offset])
+            if offset > len(output):
+                output.append(history[len(output) - offset])
+            else:
+                output.append(output[-offset])
 
     # Copy remaining literals
     output.extend(literals[lit_pos:])

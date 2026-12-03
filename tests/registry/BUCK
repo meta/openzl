@@ -40,6 +40,7 @@ zs_cxxlibrary(
         "tests/registry/OpenZLComponents.h": "OpenZLComponents.h",
     },
     deps = [
+        "../..:zstronglib",
         "../datagen:datagen",
         "fbsource//third-party/zstd:zstd",
     ],

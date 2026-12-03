@@ -8,6 +8,9 @@
 
 #include "openzl/codecs/partition/common_partition.h"
 #include "openzl/codecs/zl_lz.h"
+#include "openzl/shared/portability.h"
+
+ZL_BEGIN_C_DECLS
 
 #define ZL_LZ_LIT_OVER_LENGTH 32
 #define ZL_LZ_MIN_MATCH 4
@@ -57,11 +60,17 @@ size_t ZL_Lz_maxNumSequences(size_t srcSize);
 /// @note This memory must be at least 4-byte aligned.
 size_t ZL_Lz_scratchBytes(const ZL_LzParameters* params);
 
+/// @returns The largest prefix whose every byte is reachable by an offset of
+/// width @p offsetWidth from the first byte of the input.
+size_t ZL_Lz_maxPrefixSize(const ZL_LzParameters* params, size_t offsetWidth);
+
 /**
- * Encodes src[0..srcSize) into LZ sequences.
+ * Encodes src[prefixSize, prefixSize + srcSize) into LZ sequences.
+ * The prefix src[0, prefixSize) is history that matches may reference, but
+ * that is not itself encoded.
  *
  * All output buffers in dst must be pre-allocated by the caller:
- *   - dst->literals: at least srcSize bytes
+ *   - dst->literals: at least srcSize + ZL_LZ_LIT_OVER_LENGTH bytes
  *   - dst->offsets, dst->literalLengths, dst->matchLengths:
  *     at least ZL_Lz_maxNumSequences(srcSize) elements each
  *
@@ -69,12 +78,16 @@ size_t ZL_Lz_scratchBytes(const ZL_LzParameters* params);
  * output literals and sequences respectively.
  *
  * @param scratch scratch space of size `ZL_Lz_scratchBytes(params)`
+ * @pre prefixSize + srcSize <= UINT32_MAX
  */
 void ZL_Lz_encode(
         ZL_Lz_OutSequences* dst,
         const uint8_t* src,
+        size_t prefixSize,
         size_t srcSize,
         void* scratch,
         const ZL_LzParameters* params);
+
+ZL_END_C_DECLS
 
 #endif

@@ -32,6 +32,8 @@ zs_fuzzers(
     srcs = ["OpenZLComponentFuzzer.cpp"],
     ftest_names = [
         ("OpenZLComponentFuzzer", "FuzzRoundTrip"),
+        ("OpenZLComponentFuzzer", "FuzzRoundTripWithDict"),
+        ("OpenZLComponentFuzzer", "FuzzCompressWithDict"),
         ("OpenZLComponentFuzzer", "FuzzCompress"),
         ("OpenZLComponentFuzzer", "FuzzDecompress"),
     ],
