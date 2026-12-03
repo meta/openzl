@@ -34,6 +34,11 @@ export function loadOpenZL(): Promise<OpenZL> {
     onTrainingProgress: (fraction: number) => {
       reportStep?.(fraction);
     },
+    // The trainer draws terminal progress bars on stderr, which Emscripten
+    // sends to `console.error` by default, so they would show as errors.
+    printErr: (text: string) => {
+      console.debug(text);
+    },
   })
     .then((openzl) => {
       setWasmProfiles(openzl.profiles);

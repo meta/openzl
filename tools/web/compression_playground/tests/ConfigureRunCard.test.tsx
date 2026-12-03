@@ -641,6 +641,20 @@ describe('ConfigureRunCard', () => {
     expect(screen.getByRole('button', {name: 'Remove row 1'})).toBeDisabled();
   });
 
+  it('points every label at a field and gives every field an id or name', () => {
+    const {container} = renderConfigureRunCard();
+    expect(screen.getByRole('button', {name: 'OpenZL options for row 1'})).toHaveAttribute('aria-expanded', 'true');
+
+    const labels = container.querySelectorAll('label[for]');
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(document.getElementById(label.getAttribute('for') ?? ''), label.outerHTML).not.toBeNull();
+    }
+    for (const field of container.querySelectorAll('input, select, textarea')) {
+      expect(field.id || field.getAttribute('name'), field.outerHTML).toBeTruthy();
+    }
+  });
+
   it('collapses the OpenZL options section', () => {
     renderConfigureRunCard();
     const toggle = screen.getByRole('button', {name: 'OpenZL options for row 1'});
