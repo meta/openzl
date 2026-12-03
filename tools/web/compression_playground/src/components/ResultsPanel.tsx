@@ -195,7 +195,7 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
                   No results yet
                 </Text>
                 <Text color="pg.secondary" fontSize="14px" lineHeight="1.4" m={0}>
-                  Select your data to compress or hit &ldquo;Try a sample&rdquo; to see the playground work.
+                  Select your data to compress, or use a sample, then run the benchmark.
                 </Text>
               </VStack>
             </Box>

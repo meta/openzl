@@ -1,7 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {useId} from 'react';
-import {Box, Button, Link, Portal, Text, Tooltip, VStack, chakra, useSlotRecipe} from '@chakra-ui/react';
+import {Box, Button, Portal, Text, Tooltip, VStack, chakra, useSlotRecipe} from '@chakra-ui/react';
 import {LuCircleAlert, LuCircleCheck, LuLoaderCircle, LuPlay} from 'react-icons/lu';
 import StepCard from './StepCard.tsx';
 import {isRunInProgress, type RunConfig, type RunState} from '../benchmarkTypes.ts';
@@ -14,11 +14,6 @@ function doneLine({srcSize, succeeded, failed}: RunSummary): string {
   return size === null ? `Done — ${counts}` : `Done — ${size} · ${counts}`;
 }
 
-/** What the sample is, and where it comes from. */
-const SAMPLE_DESCRIPTION = 'Part of the SAO star catalog, from the';
-const SAMPLE_CORPUS = 'Silesia compression corpus';
-const SAMPLE_CORPUS_URL = 'https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia';
-
 const Spinner = chakra(LuLoaderCircle, {
   base: {animation: 'spin 1s linear infinite'},
 });
@@ -27,27 +22,25 @@ interface RunBenchmarkCardProps {
   runConfig: RunConfig | null;
   runState: RunState;
   onRun: ((config: RunConfig) => void) | null;
-  onTrySample: (() => void) | null;
   /** What stands between the current setup and a run, said in the order to fix it. */
   runBlockers: readonly string[];
+  sampleLoading?: boolean;
 }
 
 export default function RunBenchmarkCard({
   runConfig,
   runState,
   onRun,
-  onTrySample,
   runBlockers,
+  sampleLoading = false,
 }: RunBenchmarkCardProps) {
   const helperTooltip = useSlotRecipe({key: 'helperTooltip'})();
   const isBusy = isRunInProgress(runState);
   const canRun = runConfig !== null && onRun !== null && !isBusy;
-  const canTrySample = onTrySample !== null && !isBusy;
   // Not while a run is in flight: the status line already says why, and there
   // is nothing for the user to fix.
   const blockedReason = !canRun && !isBusy && runBlockers.length > 0 ? runBlockers.join(' ') : null;
   const blockedReasonId = useId();
-  const sampleDescriptionId = useId();
   const progress = progressOf(runState);
   const summary = runSummary(runState);
 
@@ -84,7 +77,7 @@ export default function RunBenchmarkCard({
                 }
               }}>
               {isBusy ? <Spinner aria-hidden="true" /> : <LuPlay aria-hidden="true" />}
-              {isBusy ? 'Running…' : 'Run benchmark'}
+              {isBusy ? 'Running…' : sampleLoading ? 'Loading sample…' : 'Run benchmark'}
             </Button>
           </Tooltip.Trigger>
           <Portal>
@@ -98,53 +91,9 @@ export default function RunBenchmarkCard({
             </Tooltip.Positioner>
           </Portal>
         </Tooltip.Root>
-        <Tooltip.Root openDelay={200} interactive positioning={{placement: 'top', gutter: 8}}>
-          <Tooltip.Trigger asChild>
-            <Button
-              type="button"
-              flex="1"
-              minW={0}
-              variant="outline"
-              bg="pg.surface"
-              borderColor="pg.border"
-              color="pg.secondary"
-              fontSize="14px"
-              fontWeight="semibold"
-              px="16px"
-              py="12px"
-              borderRadius="8px"
-              _hover={{bg: 'pg.canvas'}}
-              disabled={!canTrySample}
-              aria-describedby={sampleDescriptionId}
-              onClick={onTrySample ?? undefined}>
-              Try a sample
-            </Button>
-          </Tooltip.Trigger>
-          <Portal>
-            <Tooltip.Positioner>
-              <Tooltip.Content css={helperTooltip.content}>
-                <Tooltip.Arrow>
-                  <Tooltip.ArrowTip css={helperTooltip.arrowTip} />
-                </Tooltip.Arrow>
-                {SAMPLE_DESCRIPTION}{' '}
-                <Link
-                  href={SAMPLE_CORPUS_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  color="inherit"
-                  textDecoration="underline">
-                  {SAMPLE_CORPUS}
-                </Link>
-              </Tooltip.Content>
-            </Tooltip.Positioner>
-          </Portal>
-        </Tooltip.Root>
       </Box>
-      {/* The tooltips only open on hover or focus, so what they say is also kept
+      {/* The tooltip only opens on hover or focus, so what it says is also kept
           here for a screen reader to announce with the button. */}
-      <Box id={sampleDescriptionId} srOnly>
-        {`${SAMPLE_DESCRIPTION} ${SAMPLE_CORPUS}`}
-      </Box>
       {blockedReason !== null && (
         <Box id={blockedReasonId} srOnly>
           {blockedReason}
