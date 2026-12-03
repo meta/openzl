@@ -97,6 +97,7 @@ export default function UploadCard({file, onFileChange, disabled = false}: Uploa
           <Input
             ref={inputRef}
             type="file"
+            name="sample-file"
             disabled={disabled}
             srOnly
             onChange={(event) => {
