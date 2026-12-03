@@ -9,7 +9,7 @@ import {
   type OpenZLDesktopBridge,
 } from './desktop.ts';
 import {runDesktopBenchmark} from './runDesktopBenchmark.ts';
-import {BUNDLED_SAMPLE} from './sample.ts';
+import {BUNDLED_SAMPLE_PLACEHOLDER} from './sample.ts';
 
 /** Where the header's site links point in the desktop app, served from app://. */
 const OPENZL_SITE = 'https://openzl.org/';
@@ -37,11 +37,7 @@ export function desktopBackend(bridge: OpenZLDesktopBridge): Backend {
     run: (config, onState) => {
       runDesktopBenchmark(config, bridge, onState);
     },
-    // Installed with the app, so there is nothing to download: the backend
-    // opens it by name.
-    loadSample: () =>
-      Promise.resolve((setup, onState) => {
-        runDesktopBenchmark({input: BUNDLED_SAMPLE, ...setup}, bridge, onState);
-      }),
+    // Installed with the app, so there is nothing to download.
+    loadSample: () => Promise.resolve(BUNDLED_SAMPLE_PLACEHOLDER),
   };
 }
