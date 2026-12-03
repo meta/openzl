@@ -8,7 +8,8 @@ import {cleanup, fireEvent, render, screen, waitFor, within} from '@testing-libr
 import {ChakraProvider} from '@chakra-ui/react';
 import RatioSpeedCharts from '../src/components/RatioSpeedCharts.tsx';
 import ResultsPanel from '../src/components/ResultsPanel.tsx';
-import {toggleCodec} from '../src/charts.ts';
+import {DEFAULT_CHART_SCALE, toggleCodec, type ChartScale} from '../src/charts.ts';
+import ResultsSettings from '../src/components/ResultsSettings.tsx';
 import {playgroundSystem} from '../src/theme.ts';
 import type {BenchmarkJob, JobResult} from '../src/benchmarkTypes.ts';
 import type {CompressorName} from '../src/compressors.ts';
@@ -17,14 +18,15 @@ import type {CompressorName} from '../src/compressors.ts';
  * `ResponsiveContainer` measures its parent, and jsdom reports every element as
  * 0x0, so without this the charts render as an empty frame with no points.
  */
-beforeAll(() => {
+beforeAll(async () => {
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', {configurable: true, value: 400});
   Object.defineProperty(HTMLElement.prototype, 'clientHeight', {configurable: true, value: 200});
   Object.defineProperty(HTMLElement.prototype, 'getBoundingClientRect', {
     configurable: true,
     value: () => ({width: 400, height: 200, top: 0, left: 0, bottom: 200, right: 400, x: 0, y: 0}),
   });
-});
+  await import('../src/components/ScatterPlot.tsx');
+}, 30_000);
 
 afterEach(cleanup);
 
@@ -72,15 +74,20 @@ const RESULTS = [
 /** Holds the hidden codecs the way `ResultsPanel` does, so a chip click takes effect. */
 function Charts({results, highlighted}: {results: readonly JobResult[]; highlighted: string | null}) {
   const [hidden, setHidden] = useState<ReadonlySet<CompressorName>>(new Set());
+  const [scale, setScale] = useState<ChartScale>(DEFAULT_CHART_SCALE);
   return (
-    <RatioSpeedCharts
-      results={results}
-      highlighted={highlighted}
-      hidden={hidden}
-      onToggle={(compressor) => {
-        setHidden((current) => toggleCodec(current, compressor));
-      }}
-    />
+    <>
+      {results.length > 0 && <ResultsSettings scale={scale} onScaleChange={setScale} />}
+      <RatioSpeedCharts
+        results={results}
+        highlighted={highlighted}
+        hidden={hidden}
+        scale={scale}
+        onToggle={(compressor) => {
+          setHidden((current) => toggleCodec(current, compressor));
+        }}
+      />
+    </>
   );
 }
 
@@ -103,6 +110,17 @@ async function renderPlotted(results = RESULTS, highlighted: string | null = nul
     expect(rendered.container.querySelectorAll('.recharts-scatter-symbol').length).toBeGreaterThan(0);
   });
   return rendered;
+}
+
+async function chooseScale(scale: ChartScale) {
+  const name = {'log-log': 'Log-log', linear: 'Linear', 'semi-log': 'Semi-log'}[scale];
+  if (screen.queryByRole('combobox', {name: 'Chart axes'}) === null) {
+    fireEvent.click(screen.getByRole('button', {name: 'Settings'}));
+  }
+  const axes = await screen.findByRole('combobox', {name: 'Chart axes'});
+  fireEvent.click(axes);
+  fireEvent.click(await screen.findByRole('option', {name}));
+  await waitFor(() => expect(axes).toHaveTextContent(name));
 }
 
 describe('RatioSpeedCharts', () => {
@@ -178,11 +196,99 @@ describe('RatioSpeedCharts', () => {
     expect(container.querySelectorAll('.recharts-scatter-line path')).toHaveLength(4);
   });
 
-  it('labels both axes as logarithmic and both throughputs', () => {
+  it('labels the default semi-log axes and both throughputs', () => {
     renderCharts();
     expect(screen.getByText('Compress MB/s (log)')).toBeInTheDocument();
     expect(screen.getByText('Decompress MB/s (log)')).toBeInTheDocument();
+    expect(screen.getAllByText('Compression ratio (linear)')).toHaveLength(2);
+  });
+
+  it('switches both axes on both charts between log-log and linear spacing', async () => {
+    const results = RESULTS.map((one) => ({...one, decompressMBps: one.compressMBps * 2}));
+    const {container} = await renderPlotted(results);
+    await chooseScale(DEFAULT_CHART_SCALE);
+
+    function fractions() {
+      return [...container.querySelectorAll('.recharts-surface')].map((chart) => {
+        const positions = [...chart.querySelectorAll('.recharts-scatter-symbol path')].map((point) => {
+          const match = /translate\(([^,]+),\s*([^)]+)\)/.exec(point.getAttribute('transform') ?? '');
+          return [Number(match?.[1]), Number(match?.[2])];
+        });
+        const [first, second, zstd, gzip] = positions;
+        return {
+          x: (gzip[0] - first[0]) / (zstd[0] - first[0]),
+          y: (second[1] - first[1]) / (gzip[1] - first[1]),
+        };
+      });
+    }
+
+    for (const fraction of fractions()) {
+      expect(fraction.x).toBeCloseTo((Math.log(162) - Math.log(38)) / (Math.log(520) - Math.log(38)));
+      expect(fraction.y).toBeCloseTo((15235 - 2763) / (15235 - 342));
+    }
+
+    await chooseScale('linear');
+    expect(screen.getAllByText('Compression ratio (linear)')).toHaveLength(2);
+    expect(screen.getByText('Compress MB/s (linear)')).toBeInTheDocument();
+    expect(screen.getByText('Decompress MB/s (linear)')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(8);
+      for (const fraction of fractions()) {
+        expect(fraction.x).toBeCloseTo((162 - 38) / (520 - 38));
+        expect(fraction.y).toBeCloseTo((15235 - 2763) / (15235 - 342));
+      }
+    });
+
+    await chooseScale('log-log');
     expect(screen.getAllByText('Compression ratio (log)')).toHaveLength(2);
+    await waitFor(() => {
+      for (const fraction of fractions()) {
+        expect(fraction.x).toBeCloseTo((Math.log(162) - Math.log(38)) / (Math.log(520) - Math.log(38)));
+        expect(fraction.y).toBeCloseTo((Math.log(15235) - Math.log(2763)) / (Math.log(15235) - Math.log(342)));
+      }
+    });
+    await chooseScale(DEFAULT_CHART_SCALE);
+    expect(screen.getAllByText('Compression ratio (linear)')).toHaveLength(2);
+    expect(screen.getByText('Compress MB/s (log)')).toBeInTheDocument();
+    await waitFor(() => {
+      for (const fraction of fractions()) {
+        expect(fraction.x).toBeCloseTo((Math.log(162) - Math.log(38)) / (Math.log(520) - Math.log(38)));
+        expect(fraction.y).toBeCloseTo((15235 - 2763) / (15235 - 342));
+      }
+    });
+  });
+
+  it('keeps codec visibility and highlighted measurements when the scale changes', async () => {
+    const {container} = await renderPlotted(RESULTS, 'trained-1-2');
+    const gzip = screen.getByRole('button', {name: /^gzip/});
+    fireEvent.click(gzip);
+    await chooseScale('linear');
+    expect(gzip).toHaveAttribute('aria-pressed', 'false');
+    await waitFor(() => {
+      expect(container.querySelectorAll('.highlighted-point')).toHaveLength(2);
+      expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(6);
+    });
+    fireEvent.click(gzip);
+    await waitFor(() => {
+      expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(8);
+    });
+    await chooseScale(DEFAULT_CHART_SCALE);
+    expect(gzip).toHaveAttribute('aria-pressed', 'true');
+    expect(container.querySelectorAll('.highlighted-point')).toHaveLength(2);
+  });
+
+  it('retains the all-hidden message in linear mode and restores a single point', async () => {
+    const {container} = await renderPlotted();
+    for (const codec of ['OpenZL', 'zstd', 'gzip']) {
+      fireEvent.click(screen.getByRole('button', {name: new RegExp(`^${codec},`)}));
+    }
+    await chooseScale('linear');
+    expect(screen.getAllByText('Every codec is hidden. Click one below to show it.')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', {name: /^zstd/}));
+    await waitFor(() => {
+      expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(2);
+    });
+    expect(container.innerHTML).not.toMatch(/\bNaN\b/);
   });
 
   it('counts each codec once in the legend, however many rows produced it', () => {
@@ -402,13 +508,22 @@ describe('RatioSpeedCharts', () => {
   });
 
   it('fits the axes to the codecs still shown', async () => {
-    await renderPlotted();
-    // OpenZL's 15235x is the only ratio past 10k, so the 10k tick goes with it.
-    expect(screen.getAllByText('10k×')).toHaveLength(2);
+    const {container} = await renderPlotted();
+    const zstdPositions = () =>
+      [...container.querySelectorAll('.recharts-surface')].map((chart) => {
+        const point = [...chart.querySelectorAll('.recharts-scatter-symbol path')].find((node) =>
+          node.getAttribute('fill')?.includes('zstd'),
+        );
+        return Number(/translate\([^,]+,\s*([^)]+)\)/.exec(point?.getAttribute('transform') ?? '')?.[1]);
+      });
+    const before = zstdPositions();
+    expect(before).toHaveLength(2);
+    expect(before.every(Number.isFinite)).toBe(true);
 
     fireEvent.click(screen.getByRole('button', {name: /OpenZL/}));
     await waitFor(() => {
-      expect(screen.queryAllByText('10k×')).toHaveLength(0);
+      expect(container.querySelectorAll('.recharts-scatter-symbol')).toHaveLength(4);
+      zstdPositions().forEach((y, index) => expect(y).toBeLessThan(before[index]));
     });
   });
 

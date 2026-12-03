@@ -4,11 +4,12 @@ import {useCallback, useState} from 'react';
 import {Box, Heading, Text, VStack} from '@chakra-ui/react';
 import {LuChartLine, LuChartSpline, LuMicroscope} from 'react-icons/lu';
 import {isRunInProgress, type BenchmarkJob, type Candidate, type JobResult, type RunState} from '../benchmarkTypes.ts';
-import {toggleCodec} from '../charts.ts';
+import {DEFAULT_CHART_SCALE, toggleCodec, type ChartScale} from '../charts.ts';
 import type {CompressorName} from '../compressors.ts';
 import {formatBytes, measurementKey, resultsOf} from '../measurements.ts';
 import MeasurementsTable from './MeasurementsTable.tsx';
 import RatioSpeedCharts from './RatioSpeedCharts.tsx';
+import ResultsSettings from './ResultsSettings.tsx';
 
 const HOW_IT_WORKS_STEPS = ['Choose your data.', 'Pick compressors to compare.', 'Run the benchmark.'];
 
@@ -66,6 +67,7 @@ function FailureList({runState}: ResultsPanelProps) {
 }
 
 export default function ResultsPanel({runState, showWasmNotice = true}: ResultsPanelProps) {
+  const [scale, setScale] = useState<ChartScale>(DEFAULT_CHART_SCALE);
   const results = resultsOf(runState);
   const hasResults = results.length > 0;
   const isRunning = isRunInProgress(runState);
@@ -119,9 +121,10 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
             Results
           </Heading>
           {results.length > 0 && (
-            <Box display="flex" gap="8px">
+            <Box display="flex" alignItems="center" flexWrap="wrap" justifyContent="flex-end" gap="8px">
               <Pill bg="pg.chip" color="pg.secondary">{`${formatBytes(results[0].srcSize)} input`}</Pill>
               <Pill bg="pg.accentBg" color="pg.tagSpeedFg">{`${String(results.length)} measured`}</Pill>
+              <ResultsSettings scale={scale} onScaleChange={setScale} />
             </Box>
           )}
         </Box>
@@ -141,6 +144,7 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
             onHighlight={onHighlight}
             hidden={hidden}
             onToggle={onToggle}
+            scale={scale}
           />
         )}
         <MeasurementsTable runState={runState} highlighted={highlighted} hidden={hidden} onHighlight={onHighlight} />
