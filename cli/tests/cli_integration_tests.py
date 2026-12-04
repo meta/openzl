@@ -789,6 +789,85 @@ class InvalidChunkSizeTest(unittest.TestCase):
         self.assertNotEqual(result, 0, "CLI should reject invalid suffix 'XYZ'")
 
 
+class TraceOutputPathTest(unittest.TestCase):
+    """
+    Test that --trace may not name the input or the output file. The trace is
+    written after them, so it would replace or corrupt that file.
+    """
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.tmpdir, True))
+        self.data = bytes(range(256)) * 64
+        self.sample_path = os.path.join(self.tmpdir, "data.bin")
+        with open(self.sample_path, "wb") as f:
+            f.write(self.data)
+        self.compressed_path = os.path.join(self.tmpdir, "data.zl")
+
+    def read(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_compress_trace_equal_to_input_is_rejected(self):
+        result = command_utils.execute_command(
+            f"compress {self.sample_path} --profile serial "
+            f"-o {self.compressed_path} --trace {self.sample_path}"
+        )
+        self.assertNotEqual(result, 0)
+        self.assertEqual(self.read(self.sample_path), self.data)
+
+    def test_compress_trace_equal_to_output_is_rejected(self):
+        result = command_utils.execute_command(
+            f"compress {self.sample_path} --profile serial "
+            f"-o {self.compressed_path} --trace {self.compressed_path}"
+        )
+        self.assertNotEqual(result, 0)
+        self.assertFalse(os.path.exists(self.compressed_path))
+
+    def test_decompress_trace_equal_to_input_or_output_is_rejected(self):
+        self.assertEqual(
+            command_utils.execute_command(
+                f"compress {self.sample_path} --profile serial "
+                f"-o {self.compressed_path}"
+            ),
+            0,
+        )
+        compressed = self.read(self.compressed_path)
+        out_path = os.path.join(self.tmpdir, "data.out")
+        result = command_utils.execute_command(
+            f"decompress {self.compressed_path} -o {out_path} "
+            f"--trace {self.compressed_path}"
+        )
+        self.assertNotEqual(result, 0)
+        self.assertEqual(self.read(self.compressed_path), compressed)
+        result = command_utils.execute_command(
+            f"decompress {self.compressed_path} -o {out_path} --trace {out_path}"
+        )
+        self.assertNotEqual(result, 0)
+
+    def test_trace_and_output_to_dev_null_still_works(self):
+        if not os.path.exists("/dev/null"):
+            self.skipTest("needs /dev/null")
+        self.assertEqual(
+            command_utils.execute_command(
+                f"compress {self.sample_path} --profile serial "
+                f"-o /dev/null --trace /dev/null"
+            ),
+            0,
+        )
+
+    def test_compress_trace_to_another_file_still_works(self):
+        trace_path = os.path.join(self.tmpdir, "trace.cbor")
+        self.assertEqual(
+            command_utils.execute_command(
+                f"compress {self.sample_path} --profile serial "
+                f"-o {self.compressed_path} --trace {trace_path}"
+            ),
+            0,
+        )
+        self.assertGreater(os.path.getsize(trace_path), 0)
+
+
 class VersionTest(unittest.TestCase):
     """Test that --version and -V flags work correctly."""
 
