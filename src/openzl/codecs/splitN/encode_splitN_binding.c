@@ -7,7 +7,6 @@
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h" // ZL_DLOG
 #include "openzl/compress/enc_interface.h" // eictx, ENC_refTypedStream, ZL_Encoder_getScratchSpace
-#include "openzl/compress/localparams.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/shared/varint.h"
 #include "openzl/zl_data.h"      // ZS2_Data_*
@@ -38,12 +37,13 @@ ZL_RESULT_DECLARE_TYPE(ZL_SplitInstructions);
 static SplitN_ExtParser_s getExtParser(ZL_Encoder const* eictx)
 {
     SplitN_ExtParser_s extParser = { NULL, NULL };
-    const ZL_LocalParams* lp     = ZL_Encoder_getLocalParams(eictx);
-    ZL_RefParam const fn = LP_getRefParamOnly(lp, ZL_SPLITN_PARSINGF_PID);
+    ZL_RefParam const fn =
+            ZL_Encoder_getLocalRefParam(eictx, ZL_SPLITN_PARSINGF_PID);
     // memcpy avoids casting an object pointer to a function pointer.
     memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
     extParser.opaque =
-            LP_getRefParamOnly(lp, ZL_SPLITN_PARSING_OPAQUE_PTR_PID).paramRef;
+            ZL_Encoder_getLocalRefParam(eictx, ZL_SPLITN_PARSING_OPAQUE_PTR_PID)
+                    .paramRef;
     return extParser;
 }
 

@@ -445,6 +445,17 @@ ZL_IntParam ZL_Encoder_getLocalIntParam(const ZL_Encoder* eic, int intParamId);
  */
 ZL_RefParam ZL_Encoder_getLocalParam(const ZL_Encoder* eic, int paramId);
 
+/* ZL_Encoder_getLocalRefParam() is a limited variant, valid only for
+ * reference-parameters: a copy-parameter of the same @refParamId is ignored.
+ * Use it for any parameter whose content holds pointers, such as a callback
+ * or a structure referencing other memory. A copy-parameter's content is
+ * supplied by the caller, may be shorter than expected, and may come from a
+ * deserialized compressor, where any pointer it holds is meaningless.
+ * If the requested parameter is not present, returns an empty parameter
+ * with @paramId set to ZL_LP_INVALID_PARAMID and @paramRef set to NULL.
+ */
+ZL_RefParam ZL_Encoder_getLocalRefParam(const ZL_Encoder* eic, int refParamId);
+
 /* ZL_Encoder_getLocalCopyParam() is a limited variant, valid only for
  * copy-parameters. In addition to providing a pointer, it also provides the
  * memory size of the parameter in bytes.

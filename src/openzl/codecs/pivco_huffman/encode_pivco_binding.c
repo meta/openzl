@@ -1,7 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/codecs/pivco_huffman/encode_pivco_binding.h"
-#include "openzl/compress/localparams.h"
 
 #define HUF_STATIC_LINKING_ONLY
 
@@ -39,9 +38,7 @@ static ZL_Report buildWeights(
     ZL_Histogram8 hist;
     const ZL_Histogram* histogram;
     const void* const given =
-            LP_getRefParamOnly(
-                    ZL_Encoder_getLocalParams(eictx), ENTROPY_HISTORAM_PID)
-                    .paramRef;
+            ZL_Encoder_getLocalRefParam(eictx, ENTROPY_HISTORAM_PID).paramRef;
     if (given != NULL) {
         histogram = (const ZL_Histogram*)given;
     } else {
@@ -74,9 +71,7 @@ static ZL_Report buildWeights(
     const HUF_CElt* ctable;
     unsigned tableLog;
     const void* const givenCtable =
-            LP_getRefParamOnly(
-                    ZL_Encoder_getLocalParams(eictx), ENTROPY_HUF_CTABLE_PID)
-                    .paramRef;
+            ZL_Encoder_getLocalRefParam(eictx, ENTROPY_HUF_CTABLE_PID).paramRef;
     if (givenCtable != NULL) {
         ctable   = (const HUF_CElt*)givenCtable;
         tableLog = (unsigned)ctable[0];
