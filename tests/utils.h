@@ -142,5 +142,18 @@ size_t testRoundTrip(
         int formatVersion,
         poly::span<const Input> inputs);
 
+/**
+ * Serializes @p compressor with @p graph as its starting graph, and
+ * deserializes it into @p deserialized, which must already have every
+ * non-standard component the compressor uses registered.
+ *
+ * @throws std::runtime_error if deserialization fails: a compressor that
+ * serialized must deserialize.
+ */
+void serializationRoundTrip(
+        Compressor& compressor,
+        GraphID graph,
+        Compressor& deserialized);
+
 } // namespace tests
 } // namespace openzl

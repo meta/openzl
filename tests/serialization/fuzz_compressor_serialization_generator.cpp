@@ -121,6 +121,8 @@ std::optional<std::vector<std::string>> generateCorpus(std::string_view harness)
         return std::vector<std::string>{};
     } else if (harness == "FuzzRandomCompressorDeserializesSuccessfully") {
         return std::vector<std::string>{};
+    } else if (harness == "FuzzUntrustedParams") {
+        return std::vector<std::string>{};
     } else {
         return std::nullopt;
     }

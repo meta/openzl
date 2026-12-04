@@ -1,5 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include "openzl/codecs/entropy/encode_entropy_binding.h"
 #include "openzl/compress/private_nodes.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
 #include "tests/registry/OpenZLComponents.h"
@@ -24,6 +25,14 @@ class PivCoHuffmanComponent : public OpenZLComponent {
     std::vector<NodeID> predefinedNodes(Compressor&) const override
     {
         return { ZL_NODE_PIVCO_HUFFMAN };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor&) const override
+    {
+        // The entropy graph hands its histogram and CTable to the node at
+        // runtime.
+        return { { ZL_NODE_PIVCO_HUFFMAN,
+                   { ENTROPY_HISTORAM_PID, ENTROPY_HUF_CTABLE_PID } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override
