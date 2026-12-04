@@ -92,6 +92,7 @@ zs_fuzzers(
         ("CompressorSerializationTest", "FuzzRandomCompressorDeserializesSuccessfully"),
         ("CompressorSerializationTest", "FuzzRandomGraphsSerializesAndCompresses"),
         ("CompressorSerializationTest", "FuzzDeserializeAndCompressRandom"),
+        ("CompressorSerializationTest", "FuzzUntrustedParams"),
     ],
     generator = ":fuzz_compressor_serialization_generator_host",
     deps = FUZZER_DEPS,
