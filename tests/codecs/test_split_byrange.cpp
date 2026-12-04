@@ -1,5 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -26,6 +27,42 @@ class SplitByRangeTest : public CodecTest {
         testRoundTrip(numericInput);
     }
 };
+
+// =============================================================================
+// Min segment size parameter
+// =============================================================================
+
+TEST_F(SplitByRangeTest, NonPositiveMinSegmentSizeIsRejected)
+{
+    // The param can come from a serialized compressor, so a value the codec
+    // can't use must be rejected with an error. This fails if it is only
+    // asserted, which aborts debug builds.
+    std::vector<uint32_t> input;
+    for (uint32_t i = 0; i < 1000; i++) {
+        input.push_back(i < 500 ? 100 + (i % 11) : 500 + (i % 11));
+    }
+    const Input numericInput =
+            Input::refNumeric(poly::span<const uint32_t>{ input });
+    for (const int minSegmentSize : { 0, -1, INT_MIN }) {
+        SCOPED_TRACE(minSegmentSize);
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        LocalParams params;
+        params.addIntParam(
+                ZL_SPLIT_BYRANGE_MIN_SEGMENT_SIZE_PID, minSegmentSize);
+        const auto node = compressor.parameterizeNode(
+                ZL_NODE_SPLIT_BYRANGE,
+                NodeParameters{ .localParams = std::move(params) });
+        compressor.selectStartingGraph(
+                compressor.buildStaticGraph(node, { graphs::Compress{}() }));
+        CCtx cctx;
+        cctx.refCompressor(compressor);
+        std::string compressed(
+                ZL_COMPRESSBOUND_UNGUARDED(input.size() * 4), '\0');
+        EXPECT_THROW(
+                cctx.compress(compressed, { &numericInput, 1 }), Exception);
+    }
+}
 
 // =============================================================================
 // Basic: Two well-separated ranges
