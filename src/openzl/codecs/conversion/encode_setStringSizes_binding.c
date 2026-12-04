@@ -5,7 +5,6 @@
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h"            // ZL_DLOG
 #include "openzl/compress/enc_interface.h"    // ENC_*
-#include "openzl/compress/localparams.h"      // LP_getRefParamOnly
 #include "openzl/compress/private_nodes.h"    // ZL_NODE_SETSTRINGLENS
 #include "openzl/shared/mem.h"                // ZL_memcpy
 #include "openzl/shared/numeric_operations.h" // NUMOP_*
@@ -34,14 +33,13 @@ typedef struct {
 static SetStringLens_Parser_s getExtParser(ZL_Encoder const* eictx)
 {
     SetStringLens_Parser_s extParser = { NULL, NULL };
-    const ZL_LocalParams* const lp   = ZL_Encoder_getLocalParams(eictx);
     ZL_RefParam const fn =
-            LP_getRefParamOnly(lp, ZL_SETSTRINGLENS_PARSINGF_PID);
+            ZL_Encoder_getLocalRefParam(eictx, ZL_SETSTRINGLENS_PARSINGF_PID);
     // memcpy avoids casting an object pointer to a function pointer.
     memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
-    extParser.opaque =
-            LP_getRefParamOnly(lp, ZL_SETSTRINGLENS_PARSING_OPAQUE_PTR_PID)
-                    .paramRef;
+    extParser.opaque = ZL_Encoder_getLocalRefParam(
+                               eictx, ZL_SETSTRINGLENS_PARSING_OPAQUE_PTR_PID)
+                               .paramRef;
     return extParser;
 }
 

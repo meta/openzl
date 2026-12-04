@@ -627,7 +627,12 @@ EI_split_byrange(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
         ZL_IntParam const mss = ZL_Encoder_getLocalIntParam(
                 eictx, ZL_SPLIT_BYRANGE_MIN_SEGMENT_SIZE_PID);
         if (mss.paramId == ZL_SPLIT_BYRANGE_MIN_SEGMENT_SIZE_PID) {
-            ZL_ASSERT(mss.paramValue > 0);
+            ZL_ERR_IF_LE(
+                    mss.paramValue,
+                    0,
+                    nodeParameter_invalidValue,
+                    "split_byrange min segment size must be positive, got %d",
+                    mss.paramValue);
             minSegSize = (size_t)mss.paramValue;
         }
     }

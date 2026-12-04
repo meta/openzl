@@ -1,3 +1,5 @@
+#include <limits.h>
+
 #include "openzl/codecs/lz4/encode_lz4_binding.h"
 #include "openzl/common/assertion.h"
 #include "openzl/compress/private_nodes.h" // ZL_PrivateStandardNodeID_lz4
@@ -43,7 +45,10 @@ ZL_Report EI_lz4(ZL_Encoder* eic, const ZL_Input* ins[], size_t nbIns)
     // Do the compression
     int compressedSize;
     if (cLevel <= 1) {
-        const int acceleration = (cLevel < 0) ? -cLevel + 1 : 1;
+        if (cLevel < -INT_MAX + 1) {
+            cLevel = -INT_MAX + 1;
+        }
+        const int acceleration = (cLevel < 0) ? 1 - cLevel : 1;
         compressedSize         = LZ4_compress_fast(
                 (const char*)ZL_Input_ptr(in),
                 (char*)ZL_Output_ptr(out),

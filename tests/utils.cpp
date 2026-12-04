@@ -1499,5 +1499,21 @@ size_t testRoundTrip(
     }
 }
 
+void serializationRoundTrip(
+        Compressor& compressor,
+        GraphID graph,
+        Compressor& deserialized)
+{
+    compressor.selectStartingGraph(graph);
+    const auto serialized = compressor.serialize();
+    try {
+        deserialized.deserialize(serialized);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(
+                std::string("Deserializing a serialized compressor failed: ")
+                + e.what());
+    }
+}
+
 } // namespace tests
 } // namespace openzl
