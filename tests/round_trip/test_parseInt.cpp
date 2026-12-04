@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <random>
+#include "openzl/codecs/parse_int/encode_parse_int_binding.h" // ZL_PARSE_INT_PREPARSED_PARAMS
 #include "openzl/codecs/zl_parse_int.h"
 #include "openzl/common/debug.h" // ZL_REQUIRE
 #include "openzl/zl_compress.h"
@@ -21,6 +22,37 @@ static ZL_GraphID registerParseIntGraph(ZL_Compressor* compressor) noexcept
 {
     return ZL_Compressor_registerStaticGraph_fromNode1o(
             compressor, ZL_NODE_PARSE_INT, ZL_GRAPH_STORE);
+}
+
+/**
+ * Parse-int with a copy param under the ID of the pre-parsed values, as a
+ * serialized compressor can carry. Its 16 bytes pass the size check for a
+ * two-element input, but don't hold the values of any input.
+ */
+static ZL_GraphID registerParseIntWithCopiedPreparsedValues(
+        ZL_Compressor* compressor) noexcept
+{
+    static const int64_t kPreparsed[2] = { 0x4141414141414141,
+                                           0x4242424242424242 };
+    const ZL_CopyParam copyParam       = {
+              .paramId   = ZL_PARSE_INT_PREPARSED_PARAMS,
+              .paramPtr  = kPreparsed,
+              .paramSize = sizeof(kPreparsed),
+    };
+    const ZL_LocalParams localParams = {
+        .copyParams = { .copyParams = &copyParam, .nbCopyParams = 1 },
+    };
+    const ZL_ParameterizedNodeDesc desc = { .node        = ZL_NODE_PARSE_INT,
+                                            .localParams = &localParams };
+    // Run the node even on this small input, instead of storing it.
+    ZL_REQUIRE_SUCCESS(ZL_Compressor_setParameter(
+            compressor, ZL_CParam_minStreamSize, -1));
+    ZL_REQUIRE_SUCCESS(ZL_Compressor_setParameter(
+            compressor, ZL_CParam_storeOnExpansion, ZL_TernaryParam_disable));
+    return ZL_Compressor_registerStaticGraph_fromNode1o(
+            compressor,
+            ZL_Compressor_registerParameterizedNode(compressor, &desc),
+            ZL_GRAPH_STORE);
 }
 
 static size_t decompress(ZL_TypedBuffer* output, std::string const& compressed)
@@ -244,6 +276,16 @@ TEST(ParseIntTest, GeneratedRandom)
         auto data = gen("data");
         testRoundTrip(data, registerParseIntGraph);
     }
+}
+
+TEST(ParseIntTest, CopyParamIsNotUsedAsPreparsedValues)
+{
+    // Only the try-parse-int graph may hand the node pre-parsed values, as a
+    // reference parameter. This fails if the copy param's bytes are emitted as
+    // the parsed numbers.
+    testRoundTrip(
+            { "123456789", "-987654321" },
+            registerParseIntWithCopiedPreparsedValues);
 }
 
 TEST(ParseIntTest, FailCases)
