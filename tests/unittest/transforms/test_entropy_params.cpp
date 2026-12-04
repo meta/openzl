@@ -158,52 +158,52 @@ void compressWithCopyParam(
     EXPECT_EQ(out, src);
 }
 
-TEST(EntropyParamsTest, IgnoresHistogramCopyParam)
+TEST(EntropyParamsReferenceTest, IgnoresHistogramCopyParam)
 {
     compressWithCopyParam(ENTROPY_HISTORAM_PID);
 }
 
-TEST(EntropyParamsTest, IgnoresHufCTableCopyParam)
+TEST(EntropyParamsReferenceTest, IgnoresHufCTableCopyParam)
 {
     compressWithCopyParam(ENTROPY_HUF_CTABLE_PID);
 }
 
 // The pivco Huffman node reads the same two parameters.
-TEST(EntropyParamsTest, PivcoIgnoresHistogramCopyParam)
+TEST(EntropyParamsReferenceTest, PivcoIgnoresHistogramCopyParam)
 {
     compressWithCopyParam(ENTROPY_HISTORAM_PID, kPivcoNode);
 }
 
-TEST(EntropyParamsTest, PivcoIgnoresHufCTableCopyParam)
+TEST(EntropyParamsReferenceTest, PivcoIgnoresHufCTableCopyParam)
 {
     compressWithCopyParam(ENTROPY_HUF_CTABLE_PID, kPivcoNode);
 }
 
 // The same four cases through serialize and deserialize: the route the
 // graded finding rests on, where the blob becomes a copy parameter.
-TEST(EntropyParamsTest, SerializedIgnoresHistogramCopyParam)
+TEST(EntropyParamsReferenceTest, SerializedIgnoresHistogramCopyParam)
 {
     compressWithCopyParam(ENTROPY_HISTORAM_PID, kHuffmanNode, true);
 }
 
-TEST(EntropyParamsTest, SerializedIgnoresHufCTableCopyParam)
+TEST(EntropyParamsReferenceTest, SerializedIgnoresHufCTableCopyParam)
 {
     compressWithCopyParam(ENTROPY_HUF_CTABLE_PID, kHuffmanNode, true);
 }
 
-TEST(EntropyParamsTest, SerializedPivcoIgnoresHistogramCopyParam)
+TEST(EntropyParamsReferenceTest, SerializedPivcoIgnoresHistogramCopyParam)
 {
     compressWithCopyParam(ENTROPY_HISTORAM_PID, kPivcoNode, true);
 }
 
-TEST(EntropyParamsTest, SerializedPivcoIgnoresHufCTableCopyParam)
+TEST(EntropyParamsReferenceTest, SerializedPivcoIgnoresHufCTableCopyParam)
 {
     compressWithCopyParam(ENTROPY_HUF_CTABLE_PID, kPivcoNode, true);
 }
 
 // The entropy graph hands both parameters down as ref params; this is the
 // path the copy-param cases must leave untouched.
-TEST(EntropyParamsTest, UsesRefParamsFromTheEntropyGraph)
+TEST(EntropyParamsReferenceTest, UsesRefParamsFromTheEntropyGraph)
 {
     std::unique_ptr<ZL_Compressor, void (*)(ZL_Compressor*)> compressor(
             ZL_Compressor_create(), ZL_Compressor_free);
