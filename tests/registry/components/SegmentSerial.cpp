@@ -28,6 +28,13 @@ class SegmentSerialComponent : public OpenZLComponent {
         return { ZL_SEGMENT_SERIAL };
     }
 
+    std::vector<ParamTarget> paramTargets(Compressor&) const override
+    {
+        // Only generated graphs set the chunk size.
+        return { { ZL_SEGMENT_SERIAL,
+                   { ZL_SEGMENT_SERIAL_CHUNK_BYTE_SIZE_PARAM } } };
+    }
+
     std::vector<GraphID> generateGraphs(
             Compressor& compressor,
             datagen::DataGen& gen,
