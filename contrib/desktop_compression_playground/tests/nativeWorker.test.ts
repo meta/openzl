@@ -202,8 +202,11 @@ describe('run', () => {
       (message) => messages.push(message),
     );
 
-    const results = messages.flatMap((message) => (message.type === 'result' ? [message.result.candidate] : []));
-    expect(results).toEqual([1, 2, 3, 4].map((index) => ({index, total: 4})));
+    const results = messages.flatMap((message) => (message.type === 'result' ? [message.result] : []));
+    expect(results.map(({candidate}) => candidate)).toEqual([1, 2, 3, 4].map((index) => ({index, total: 4})));
+    expect(results.map(({serializedCompressor}) => serializedCompressor)).toEqual(
+      ['1', '2', '3', '11'].map((bytes) => new TextEncoder().encode(bytes)),
+    );
   });
 
   it('stops at a cancel rather than reporting it as a failed job', async () => {
