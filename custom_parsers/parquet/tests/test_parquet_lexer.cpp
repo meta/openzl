@@ -6,13 +6,20 @@
 #include <parquet/exception.h>
 #include <stdint.h>
 
+#include <vector>
+
 #include <gtest/gtest.h>
 
+#include <string>
+#include "custom_parsers/parquet/parquet_graph.h"
 #include "custom_parsers/parquet/parquet_lexer.h"
 #include "custom_parsers/parquet/tests/test_utils.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/mem.h"
 #include "openzl/shared/xxhash.h"
+#include "openzl/zl_compress.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_decompress.h"
 
 namespace zstrong {
 namespace parquet {
@@ -253,6 +260,122 @@ TEST(ParquetLexerTest, TestLexNestedParquet)
 
     ZL_ParquetLexer_free(lexer);
 }
+/**
+ * The parquet graph compresses a real file end to end. The chunk size is
+ * small enough to force several chunks, so the segmenter hands the graph a
+ * token list per chunk through the reference parameter the graph accepts.
+ */
+TEST(ParquetGraphParamTest, RoundTripsThroughTheRegisteredGraph)
+{
+    const auto input = to_canonical_parquet(generate_table(), 3);
+
+    ZL_Compressor* const compressor = ZL_Compressor_create();
+    ASSERT_NE(compressor, nullptr);
+    const ZL_GraphID graph = ZL_Parquet_registerGraph_withChunkSize(
+            compressor, ZL_GRAPH_STORE, 1024);
+    ASSERT_NE(graph.gid, ZL_GRAPH_ILLEGAL.gid);
+    ASSERT_FALSE(
+            ZL_isError(ZL_Compressor_selectStartingGraphID(compressor, graph)));
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            compressor, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+
+    std::string compressed(ZL_compressBound(input.size()) + 4096, '\0');
+    ZL_CCtx* const cctx = ZL_CCtx_create();
+    ASSERT_NE(cctx, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_refCompressor(cctx, compressor)));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            cctx, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    const ZL_Report cReport = ZL_CCtx_compress(
+            cctx,
+            compressed.data(),
+            compressed.size(),
+            input.data(),
+            input.size());
+    ASSERT_FALSE(ZL_isError(cReport)) << "compression through the graph failed";
+    compressed.resize(ZL_validResult(cReport));
+
+    std::string decompressed(input.size(), '\0');
+    const ZL_Report dReport = ZL_decompress(
+            decompressed.data(),
+            decompressed.size(),
+            compressed.data(),
+            compressed.size());
+    ASSERT_FALSE(ZL_isError(dReport));
+    EXPECT_EQ(ZL_validResult(dReport), input.size());
+    EXPECT_EQ(decompressed, input);
+
+    ZL_CCtx_free(cctx);
+    ZL_Compressor_free(compressor);
+}
+
+/**
+ * The parquet graph's token list points into the input buffer, so only a
+ * reference parameter can supply it. A copy parameter's payload is bytes
+ * from whoever built the compressor, including one rebuilt from a blob.
+ */
+TEST(ParquetGraphParamTest, TokensFromCopyParamAreRefused)
+{
+    // A plausible lexed token list: one data page.
+    // A pointer the graph must never follow: one byte of heap, so reading
+    // the 64-byte token through it over-reads the allocation.
+    const std::vector<char> scratch(1, 'z');
+    ZL_ParquetToken token{};
+    token.ptr       = scratch.data();
+    token.size      = 64;
+    token.type      = ZL_ParquetTokenType_DataPage;
+    token.tag       = 0;
+    token.dataType  = ZL_Type_serial;
+    token.dataWidth = 1;
+
+    ZL_Compressor* const compressor = ZL_Compressor_create();
+    ASSERT_NE(compressor, nullptr);
+    const ZL_GraphID parquetGraph =
+            ZL_Parquet_registerGraph(compressor, ZL_GRAPH_STORE);
+    ASSERT_NE(parquetGraph.gid, ZL_GRAPH_ILLEGAL.gid);
+
+    // Parameterize the inner graph directly with the tokens as a COPY
+    // parameter, the shape a serialized compressor carries.
+    const ZL_GraphID inner =
+            ZL_Compressor_getGraph(compressor, "Parquet Graph");
+    ASSERT_NE(inner.gid, ZL_GRAPH_ILLEGAL.gid);
+    // ZL_PARQUET_TOKENS_PID, private to parquet_graph.c:14.
+    const ZL_CopyParam copyParam     = { .paramId   = 1,
+                                         .paramPtr  = &token,
+                                         .paramSize = sizeof(token) };
+    const ZL_LocalParams localParams = {
+        .copyParams = { .copyParams = &copyParam, .nbCopyParams = 1 }
+    };
+    const ZL_GraphID clustering          = ZL_GRAPH_STORE;
+    const ZL_ParameterizedGraphDesc desc = { .graph          = inner,
+                                             .customGraphs   = &clustering,
+                                             .nbCustomGraphs = 1,
+                                             .localParams    = &localParams };
+    const ZL_GraphID parameterized =
+            ZL_Compressor_registerParameterizedGraph(compressor, &desc);
+    ASSERT_NE(parameterized.gid, ZL_GRAPH_ILLEGAL.gid);
+    ASSERT_FALSE(ZL_isError(
+            ZL_Compressor_selectStartingGraphID(compressor, parameterized)));
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            compressor, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+
+    const std::string input(64, 'p');
+    std::string output(ZL_compressBound(input.size()) + 4096, '\0');
+    ZL_CCtx* const cctx = ZL_CCtx_create();
+    ASSERT_NE(cctx, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_refCompressor(cctx, compressor)));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            cctx, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    const ZL_Report report = ZL_CCtx_compress(
+            cctx, output.data(), output.size(), input.data(), input.size());
+
+    // The graph must refuse the parameter, not merely fail somewhere.
+    ASSERT_TRUE(ZL_isError(report));
+    EXPECT_EQ(ZL_errorCode(report), ZL_ErrorCode_graphParameter_invalid);
+
+    ZL_CCtx_free(cctx);
+    ZL_Compressor_free(compressor);
+}
+
 } // namespace testing
 } // namespace parquet
 } // namespace zstrong
