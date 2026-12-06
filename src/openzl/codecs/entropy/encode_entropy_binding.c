@@ -30,29 +30,36 @@ typedef const HUF_CElt* HufCTable;
 #define ENTROPY_FSE_MIN_MAX_TABLELOG 9
 ZL_RESULT_DECLARE_TYPE(HufCTable);
 
-static ZL_Histogram const* getHistogram(ZL_Encoder* eictx, const ZL_Input* in)
+typedef ZL_Histogram const* HistogramPtr;
+ZL_RESULT_DECLARE_TYPE(HistogramPtr);
+
+/**
+ * @returns The histogram to encode with: the one the entropy graph handed
+ * down, or one built in scratch space. Fails with `allocation` when the
+ * scratch space cannot be allocated, and with `node_invalid_input` for an
+ * element width above two, which has no histogram.
+ */
+static ZL_RESULT_OF(HistogramPtr)
+        getHistogram(ZL_Encoder* eictx, const ZL_Input* in)
 {
+    ZL_RESULT_DECLARE_SCOPE(HistogramPtr, eictx);
     const void* const given =
             LP_getRefParamOnly(
                     ZL_Encoder_getLocalParams(eictx), ENTROPY_HISTORAM_PID)
                     .paramRef;
     if (given != NULL) {
-        return (ZL_Histogram const*)given;
+        return ZL_RESULT_WRAP_VALUE(HistogramPtr, (ZL_Histogram const*)given);
     }
     size_t const eltWidth = ZL_Input_eltWidth(in);
-    if (eltWidth > 2) {
-        return NULL;
-    }
-    ZL_Histogram* histogram = (ZL_Histogram*)ZL_Encoder_getScratchSpace(
+    ZL_ERR_IF_GT(eltWidth, 2, node_invalid_input);
+    ZL_Histogram* const histogram = (ZL_Histogram*)ZL_Encoder_getScratchSpace(
             eictx,
             eltWidth == 1 ? sizeof(ZL_Histogram8) : sizeof(ZL_Histogram16));
-    if (histogram == NULL) {
-        return NULL;
-    }
+    ZL_ERR_IF_NULL(histogram, allocation);
     ZL_Histogram_init(histogram, eltWidth == 1 ? 255 : 65535);
     ZL_Histogram_build(
             histogram, ZL_Input_ptr(in), ZL_Input_numElts(in), eltWidth);
-    return histogram;
+    return ZL_RESULT_WRAP_VALUE(HistogramPtr, histogram);
 }
 
 /// Scratch space of buildHufCTable(), allocated by its callers.
@@ -191,9 +198,9 @@ ZL_Report EI_fse_v2(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
     ZL_ASSERT_NN(ins);
     const ZL_Input* in = ins[0];
     ZL_ASSERT(ZL_Input_type(in) == ZL_Type_serial);
-    uint8_t const* src            = ZL_Input_ptr(in);
-    size_t const srcSize          = ZL_Input_numElts(in);
-    ZL_Histogram const* histogram = getHistogram(eictx, in);
+    uint8_t const* src   = ZL_Input_ptr(in);
+    size_t const srcSize = ZL_Input_numElts(in);
+    ZL_TRY_LET(HistogramPtr, histogram, getHistogram(eictx, in));
 
     ZL_ERR_IF_LT(
             srcSize,
@@ -343,9 +350,9 @@ ZL_Report EI_huffman_v2(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
     ZL_ASSERT_NN(ins);
     const ZL_Input* in = ins[0];
     ZL_ASSERT(ZL_Input_type(in) == ZL_Type_serial);
-    uint8_t const* src            = ZL_Input_ptr(in);
-    size_t const srcSize          = ZL_Input_numElts(in);
-    ZL_Histogram const* histogram = getHistogram(eictx, in);
+    uint8_t const* src   = ZL_Input_ptr(in);
+    size_t const srcSize = ZL_Input_numElts(in);
+    ZL_TRY_LET(HistogramPtr, histogram, getHistogram(eictx, in));
 
     ZL_ERR_IF_LT(
             srcSize,
@@ -431,9 +438,9 @@ EI_huffman_struct_v2(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
     ZL_ERR_IF_NE(ZL_Input_eltWidth(in), 2, node_invalid_input);
 
     ZL_ASSERT(ZL_Input_type(in) == ZL_Type_struct);
-    uint16_t const* src           = ZL_Input_ptr(in);
-    size_t const srcSize          = ZL_Input_numElts(in);
-    ZL_Histogram const* histogram = getHistogram(eictx, in);
+    uint16_t const* src  = ZL_Input_ptr(in);
+    size_t const srcSize = ZL_Input_numElts(in);
+    ZL_TRY_LET(HistogramPtr, histogram, getHistogram(eictx, in));
 
     ZL_ERR_IF_LT(
             srcSize,
