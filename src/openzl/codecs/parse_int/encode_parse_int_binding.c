@@ -4,6 +4,7 @@
 #include "openzl/codecs/zl_parse_int.h"
 
 #include "openzl/common/assertion.h"
+#include "openzl/compress/localparams.h" // LP_getRefParamOnly
 #include "openzl/zl_ctransform.h"
 #include "openzl/zl_data.h"
 
@@ -20,8 +21,11 @@ ZL_Report EI_parseInt(ZL_Encoder* encoder, const ZL_Input* ins[], size_t nbIns)
             ZL_Encoder_createTypedStream(encoder, 0, nbElts, eltWidth);
     ZL_ERR_IF_NULL(numbers, allocation);
     int64_t* const nums = (int64_t*)ZL_Output_ptr(numbers);
-    const ZL_RefParam parsedInts =
-            ZL_Encoder_getLocalParam(encoder, ZL_PARSE_INT_PREPARSED_PARAMS);
+    // Reference parameters only: the try-parse-int graph sets them on the node
+    // it runs, and a copy parameter of the same ID must not be able to stand in
+    // for values that were never parsed from these strings.
+    const ZL_RefParam parsedInts = LP_getRefParamOnly(
+            ZL_Encoder_getLocalParams(encoder), ZL_PARSE_INT_PREPARSED_PARAMS);
     if (nbElts > 0 && parsedInts.paramRef) {
         ZL_ERR_IF_NE(nbElts * 8, parsedInts.paramSize, nodeParameter_invalid);
         // Copy the prepared list of ints to the output
