@@ -1088,6 +1088,13 @@ extern "C" void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device)
     dctx->dctx.refDevice(*device->device);
 }
 
+extern "C" void ZL_GPU_DCtx_refExecutor(
+        ZL_GPU_DCtx* dctx,
+        const ZL_GPU_Executor* executor)
+{
+    dctx->dctx.refExecutor(executor);
+}
+
 extern "C" void ZL_GPU_DCtx_refMemoryProvider(
         ZL_GPU_DCtx* dctx,
         ZL_GPU_MemoryProvider* memory)

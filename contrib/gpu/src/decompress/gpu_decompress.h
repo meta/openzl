@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 
+#include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_common_types.h" // ZL_OpaquePtr
 #include "openzl/zl_errors.h"       // ZL_Report
 #include "openzl/zl_portability.h"  // ZL_NOEXCEPT_FUNC_PTR
@@ -150,6 +151,18 @@ void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
  * device outlives the DCtx.
  */
 void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
+
+/**
+ * @brief Runs the independent host work of each decompression on @p executor.
+ *
+ * The context copies @p executor. The state behind its `opaque` must stay
+ * valid until the context is freed or gets another executor. NULL runs all
+ * host work on the calling thread, which is the default. The decompressed
+ * bytes and the errors do not depend on the executor.
+ */
+void ZL_GPU_DCtx_refExecutor(
+        ZL_GPU_DCtx* dctx,
+        const ZL_GPU_Executor* executor);
 
 /**
  * @brief Attach the provider that gives the device memory of each
