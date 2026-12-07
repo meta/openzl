@@ -440,6 +440,16 @@ zs_fuzzers(
 
 zs_fuzzers(
     srcs = [
+        "zstrong/fuzz_entropy_alloc.cpp",
+    ],
+    ftest_names = [
+        ("EntropyAllocTest", "FuzzHistogramAllocFailure"),
+    ],
+    deps = FUZZER_DEPS,
+)
+
+zs_fuzzers(
+    srcs = [
         "zstrong/fuzz_sort.cpp",
     ],
     ftest_names = [
