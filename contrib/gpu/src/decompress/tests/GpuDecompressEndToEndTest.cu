@@ -184,9 +184,10 @@ TEST(GpuDecompressEndToEndTest, FramesRejectAFrameWithoutACopy)
     const ZL_GPU_Frame frame{ .src_d   = nullptr,
                               .src_h   = nullptr,
                               .srcSize = 16 };
+    const CudaStream stream;
 
-    const ZL_Report result =
-            ZL_CUDA_decompress(dsts_d, &capacity, nullptr, &frame, 1, nullptr);
+    const ZL_Report result = ZL_CUDA_decompress(
+            dsts_d, &capacity, nullptr, &frame, 1, stream.get());
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -207,6 +208,7 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
     };
     const std::vector<std::string> inputs{ pattern(70000, 7),
                                            pattern(30000, 5) };
+    const CudaStream stream;
     ZL_GPU_Device* const device = ZL_GPU_Device_createCuda();
     ASSERT_NE(device, nullptr);
     ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
@@ -221,13 +223,34 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
         ZL_ErrorCode code = ZL_ErrorCode_no_error;
 
         const std::string decoded = testkit::decompressOnGpuWithDCtx(
-                dctx, frame, input.size(), code);
+                dctx, stream.get(), frame, input.size(), code);
 
         ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
         EXPECT_EQ(decoded, input);
     }
     ZL_GPU_DCtx_free(dctx);
     ZL_GPU_Device_free(device);
+}
+
+/// A stored frame of @p input, as host bytes.
+std::string storedFrameOf(const std::string& input)
+{
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    return testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(input.data(), input.size()));
+}
+
+/// The @p size bytes at @p src_d, copied to the host after the device is idle.
+std::string deviceBytes(const void* src_d, size_t size)
+{
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+    std::string bytes(size, '\0');
+    ZL_CUDA_CHECK(
+            cudaMemcpy(bytes.data(), src_d, size, cudaMemcpyDeviceToHost));
+    return bytes;
 }
 
 /// @p size bytes in a pattern that varies with @p seed and the byte offset.
@@ -238,6 +261,75 @@ std::string patternBytes(size_t size, size_t seed)
         bytes[i] = static_cast<char>((i * 7 + seed) % 251);
     }
     return bytes;
+}
+
+TEST(GpuDecompressEndToEndTest, OneCallAcceptsTheNullStream)
+{
+    const std::string input = patternBytes(3000, 1);
+    const std::string frame = storedFrameOf(input);
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame.data(),
+                               .srcSize = frame.size() };
+    const DevicePtr<std::byte> dst_d = deviceAlloc<std::byte>(input.size());
+    void* const dsts_d[]             = { dst_d.get() };
+    const size_t capacity            = input.size();
+
+    const ZL_Report result =
+            ZL_CUDA_decompress(dsts_d, &capacity, nullptr, &source, 1, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input);
+}
+
+/**
+ * Decodes the frame of @p frame_h, which has only a host copy, into @p dst_d,
+ * which holds @p capacity bytes, with ZL_GPU_DCtx_decompress, @p stream, and
+ * a new context on a device from ZL_GPU_Device_createCuda that references
+ * @p memory.
+ */
+ZL_Report decodeHostFrameWithDCtx(
+        const std::string_view frame_h,
+        void* dst_d,
+        size_t capacity,
+        ZL_GPU_MemoryProvider* memory,
+        cudaStream_t stream)
+{
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame_h.data(),
+                               .srcSize = frame_h.size() };
+    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
+        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
+    };
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    if (device == nullptr || dctx == nullptr) {
+        ADD_FAILURE() << "Cannot create the device or the context";
+        return ZL_returnError(ZL_ErrorCode_allocation);
+    }
+    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory);
+    return ZL_GPU_DCtx_decompress(
+            dctx.get(), &dst_d, &capacity, nullptr, &source, 1, stream);
+}
+
+TEST(GpuDecompressEndToEndTest, PerCallProviderAcceptsTheNullStream)
+{
+    const std::string input             = patternBytes(3000, 2);
+    const std::string frame             = storedFrameOf(input);
+    const DevicePtr<std::byte> dst_d    = deviceAlloc<std::byte>(input.size());
+    ZL_GPU_MemoryProvider* const memory = ZL_GPU_MemoryProvider_createPerCall();
+    ASSERT_NE(memory, nullptr);
+    ZL_CUDA_CHECK(cudaMemset(dst_d.get(), 0, input.size()));
+
+    const ZL_Report result = decodeHostFrameWithDCtx(
+            frame, dst_d.get(), input.size(), memory, nullptr);
+    ZL_GPU_MemoryProvider_free(memory);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input);
 }
 
 /// Frames of three kinds, with different codecs and output sizes, and the
@@ -377,11 +469,12 @@ TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
         .src_h   = nullptr,
         .srcSize = size,
     };
+    const CudaStream stream;
 
     const ZL_Report noFrames =
-            ZL_CUDA_decompress(&dst_d, &size, nullptr, &frame, 0, nullptr);
-    const ZL_Report nullDsts =
-            ZL_CUDA_decompress(nullptr, &size, nullptr, &frame, 1, nullptr);
+            ZL_CUDA_decompress(&dst_d, &size, nullptr, &frame, 0, stream.get());
+    const ZL_Report nullDsts = ZL_CUDA_decompress(
+            nullptr, &size, nullptr, &frame, 1, stream.get());
 
     EXPECT_EQ(ZL_errorCode(noFrames), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(nullDsts), ZL_ErrorCode_parameter_invalid);
