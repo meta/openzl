@@ -1,5 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <climits>
+
 #include "openzl/cpp/codecs/Lz4.hpp"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
 #include "tests/registry/OpenZLComponents.h"
@@ -26,6 +28,9 @@ class Lz4Component : public OpenZLComponent {
         graphs.push_back(graphs::Lz4{}(compressor));
         graphs.push_back(graphs::Lz4{ 1 }(compressor));
         graphs.push_back(graphs::Lz4{ -3 }(compressor));
+        graphs.push_back(graphs::Lz4{ INT_MIN }(compressor));
+        graphs.push_back(graphs::Lz4{ INT_MIN + 1 }(compressor));
+        graphs.push_back(graphs::Lz4{ INT_MIN + 2 }(compressor));
         return graphs;
     }
 
