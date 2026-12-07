@@ -131,6 +131,50 @@ class DCtxPool {
 };
 
 /**
+ * Gives a decompression its device memory: the C++ form of
+ * @c ZL_GPU_MemoryProvider. @c acquire and @c release follow the contract of
+ * @c allocate and @c release in @c ZL_GPU_MemoryProviderDesc.
+ */
+class DeviceMemoryProvider {
+   public:
+    virtual ~DeviceMemoryProvider() = default;
+
+    /**
+     * Sets @p block_d to @p size bytes of device memory, aligned to
+     * @p alignment, for work that the caller then enqueues on @p stream.
+     *
+     * @returns Success, or an error such as @c allocation.
+     */
+    virtual ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) = 0;
+
+    /**
+     * Tells the provider that the caller enqueued the last work that uses
+     * @p block_d on @p stream.
+     */
+    virtual void release(const Stream& stream, std::byte* block_d) noexcept = 0;
+};
+
+/**
+ * The C++ form of @c ZL_GPU_MemoryProvider_createPerCall. No block outlives
+ * its call, so it works with every stream handle, such as CUDA's NULL.
+ */
+class PerCallDeviceMemoryProvider final : public DeviceMemoryProvider {
+   public:
+    /// @returns Success, or the error of @c Stream::allocate.
+    ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override;
+
+    void release(const Stream& stream, std::byte* block_d) noexcept override;
+};
+
+/**
  * Reads the frame, formal chunk, and transform headers from the host ranges of
  * @p frames, and prepares one DCTX per chunk. Also reads the first and last
  * bytes of each stored stream that a codec planner reads, such as zstd's frame
@@ -186,10 +230,9 @@ ZL_Report parseFrames(
  * plan. Frame i decodes into @c dsts_d[i].
  *
  * It plans first, from host memory only, with the DCTX of each chunk from
- * @p pool. It then allocates one block in the order of @p stream for the
- * workspace and for the frames without a device copy, copies those frames to
- * the block, and launches the decode. The contexts go back to @p pool, also
- * after an error.
+ * @p pool. It then takes one block from @p deviceMemory for the workspace and
+ * for the frames without a device copy, copies those frames to the block, and
+ * launches the decode. The contexts go back to @p pool, also after an error.
  *
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, or
@@ -208,7 +251,8 @@ ZL_Report decompressChunks(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
         const ParsedFrames& frames,
-        DCtxPool& pool);
+        DCtxPool& pool,
+        DeviceMemoryProvider& deviceMemory);
 
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
@@ -217,6 +261,11 @@ ZL_Report decompressChunks(
  * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
  * allocation failure still throws, as @c decompress documents. It keeps core
  * contexts from one call to the next.
+ *
+ * Unlike core's @c ZL_DCtx, which keeps a stream arena by default, it keeps no
+ * device memory, because GPU callers account for device memory in their own
+ * arenas. Each call takes its device memory from the @c DeviceMemoryProvider
+ * that the context references (see @c refMemoryProvider).
  *
  * Several contexts can reference one device at the same time on different
  * threads. Do not call one context from two threads at the same time.
@@ -236,6 +285,12 @@ class DCtx {
         device_ = &device;
     }
 
+    /// Same as @c ZL_GPU_DCtx_refMemoryProvider.
+    void refMemoryProvider(DeviceMemoryProvider* memory)
+    {
+        memory_ = memory;
+    }
+
     /**
      * Same as @c ZL_GPU_DCtx_decompress.
      *
@@ -251,7 +306,12 @@ class DCtx {
             void* stream);
 
    private:
-    Device* device_ = nullptr;
+    /// The provider of @c memory_, or the built-in per-call provider.
+    DeviceMemoryProvider& deviceMemory();
+
+    Device* device_               = nullptr;
+    DeviceMemoryProvider* memory_ = nullptr;
+    PerCallDeviceMemoryProvider perCallMemory_;
     DCtxPool dctxPool_;
 };
 
@@ -263,4 +323,8 @@ struct ZL_GPU_Device_s {
 
 struct ZL_GPU_DCtx_s {
     openzl::gpu::DCtx dctx;
+};
+
+struct ZL_GPU_MemoryProvider_s {
+    std::unique_ptr<openzl::gpu::DeviceMemoryProvider> provider;
 };
