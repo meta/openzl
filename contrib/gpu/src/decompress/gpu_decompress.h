@@ -210,10 +210,11 @@ typedef struct {
  * @p stream completes, also after an error. A frame whose header or chunk list
  * is not valid fails before an upload starts.
  *
- * The frames decode with one plan, so they share the host work and the
- * kernel launches of one decode. The frames without a device copy go back to
- * back to device memory, and frames that are back to back in host memory share
- * one copy.
+ * The decoder groups the frames into planning tasks, plans them on the
+ * context's executor when one is attached, and launches each task's decode in
+ * task order on @p stream. The frames without a device copy go back to back to
+ * device memory, and frames that are back to back in host memory share one
+ * copy.
  *
  * The decode takes the device memory for those frames and for its workspace
  * from the provider that the context references, by default the built-in
