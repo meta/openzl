@@ -517,12 +517,13 @@ TEST_P(LzHistoryRoundTripTest, RoundTrips)
     EXPECT_EQ(decoded, input);
 }
 
-TEST_P(LzHistoryRoundTripTest, HistoryReducesLiterals)
+/// Only instantiated with windows that reach the whole history, since a
+/// smaller window leaves most of the history out of reach.
+class LzHistoryReducesLiteralsTest : public LzHistoryRoundTripTest {};
+
+TEST_P(LzHistoryReducesLiteralsTest, HistoryReducesLiterals)
 {
     const auto [strategy, windowLog] = GetParam();
-    if (windowLog < 16) {
-        GTEST_SKIP() << "Most of the history is outside of the window";
-    }
     std::mt19937 rng(0xBEEF);
     const auto history = randomBytes(rng, 32 << 10);
     const auto input   = inputFromHistory(rng, history, 96 << 10);
@@ -557,18 +558,25 @@ TEST_P(LzHistoryRoundTripTest, InputShorterThanMatchSearchLimit)
     EXPECT_EQ(decoded, input);
 }
 
+constexpr ZL_LzStrategy kLzStrategies[] = {
+    ZL_LzStrategy_fast, ZL_LzStrategy_doubleFast, ZL_LzStrategy_greedy,
+    ZL_LzStrategy_lazy, ZL_LzStrategy_lazy2,
+};
+
 // windowLog 12 only reaches the tail of the history, 16 reaches all of it with
 // 16-bit offsets, and 20 is adjusted down to 17 which needs 32-bit offsets.
 INSTANTIATE_TEST_SUITE_P(
         LzHistory,
         LzHistoryRoundTripTest,
         testing::Combine(
-                testing::Values(
-                        ZL_LzStrategy_fast,
-                        ZL_LzStrategy_doubleFast,
-                        ZL_LzStrategy_greedy,
-                        ZL_LzStrategy_lazy,
-                        ZL_LzStrategy_lazy2),
+                testing::ValuesIn(kLzStrategies),
                 testing::Values(12u, 16u, 20u)));
+
+INSTANTIATE_TEST_SUITE_P(
+        LzHistory,
+        LzHistoryReducesLiteralsTest,
+        testing::Combine(
+                testing::ValuesIn(kLzStrategies),
+                testing::Values(16u, 20u)));
 
 } // namespace
