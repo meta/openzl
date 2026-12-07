@@ -1,7 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/codecs/entropy/encode_entropy_binding.h"
-#include "openzl/compress/localparams.h"
 
 #define FSE_STATIC_LINKING_ONLY
 #define HUF_STATIC_LINKING_ONLY
@@ -44,9 +43,7 @@ static ZL_RESULT_OF(HistogramPtr)
 {
     ZL_RESULT_DECLARE_SCOPE(HistogramPtr, eictx);
     const void* const given =
-            LP_getRefParamOnly(
-                    ZL_Encoder_getLocalParams(eictx), ENTROPY_HISTORAM_PID)
-                    .paramRef;
+            ZL_Encoder_getLocalRefParam(eictx, ENTROPY_HISTORAM_PID).paramRef;
     if (given != NULL) {
         return ZL_RESULT_WRAP_VALUE(HistogramPtr, (ZL_Histogram const*)given);
     }
@@ -137,8 +134,7 @@ static ZL_RESULT_OF(HufCTable)
 {
     ZL_RESULT_DECLARE_SCOPE(HufCTable, encoder);
     const void* const given =
-            LP_getRefParamOnly(
-                    ZL_Encoder_getLocalParams(encoder), ENTROPY_HUF_CTABLE_PID)
+            ZL_Encoder_getLocalRefParam(encoder, ENTROPY_HUF_CTABLE_PID)
                     .paramRef;
     if (given != NULL) {
         return ZL_RESULT_WRAP_VALUE(HufCTable, given);

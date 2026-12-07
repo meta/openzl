@@ -73,6 +73,12 @@ ZL_RefParam ZL_Encoder_getLocalParam(const ZL_Encoder* eic, int refParamId)
     return LP_getLocalRefParam(eic->lparams, refParamId);
 }
 
+ZL_RefParam ZL_Encoder_getLocalRefParam(const ZL_Encoder* eic, int refParamId)
+{
+    ZL_ASSERT_NN(eic);
+    return LP_getRefParamOnly(eic->lparams, refParamId);
+}
+
 ZL_CopyParam ZL_Encoder_getLocalCopyParam(
         const ZL_Encoder* eic,
         int copyParamId)

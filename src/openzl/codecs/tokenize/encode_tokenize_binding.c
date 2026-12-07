@@ -7,7 +7,6 @@
 #include "openzl/codecs/tokenize/encode_tokenize_binding.h"
 #include "openzl/codecs/tokenize/encode_tokenize_kernel.h"
 #include "openzl/compress/enc_interface.h"
-#include "openzl/compress/localparams.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/shared/bits.h"
 #include "openzl/shared/pdqsort.h"
@@ -75,14 +74,15 @@ typedef struct {
  */
 static ZL_CustomTokenize_Param getCustomTokenizer(ZL_Encoder const* eictx)
 {
-    ZL_CustomTokenize_Param param  = { NULL, NULL };
-    const ZL_LocalParams* const lp = ZL_Encoder_getLocalParams(eictx);
-    ZL_RefParam const fn = LP_getRefParamOnly(lp, ZL_TOKENIZE_TOKENIZER_PID);
+    ZL_CustomTokenize_Param param = { NULL, NULL };
+    ZL_RefParam const fn =
+            ZL_Encoder_getLocalRefParam(eictx, ZL_TOKENIZE_TOKENIZER_PID);
     // memcpy avoids casting an object pointer to a function pointer.
     memcpy(&param.customTokenizeFn,
            &fn.paramRef,
            sizeof(param.customTokenizeFn));
-    param.opaque = LP_getRefParamOnly(lp, ZL_TOKENIZE_TOKENIZER_OPAQUE_PTR_PID)
+    param.opaque = ZL_Encoder_getLocalRefParam(
+                           eictx, ZL_TOKENIZE_TOKENIZER_OPAQUE_PTR_PID)
                            .paramRef;
     return param;
 }

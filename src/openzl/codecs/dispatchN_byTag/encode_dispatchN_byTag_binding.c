@@ -3,8 +3,7 @@
 #include "openzl/codecs/dispatchN_byTag/encode_dispatchN_byTag_binding.h"
 #include "openzl/codecs/dispatchN_byTag/encode_dispatchN_byTag_kernel.h"
 #include "openzl/common/assertion.h"
-#include "openzl/common/logging.h" // ZL_DLOG
-#include "openzl/compress/localparams.h"
+#include "openzl/common/logging.h"            // ZL_DLOG
 #include "openzl/shared/mem.h"                // ZL_memset
 #include "openzl/shared/numeric_operations.h" // NUMOP_*
 #include "openzl/zl_graph_api.h"
@@ -54,12 +53,13 @@ ZL_RESULT_DECLARE_TYPE(ZL_DispatchInstructions);
 static DispatchNBT_ExtParser_s getExtParser(ZL_Encoder const* eictx)
 {
     DispatchNBT_ExtParser_s extParser = { NULL, NULL };
-    const ZL_LocalParams* const lp    = ZL_Encoder_getLocalParams(eictx);
-    ZL_RefParam const fn = LP_getRefParamOnly(lp, ZL_DISPATCH_PARSINGFN_PID);
+    ZL_RefParam const fn =
+            ZL_Encoder_getLocalRefParam(eictx, ZL_DISPATCH_PARSINGFN_PID);
     // memcpy avoids casting an object pointer to a function pointer.
     memcpy(&extParser.f, &fn.paramRef, sizeof(extParser.f));
-    extParser.opaque =
-            LP_getRefParamOnly(lp, ZL_DISPATCH_PARSING_OPAQUE_PTR_PID).paramRef;
+    extParser.opaque = ZL_Encoder_getLocalRefParam(
+                               eictx, ZL_DISPATCH_PARSING_OPAQUE_PTR_PID)
+                               .paramRef;
     return extParser;
 }
 
@@ -77,8 +77,8 @@ static ZL_RESULT_OF(ZL_DispatchInstructions)
 
     // Reference parameters only: the instructions hold pointers, so a
     // caller-supplied copy parameter must not be able to stand in for them.
-    ZL_RefParam const param = LP_getRefParamOnly(
-            ZL_Encoder_getLocalParams(eictx), ZL_DISPATCH_INSTRUCTIONS_PID);
+    ZL_RefParam const param =
+            ZL_Encoder_getLocalRefParam(eictx, ZL_DISPATCH_INSTRUCTIONS_PID);
     if (param.paramRef != NULL) {
         ZL_DispatchInstructions const* instructions =
                 (ZL_DispatchInstructions const*)param.paramRef;
