@@ -22,6 +22,15 @@ extern "C" {
  * changes the current device. The CUDA runtime and driver must be version 12.8
  * or newer.
  *
+ * Each device allocates from private memory pools that it owns, one for each
+ * CUDA device that it decompresses on. Its first allocation on a CUDA device
+ * creates that pool. A pool keeps the memory of freed blocks for later
+ * decompressions with the same device. To reuse that memory, keep the device.
+ * `ZL_GPU_Device_free` does not wait for the work that earlier decompressions
+ * enqueued. That work can still use memory from the pools. Each pool returns
+ * its memory to the driver after that work completes. The devices do not use
+ * or change the default memory pool of the process.
+ *
  * @return Pointer to new device, or NULL on error
  */
 ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
@@ -34,7 +43,11 @@ ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
  * CUDA device that is current on the calling thread, is enqueued on @p stream,
  * and may still run when this function returns. The context uses the built-in
  * per-call provider, which frees its device memory in the order of @p stream
- * before this function returns, so nothing is kept for a later call.
+ * before this function returns.
+ *
+ * Each call creates and frees its own device, and with it the device's memory
+ * pool, so no memory is reused from one call to the next. To decode many
+ * batches, keep one device from `ZL_GPU_Device_createCuda` and one context.
  *
  * @param stream CUDA stream of the current device, NULL for the default
  * stream, `cudaStreamLegacy`, or `cudaStreamPerThread`.

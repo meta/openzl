@@ -2,15 +2,19 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
 
+#include <cuda.h>
+#include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 
 #include "contrib/gpu/src/common/cuda_error.cuh"
@@ -339,6 +343,331 @@ TEST(CudaDeviceTest, WrapsTheSpecialDefaultStreams)
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
         EXPECT_TRUE(stream.has_value());
     }
+}
+
+/**
+ * The memory pool of @p ptr_d, a live stream-ordered allocation. The CUDA
+ * runtime has no query for it, so this calls the driver's
+ * cuPointerGetAttribute through the runtime's driver entry point.
+ */
+cudaMemPool_t poolOf(const void* ptr_d)
+{
+    PFN_cuPointerGetAttribute_v4000 getAttribute = nullptr;
+    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+    ZL_CUDA_CHECK(cudaGetDriverEntryPointByVersion(
+            "cuPointerGetAttribute",
+            reinterpret_cast<void**>(&getAttribute),
+            4000,
+            cudaEnableDefault,
+            &found));
+    if (found != cudaDriverEntryPointSuccess || getAttribute == nullptr) {
+        ADD_FAILURE() << "The driver has no cuPointerGetAttribute";
+        return nullptr;
+    }
+    CUmemoryPool pool = nullptr;
+    EXPECT_EQ(
+            getAttribute(
+                    &pool,
+                    CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE,
+                    reinterpret_cast<CUdeviceptr>(ptr_d)),
+            CUDA_SUCCESS);
+    return pool;
+}
+
+uint64_t poolAttribute(cudaMemPool_t pool, cudaMemPoolAttr attribute)
+{
+    uint64_t value = 0;
+    ZL_CUDA_CHECK(cudaMemPoolGetAttribute(pool, attribute, &value));
+    return value;
+}
+
+TEST(CudaDeviceTest, AllocatesFromAPrivatePoolThatKeepsFreedMemory)
+{
+    // A pool with the default release threshold of 0 returns freed memory to
+    // the driver at the next synchronization.
+    constexpr size_t kSize = size_t{ 1 } << 20;
+    cudaStream_t native    = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    cudaMemPool_t defaultPool = nullptr;
+    ZL_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&defaultPool, currentDevice()));
+    void* block_d = nullptr;
+
+    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    const cudaMemPool_t pool = poolOf(block_d);
+    stream->deallocate(block_d);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+
+    ASSERT_NE(pool, nullptr);
+    EXPECT_NE(pool, defaultPool);
+    EXPECT_GE(poolAttribute(pool, cudaMemPoolAttrReservedMemCurrent), kSize);
+}
+
+TEST(CudaDeviceTest, LeavesTheDefaultPoolUnchanged)
+{
+    constexpr size_t kSize = size_t{ 1 } << 20;
+    cudaStream_t native    = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    cudaMemPool_t defaultPool = nullptr;
+    ZL_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&defaultPool, currentDevice()));
+    const uint64_t thresholdBefore =
+            poolAttribute(defaultPool, cudaMemPoolAttrReleaseThreshold);
+    const uint64_t usedBefore =
+            poolAttribute(defaultPool, cudaMemPoolAttrUsedMemCurrent);
+    void* block_d = nullptr;
+
+    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    const uint64_t usedWhileLive =
+            poolAttribute(defaultPool, cudaMemPoolAttrUsedMemCurrent);
+    stream->deallocate(block_d);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+
+    EXPECT_EQ(usedWhileLive, usedBefore);
+    EXPECT_EQ(
+            poolAttribute(defaultPool, cudaMemPoolAttrReleaseThreshold),
+            thresholdBefore);
+}
+
+TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
+{
+    // A per-call provider allocates and frees a block with these two
+    // operations. The first allocation of the device creates its private pool
+    // during a capture in global mode.
+    constexpr size_t kSize = 4096;
+    std::vector<std::byte> expected(kSize);
+    for (size_t i = 0; i < kSize; ++i) {
+        expected[i] = static_cast<std::byte>(i * 7);
+    }
+    const DevicePtr<std::byte> source_d = deviceAlloc<std::byte>(kSize);
+    const DevicePtr<std::byte> output_d = deviceAlloc<std::byte>(kSize);
+    ZL_CUDA_CHECK(cudaMemcpy(
+            source_d.get(), expected.data(), kSize, cudaMemcpyHostToDevice));
+    cudaStream_t native = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    // cudaStreamGetDevice, which wrapStream calls, fails during a capture.
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+
+    for (const cudaStreamCaptureMode mode :
+         { cudaStreamCaptureModeGlobal, cudaStreamCaptureModeRelaxed }) {
+        ZL_CUDA_CHECK(cudaStreamBeginCapture(native, mode));
+        void* block_d             = nullptr;
+        const ZL_Report allocated = stream->allocate(kSize, 256, block_d);
+        ZL_Report copied          = allocated;
+        if (!ZL_isError(allocated)) {
+            const std::vector<DeviceToDeviceCopy> toBlock{
+                { .dst_d = static_cast<std::byte*>(block_d),
+                  .src_d = source_d.get(),
+                  .size  = kSize },
+            };
+            const std::vector<DeviceToDeviceCopy> fromBlock{
+                { .dst_d = output_d.get(),
+                  .src_d = static_cast<const std::byte*>(block_d),
+                  .size  = kSize },
+            };
+            copied = stream->copyDeviceToDevice(toBlock);
+            if (!ZL_isError(copied)) {
+                copied = stream->copyDeviceToDevice(fromBlock);
+            }
+            stream->deallocate(block_d);
+        }
+        cudaGraph_t graph       = nullptr;
+        const cudaError_t ended = cudaStreamEndCapture(native, &graph);
+        ASSERT_FALSE(ZL_isError(allocated)) << mode;
+        ASSERT_FALSE(ZL_isError(copied)) << mode;
+        ASSERT_EQ(ended, cudaSuccess)
+                << mode << ": " << cudaGetErrorString(ended);
+        cudaGraphExec_t exec = nullptr;
+        ZL_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+
+        for (int launch = 0; launch < 2; ++launch) {
+            std::vector<std::byte> actual(kSize);
+            ZL_CUDA_CHECK(cudaMemsetAsync(output_d.get(), 0, kSize, native));
+            ZL_CUDA_CHECK(cudaGraphLaunch(exec, native));
+            ZL_CUDA_CHECK(cudaMemcpyAsync(
+                    actual.data(),
+                    output_d.get(),
+                    kSize,
+                    cudaMemcpyDeviceToHost,
+                    native));
+            ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+            EXPECT_EQ(actual, expected) << mode << ", launch " << launch;
+        }
+        ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    }
+}
+
+TEST(CudaDeviceTest, GivesEachDeviceItsOwnPool)
+{
+    constexpr size_t kSize               = 4096;
+    const std::unique_ptr<Device> first  = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> second = makeCurrentCudaDevice();
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    void* firstBlock_d  = nullptr;
+    void* secondBlock_d = nullptr;
+
+    ASSERT_FALSE(ZL_isError(
+            first->defaultStream().allocate(kSize, 256, firstBlock_d)));
+    ASSERT_FALSE(ZL_isError(
+            second->defaultStream().allocate(kSize, 256, secondBlock_d)));
+    const cudaMemPool_t firstPool  = poolOf(firstBlock_d);
+    const cudaMemPool_t secondPool = poolOf(secondBlock_d);
+    first->defaultStream().deallocate(firstBlock_d);
+    second->defaultStream().deallocate(secondBlock_d);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+
+    EXPECT_NE(firstPool, secondPool);
+}
+
+/// The free memory of the current GPU. Other processes also change it.
+size_t freeGpuMemory()
+{
+    size_t free  = 0;
+    size_t total = 0;
+    ZL_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    return free;
+}
+
+TEST(CudaDeviceTest, ReturnsThePoolMemoryWhenDestroyed)
+{
+    // Other processes on the GPU can allocate between the two reads, so the
+    // test reads just before and just after the destruction, makes three
+    // tries, and requires only half the reserved memory of the pool.
+    constexpr size_t kSize = size_t{ 256 } << 20;
+    constexpr int kTries   = 3;
+    cudaStream_t native    = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    bool returned = false;
+
+    for (int attempt = 0; attempt < kTries && !returned; ++attempt) {
+        std::unique_ptr<Device> device = makeCurrentCudaDevice();
+        ASSERT_NE(device, nullptr);
+        std::optional<Stream> stream;
+        ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+        void* block_d = nullptr;
+        ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+        const cudaMemPool_t pool = poolOf(block_d);
+        stream->deallocate(block_d);
+        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+        const uint64_t reserved =
+                poolAttribute(pool, cudaMemPoolAttrReservedMemCurrent);
+        ASSERT_GE(reserved, kSize);
+        const size_t freeBefore = freeGpuMemory();
+        device.reset();
+        returned = freeGpuMemory() >= freeBefore + reserved / 2;
+    }
+
+    EXPECT_TRUE(returned);
+}
+
+/// Holds a stream until the test releases it, or for at most 10 seconds, so a
+/// test that waits for the stream cannot hang.
+struct StreamHold {
+    std::promise<void> release;
+    std::future<void> released = release.get_future();
+    std::atomic<bool> timedOut{ false };
+};
+
+void CUDART_CB waitForRelease(void* hold)
+{
+    StreamHold& self = *static_cast<StreamHold*>(hold);
+    if (self.released.wait_for(std::chrono::seconds(10))
+        == std::future_status::timeout) {
+        self.timedOut = true;
+    }
+}
+
+TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
+{
+    // The hold keeps the stream busy until the device is destroyed, so the
+    // memset and the copy through the freed block run after the destruction
+    // of its pool.
+    constexpr size_t kSize = size_t{ 1 } << 20;
+    std::byte* pinned_h    = nullptr;
+    ZL_CUDA_CHECK(cudaMallocHost(&pinned_h, kSize));
+    const std::unique_ptr<std::byte, PinnedFree> actual_h{ pinned_h };
+    std::memset(actual_h.get(), 0, kSize);
+    cudaStream_t native = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    void* block_d = nullptr;
+    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    StreamHold hold;
+    ZL_CUDA_CHECK(cudaLaunchHostFunc(native, waitForRelease, &hold));
+
+    // Nothing from here to the release throws: the host function reads
+    // `hold` until then.
+    const cudaError_t filled = cudaMemsetAsync(block_d, 0x5a, kSize, native);
+    const cudaError_t copied = cudaMemcpyAsync(
+            actual_h.get(), block_d, kSize, cudaMemcpyDeviceToHost, native);
+    stream->deallocate(block_d);
+    device.reset();
+    const cudaError_t queued = cudaStreamQuery(native);
+    hold.release.set_value();
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+
+    EXPECT_EQ(filled, cudaSuccess);
+    EXPECT_EQ(copied, cudaSuccess);
+    EXPECT_EQ(queued, cudaErrorNotReady);
+    EXPECT_FALSE(hold.timedOut);
+    EXPECT_EQ(
+            std::vector<std::byte>(actual_h.get(), actual_h.get() + kSize),
+            std::vector<std::byte>(kSize, std::byte{ 0x5a }));
+}
+
+TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
+{
+    // The allocation before the capture gives the device a pool to destroy.
+    constexpr size_t kSize              = 4096;
+    const DevicePtr<std::byte> output_d = deviceAlloc<std::byte>(4);
+    cudaStream_t native                 = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    void* block_d = nullptr;
+    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    stream->deallocate(block_d);
+    ZL_CUDA_CHECK(cudaMemsetAsync(output_d.get(), 0, 4, native));
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+
+    ZL_CUDA_CHECK(cudaStreamBeginCapture(native, cudaStreamCaptureModeGlobal));
+    const cudaError_t filled = cudaMemsetAsync(output_d.get(), 0x5a, 4, native);
+    device.reset();
+    cudaGraph_t graph       = nullptr;
+    const cudaError_t ended = cudaStreamEndCapture(native, &graph);
+
+    ASSERT_EQ(filled, cudaSuccess) << cudaGetErrorString(filled);
+    ASSERT_EQ(ended, cudaSuccess) << cudaGetErrorString(ended);
+    cudaGraphExec_t exec = nullptr;
+    ZL_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+    ZL_CUDA_CHECK(cudaGraphLaunch(exec, native));
+    EXPECT_EQ(
+            readFourBytes(output_d.get(), native),
+            std::vector<uint8_t>(4, 0x5a));
+    ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
 }
 
 } // namespace
