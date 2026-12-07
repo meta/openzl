@@ -135,6 +135,27 @@ cpp_library(
     ],
 )
 
+# A fixed set of threads behind a ZL_GPU_Executor, for tests and benchmarks.
+cpp_library(
+    # @autodeps-skip
+    name = "thread_pool_executor",
+    srcs = ["thread_pool_executor.cpp"],
+    headers = relative_headers(["thread_pool_executor.h"]),
+    header_namespace = "",
+    exported_deps = ["../src/common:executor"],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "thread_pool_executor_test",
+    srcs = ["tests/ThreadPoolExecutorTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":thread_pool_executor",
+    ],
+)
+
 cpp_unittest(
     # @autodeps-skip
     name = "host_memory_device_test",

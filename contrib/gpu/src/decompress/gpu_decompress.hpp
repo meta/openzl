@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "contrib/gpu/src/common/executor.hpp"
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/device/device.hpp"
@@ -285,6 +286,12 @@ class DCtx {
         device_ = &device;
     }
 
+    /// Same as @c ZL_GPU_DCtx_refExecutor.
+    void refExecutor(const ZL_GPU_Executor* executor)
+    {
+        executor_ = Executor{ executor };
+    }
+
     /// Same as @c ZL_GPU_DCtx_refMemoryProvider.
     void refMemoryProvider(DeviceMemoryProvider* memory)
     {
@@ -309,7 +316,8 @@ class DCtx {
     /// The provider of @c memory_, or the built-in per-call provider.
     DeviceMemoryProvider& deviceMemory();
 
-    Device* device_               = nullptr;
+    Device* device_ = nullptr;
+    Executor executor_;
     DeviceMemoryProvider* memory_ = nullptr;
     PerCallDeviceMemoryProvider perCallMemory_;
     DCtxPool dctxPool_;
