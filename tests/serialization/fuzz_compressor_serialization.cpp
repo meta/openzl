@@ -10,6 +10,7 @@
 #include "tests/datagen/structures/CompressorProducer.h"
 #include "tests/fuzz_utils.h"
 #include "tests/registry/OpenZLComponents.h"
+#include "tests/registry/UntrustedParams.h"
 #include "tests/serialization/GraphBuilder.h"
 #include "tests/serialization/GraphBuilderUtils.h"
 #include "tests/utils.h"
@@ -130,20 +131,10 @@ FUZZ(CompressorSerializationTest, FuzzDeserializeAndCompressSimpleRestricted)
         if (!gen.has_more_data()) {
             break;
         }
-        compressor.selectStartingGraph(graph);
-        auto serialized = compressor.serialize();
-
-        // Deserialize the graph
         Compressor deserializedCompressor;
         // Register the component in case it is non-standard
         openzlComponent->registerComponent(deserializedCompressor);
-        try {
-            deserializedCompressor.deserialize(serialized);
-        } catch (const std::exception&) {
-            throw std::runtime_error(
-                    "Deserialization failed for component: "
-                    + openzlComponent->name());
-        }
+        serializationRoundTrip(compressor, graph, deserializedCompressor);
         ZL_GraphID startingGraph{ ZL_GRAPH_ILLEGAL };
         ZL_Compressor_getStartingGraphID(
                 deserializedCompressor.get(), &startingGraph);
@@ -155,9 +146,6 @@ FUZZ(CompressorSerializationTest, FuzzDeserializeAndCompressSimpleRestricted)
                 gen, 1, inputSize, deserializedCompressor, startingGraph);
         for (auto& predfinedInput : openzlComponent->predefinedInputs()) {
             openzlInputs.push_back(std::move(predfinedInput));
-        }
-        if (openzlInputs.empty()) {
-            continue;
         }
         for (const auto& input : openzlInputs) {
             auto inputs = input->inputs();
@@ -175,6 +163,65 @@ FUZZ(CompressorSerializationTest, FuzzDeserializeAndCompressSimpleRestricted)
                     startingGraph,
                     ZL_MAX_FORMAT_VERSION,
                     inputs);
+        }
+    }
+}
+
+/**
+ * Builds one of a component's `paramTargets()` with untrusted parameters, as a
+ * serialized compressor from an untrusted source can, round trips the
+ * compressor through serialization, and compresses with it. Compression may
+ * fail, but must not crash, and a frame it produces must round trip.
+ */
+FUZZ(CompressorSerializationTest, FuzzUntrustedParams)
+{
+    datagen::DataGen gen = fromFDP(f);
+    auto componentIdx    = (OpenZLComponentID)gen.usize_range(
+            "component_idx", 0, (size_t)OpenZLComponentID::NumComponents - 1);
+    auto openzlComponent = makeOpenZLComponent(componentIdx);
+    Compressor compressor;
+    const auto graphs =
+            generateUntrustedParamGraphs(*openzlComponent, compressor, gen, 1);
+    if (graphs.empty()) {
+        return;
+    }
+
+    Compressor deserializedCompressor;
+    openzlComponent->registerComponent(deserializedCompressor);
+    serializationRoundTrip(compressor, graphs[0], deserializedCompressor);
+    ZL_GraphID startingGraph{ ZL_GRAPH_ILLEGAL };
+    ZL_Compressor_getStartingGraphID(
+            deserializedCompressor.get(), &startingGraph);
+
+    // The component doesn't vouch for any input on a graph with untrusted
+    // parameters, so also use one that matches the graph's type.
+    std::vector<std::unique_ptr<OpenZLInput>> openzlInputs;
+    openzlInputs.push_back(generateInputCompatibleWithGraph(
+            deserializedCompressor, gen, startingGraph));
+    for (auto& predefinedInput : openzlComponent->predefinedInputs()) {
+        openzlInputs.push_back(std::move(predefinedInput));
+    }
+    CCtx cctx;
+    DCtx dctx;
+    openzlComponent->registerComponent(dctx);
+    for (const auto& input : openzlInputs) {
+        auto inputs = input->inputs();
+        if (inputs.empty()) {
+            continue;
+        }
+        std::string compressed;
+        compressed.resize(openzlComponent->compressBound(inputs));
+        try {
+            testRoundTrip(
+                    compressed,
+                    deserializedCompressor,
+                    cctx,
+                    dctx,
+                    startingGraph,
+                    ZL_MAX_FORMAT_VERSION,
+                    inputs);
+        } catch (const Exception&) {
+            // Compression may fail with untrusted parameters.
         }
     }
 }

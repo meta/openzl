@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/cpp/codecs/Entropy.hpp"
+#include "openzl/codecs/entropy/encode_entropy_binding.h"
+#include "openzl/compress/private_nodes.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
@@ -58,6 +60,13 @@ class FseComponent : public OpenZLComponent {
     int minFormatVersion() const override
     {
         return ZL_MIN_FORMAT_VERSION;
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor&) const override
+    {
+        // The entropy graph hands its histogram to the node at runtime.
+        return { { ZL_NodeID{ ZL_PrivateStandardNodeID_fse_v2 },
+                   { ENTROPY_HISTORAM_PID } } };
     }
 
     std::vector<GraphID> predefinedGraphs(Compressor& compressor) const override
@@ -132,6 +141,18 @@ class HuffmanComponent : public OpenZLComponent {
     int minFormatVersion() const override
     {
         return ZL_MIN_FORMAT_VERSION;
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor&) const override
+    {
+        // The entropy graph hands its histogram and CTable to the nodes at
+        // runtime.
+        const std::vector<int> ids = { ENTROPY_HISTORAM_PID,
+                                       ENTROPY_HUF_CTABLE_PID };
+        return {
+            { ZL_NodeID{ ZL_PrivateStandardNodeID_huffman_v2 }, ids },
+            { ZL_NodeID{ ZL_PrivateStandardNodeID_huffman_struct_v2 }, ids },
+        };
     }
 
     std::vector<GraphID> predefinedGraphs(Compressor& compressor) const override

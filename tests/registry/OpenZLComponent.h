@@ -2,12 +2,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/zl_reflection.h"
 #include "openzl/zl_version.h"
 #include "tests/datagen/DataGen.h"
 #include "tests/registry/OpenZLInput.h"
@@ -256,6 +259,81 @@ class OpenZLComponent {
             bool allowMalformedDict) const
     {
         throw std::runtime_error("Dictionaries are not supported");
+    }
+
+    /**
+     * A node or graph whose local parameters this component's codec reads,
+     * and the IDs it reads them under.
+     */
+    struct ParamTarget {
+        std::variant<NodeID, GraphID> target;
+        std::vector<int> paramIds;
+    };
+
+    /**
+     * @returns The nodes and graphs of this component that read local
+     * parameters, with the IDs they read.
+     *
+     * The test framework builds these with int and copy parameters of
+     * arbitrary values and sizes under these IDs ("untrusted parameters"), as a
+     * serialized compressor from an untrusted source can. Unlike the graphs
+     * from predefined*() and generate*(), compression with untrusted parameters
+     * may fail, but it must not crash, and a frame it produces must round
+     * trip. See `generateUntrustedParamGraphs()`.
+     *
+     * The default lists the head node of every predefined graph and every
+     * predefined node that carries local parameters. Override it to add
+     * parameters a codec reads that its nodes don't carry when registered,
+     * e.g. ones a graph only sets at runtime.
+     */
+    virtual std::vector<ParamTarget> paramTargets(Compressor& compressor) const
+    {
+        std::vector<ParamTarget> targets;
+        auto addNode = [&](NodeID node) {
+            auto ids = paramIds(
+                    ZL_Compressor_Node_getLocalParams(compressor.get(), node));
+            if (ids.empty()) {
+                return;
+            }
+            targets.push_back({ node, std::move(ids) });
+        };
+        for (auto node : predefinedNodes(compressor)) {
+            addNode(node);
+        }
+        for (auto graph : predefinedGraphs(compressor)) {
+            const auto head =
+                    ZL_Compressor_Graph_getHeadNode(compressor.get(), graph);
+            if (ZL_NodeID_isValid(head)) {
+                addNode(head);
+                continue;
+            }
+            auto ids = paramIds(ZL_Compressor_Graph_getLocalParams(
+                    compressor.get(), graph));
+            if (!ids.empty()) {
+                targets.push_back({ graph, std::move(ids) });
+            }
+        }
+        return targets;
+    }
+
+    /**
+     * @returns The IDs of all int, copy and reference parameters in @p params.
+     */
+    static std::vector<int> paramIds(const ZL_LocalParams& params)
+    {
+        std::vector<int> ids;
+        for (size_t i = 0; i < params.intParams.nbIntParams; ++i) {
+            ids.push_back(params.intParams.intParams[i].paramId);
+        }
+        for (size_t i = 0; i < params.copyParams.nbCopyParams; ++i) {
+            ids.push_back(params.copyParams.copyParams[i].paramId);
+        }
+        for (size_t i = 0; i < params.refParams.nbRefParams; ++i) {
+            ids.push_back(params.refParams.refParams[i].paramId);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return ids;
     }
 
     struct Benchmark {
