@@ -1,5 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <string>
+
+#include "openzl/codecs/zl_conversion.h"
 #include "openzl/cpp/codecs/Conversion.hpp"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
@@ -614,6 +617,110 @@ class SeparateStringComponentsComponent : public OpenZLComponent {
     }
 };
 
+// ---- ConvertSerialToString: Serial -> String, cut by a parser ----
+
+/// Cuts the input into lines, each up to and including its '\n'. The last
+/// string ends at the end of the input, with or without a '\n'.
+ZL_SetStringLensInstructions splitLines(
+        ZL_SetStringLensState* state,
+        const ZL_Input* in) noexcept
+{
+    const size_t size      = ZL_Input_numElts(in);
+    const auto* src        = (const char*)ZL_Input_ptr(in);
+    auto* const stringLens = (uint32_t*)ZL_SetStringLensState_malloc(
+            state, (size + 1) * sizeof(uint32_t));
+    if (stringLens == nullptr) {
+        return { nullptr, 1 };
+    }
+    size_t nbStrings = 0;
+    size_t start     = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (src[i] == '\n') {
+            stringLens[nbStrings++] = (uint32_t)(i + 1 - start);
+            start                   = i + 1;
+        }
+    }
+    if (start < size) {
+        stringLens[nbStrings++] = (uint32_t)(size - start);
+    }
+    return { stringLens, nbStrings };
+}
+
+class ConvertSerialToStringComponent : public OpenZLComponent {
+   public:
+    std::string name() const override
+    {
+        return "ConvertSerialToString";
+    }
+
+    int minFormatVersion() const override
+    {
+        return 10;
+    }
+
+    bool isStandardComponent() const override
+    {
+        return false;
+    }
+
+    bool supportsSerialization() const override
+    {
+        return false;
+    }
+
+    std::vector<NodeID> predefinedNodes(Compressor& compressor) const override
+    {
+        return { ZL_Compressor_registerConvertSerialToStringNode(
+                compressor.get(), splitLines, nullptr) };
+    }
+
+    std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override
+    {
+        std::vector<std::unique_ptr<OpenZLInput>> inputs;
+        // No strings
+        inputs.push_back(SerialOpenZLInput::make(""));
+        // A single string
+        inputs.push_back(SerialOpenZLInput::make("no trailing newline"));
+        // 1-byte strings, the shortest lengths
+        inputs.push_back(SerialOpenZLInput::make("\n\n\n"));
+        // Strings of varied lengths
+        inputs.push_back(
+                SerialOpenZLInput::make(
+                        "2026-12-03 INFO server started\n"
+                        "2026-12-03 WARN slow request: 1532ms\n"
+                        "2026-12-03 INFO shutting down\n"));
+        // A string longer than 65535 bytes, so a length that needs 4 bytes
+        inputs.push_back(SerialOpenZLInput::make(std::string(70000, 'x')));
+        // Many short strings, so a long lengths stream
+        {
+            std::string data;
+            for (int i = 0; i < 1000; ++i) {
+                data += std::to_string(i) + "\n";
+            }
+            inputs.push_back(SerialOpenZLInput::make(std::move(data)));
+        }
+        return inputs;
+    }
+
+    std::vector<std::unique_ptr<OpenZLInput>> generateInputs(
+            datagen::DataGen& gen,
+            size_t num,
+            size_t maxInputSize,
+            const Compressor&,
+            GraphID) const override
+    {
+        std::vector<std::unique_ptr<OpenZLInput>> inputs;
+        inputs.reserve(num);
+        for (size_t i = 0; i < num; ++i) {
+            const auto size = gen.usize_range("input_size", 0, maxInputSize);
+            inputs.push_back(
+                    SerialOpenZLInput::make(
+                            gen.randStringWithLength("input", size)));
+        }
+        return inputs;
+    }
+};
+
 } // namespace
 
 std::unique_ptr<OpenZLComponent> makeConvertStructToSerialComponent()
@@ -651,5 +758,9 @@ std::unique_ptr<OpenZLComponent> makeConvertSerialToNumBEComponent()
 std::unique_ptr<OpenZLComponent> makeSeparateStringComponentsComponent()
 {
     return std::make_unique<SeparateStringComponentsComponent>();
+}
+std::unique_ptr<OpenZLComponent> makeConvertSerialToStringComponent()
+{
+    return std::make_unique<ConvertSerialToStringComponent>();
 }
 } // namespace openzl::tests::components

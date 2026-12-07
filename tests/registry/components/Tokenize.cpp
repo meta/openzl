@@ -1,7 +1,13 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/cpp/codecs/Tokenize.hpp"
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/codecs/Tokenize.hpp"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 
@@ -298,6 +304,149 @@ class TokenizeStringComponent : public OpenZLComponent {
     }
 };
 
+// ---- CustomTokenize ----
+
+/// Tokenizes into an alphabet sorted in descending order.
+ZL_Report tokenizeDescending(
+        ZL_CustomTokenizeState* ctx,
+        const ZL_Input* in) noexcept
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    const size_t width  = ZL_Input_eltWidth(in);
+    const size_t nbElts = ZL_Input_numElts(in);
+    const auto* src     = (const char*)ZL_Input_ptr(in);
+    std::map<std::string, uint32_t, std::greater<>> alphabet;
+    for (size_t i = 0; i < nbElts; ++i) {
+        alphabet.emplace(std::string(src + i * width, width), 0);
+    }
+    auto* const alphabetOut =
+            (char*)ZL_CustomTokenizeState_createAlphabetOutput(
+                    ctx, alphabet.size());
+    if (alphabetOut == nullptr) {
+        return ZL_REPORT_ERROR(allocation);
+    }
+    uint32_t index = 0;
+    for (auto& [value, valueIndex] : alphabet) {
+        memcpy(alphabetOut + index * width, value.data(), width);
+        valueIndex = index++;
+    }
+    auto* const indices = (uint32_t*)ZL_CustomTokenizeState_createIndexOutput(
+            ctx, sizeof(uint32_t));
+    if (indices == nullptr) {
+        return ZL_REPORT_ERROR(allocation);
+    }
+    for (size_t i = 0; i < nbElts; ++i) {
+        indices[i] = alphabet.at(std::string(src + i * width, width));
+    }
+    return ZL_returnSuccess();
+}
+
+/// Packs each of @p values into @p width little-endian bytes.
+std::string packLE(const std::vector<uint64_t>& values, size_t width)
+{
+    std::string data;
+    for (const auto value : values) {
+        for (size_t b = 0; b < width; ++b) {
+            data.push_back((char)(value >> (8 * b)));
+        }
+    }
+    return data;
+}
+
+class CustomTokenizeComponent : public OpenZLComponent {
+   public:
+    std::string name() const override
+    {
+        return "CustomTokenize";
+    }
+
+    int minFormatVersion() const override
+    {
+        return 8;
+    }
+
+    bool isStandardComponent() const override
+    {
+        return false;
+    }
+
+    bool supportsSerialization() const override
+    {
+        return false;
+    }
+
+    std::vector<GraphID> predefinedGraphs(Compressor& compressor) const override
+    {
+        return { ZL_Compressor_registerCustomTokenizeGraph(
+                compressor.get(),
+                ZL_Type_struct,
+                tokenizeDescending,
+                nullptr,
+                ZL_GRAPH_STORE,
+                ZL_GRAPH_STORE) };
+    }
+
+    std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override
+    {
+        std::vector<std::unique_ptr<OpenZLInput>> inputs;
+        // Empty alphabet and indices
+        inputs.push_back(StructOpenZLInput::make("", 2));
+        // An alphabet of one token
+        inputs.push_back(
+                StructOpenZLInput::make(
+                        packLE(std::vector<uint64_t>(16, 7), 4), 4));
+        // A small alphabet over many tokens, the typical case
+        {
+            std::vector<uint64_t> values;
+            values.reserve(300);
+            for (size_t i = 0; i < 300; ++i) {
+                values.push_back(1000 + i % 3);
+            }
+            inputs.push_back(StructOpenZLInput::make(packLE(values, 2), 2));
+        }
+        // All tokens distinct, so the alphabet is as large as the input
+        {
+            std::vector<uint64_t> values;
+            values.reserve(32);
+            for (uint64_t i = 0; i < 32; ++i) {
+                values.push_back(i * 0x0101010101010101ULL);
+            }
+            inputs.push_back(StructOpenZLInput::make(packLE(values, 8), 8));
+        }
+        // More than 256 tokens in the alphabet, so index values above 255
+        {
+            std::vector<uint64_t> values;
+            values.reserve(300);
+            for (uint64_t i = 0; i < 300; ++i) {
+                values.push_back(i);
+            }
+            inputs.push_back(StructOpenZLInput::make(packLE(values, 2), 2));
+        }
+        return inputs;
+    }
+
+    std::vector<std::unique_ptr<OpenZLInput>> generateInputs(
+            datagen::DataGen& gen,
+            size_t num,
+            size_t maxInputSize,
+            const Compressor&,
+            GraphID) const override
+    {
+        std::vector<std::unique_ptr<OpenZLInput>> inputs;
+        inputs.reserve(num);
+        for (size_t i = 0; i < num; ++i) {
+            const auto width =
+                    gen.choices("width", std::vector<size_t>{ 1, 2, 4, 8 });
+            inputs.push_back(
+                    StructOpenZLInput::make(
+                            gen.randStringWithQuantizedLength(
+                                    "input", maxInputSize, width),
+                            width));
+        }
+        return inputs;
+    }
+};
+
 } // namespace
 
 std::unique_ptr<OpenZLComponent> makeTokenizeStructComponent()
@@ -311,5 +460,9 @@ std::unique_ptr<OpenZLComponent> makeTokenizeNumericComponent()
 std::unique_ptr<OpenZLComponent> makeTokenizeStringComponent()
 {
     return std::make_unique<TokenizeStringComponent>();
+}
+std::unique_ptr<OpenZLComponent> makeCustomTokenizeComponent()
+{
+    return std::make_unique<CustomTokenizeComponent>();
 }
 } // namespace openzl::tests::components
