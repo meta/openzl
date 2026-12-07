@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/nimble_graph.h"
 #include "contrib/gpu/testkit/nimble_workloads.h"
 #include "openzl/openzl.hpp"
@@ -33,11 +34,16 @@ struct LadderStep {
     std::string name;
     WorkloadSpec spec;
     size_t frameBytes;
-    // Builds the step's graph on `compressor` and returns it.
-    openzl::GraphID (*buildGraph)(openzl::Compressor& compressor);
-    // decodeGraphShape() of every frame that compressStep() writes. Steps 9
-    // to 11 have split codecs, which cut blocks of 32 KiB, so their block
-    // counts depend on the frame size.
+    // Builds the step's graph on `compressor` and returns it, with
+    // pivco_huffman in place of the Huffman and FSE codecs that `codecs`
+    // selects. A step builds every Huffman and FSE stream with
+    // huffman(c, codecs) and fse(c, codecs), so that --pivco reaches it.
+    openzl::GraphID (*buildGraph)(
+            openzl::Compressor& compressor,
+            const EntropyCodecs& codecs);
+    // decodeGraphShape() of every frame that compressStep() writes with the
+    // default EntropyCodecs. Steps 9 to 11 have split codecs, which cut blocks
+    // of 32 KiB, so their block counts depend on the frame size.
     std::string graph;
     // Whether Nimble's default encoding selection writes a plain column of
     // this step's values as one Trivial stream that OpenZL compresses. With
@@ -48,11 +54,14 @@ struct LadderStep {
     bool trivialInNimble = true;
 };
 
-// Compresses `data` with the graph of `step`, at the format version and
-// compression level of NimbleCompressParams, and returns the frame. OpenZL
-// keeps every codec of the graph (see makeFrameWithGraph()). Throws
-// openzl::Exception if a codec rejects its input.
-std::string compressStep(const LadderStep& step, std::string_view data);
+// Compresses `data` with the graph of `step` and `codecs`, at the format
+// version and compression level of NimbleCompressParams, and returns the
+// frame. OpenZL keeps every codec of the graph (see makeFrameWithGraph()).
+// Throws openzl::Exception if a codec rejects its input.
+std::string compressStep(
+        const LadderStep& step,
+        std::string_view data,
+        const EntropyCodecs& codecs = {});
 
 // The 12 steps, in order.
 const std::vector<LadderStep>& f32Ladder();

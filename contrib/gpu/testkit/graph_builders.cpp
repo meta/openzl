@@ -97,16 +97,30 @@ GraphID flatpack(Compressor& c)
     return node(c, ZL_NODE_FLATPACK, { store(), store() });
 }
 
-GraphID huffman(Compressor& c)
+GraphID pivcoHuffman(Compressor& c)
 {
+    return node(
+            c,
+            openzl::NodeID{ ZL_PrivateStandardNodeID_pivco_huffman },
+            { bitpackInt(c), store() });
+}
+
+GraphID huffman(Compressor& c, const EntropyCodecs& codecs)
+{
+    if (codecs.pivcoForHuffman) {
+        return pivcoHuffman(c);
+    }
     return node(
             c,
             openzl::NodeID{ ZL_PrivateStandardNodeID_huffman_v2 },
             { bitpackInt(c), store() });
 }
 
-GraphID fse(Compressor& c)
+GraphID fse(Compressor& c, const EntropyCodecs& codecs)
 {
+    if (codecs.pivcoForFse) {
+        return pivcoHuffman(c);
+    }
     const GraphID ncount =
             node(c,
                  openzl::NodeID{ ZL_PrivateStandardNodeID_fse_ncount },
@@ -117,12 +131,12 @@ GraphID fse(Compressor& c)
             { ncount, store() });
 }
 
-GraphID huffmanStruct(Compressor& c)
+GraphID huffmanStruct(Compressor& c, const EntropyCodecs& codecs)
 {
     return node(
             c,
             openzl::NodeID{ ZL_PrivateStandardNodeID_huffman_struct_v2 },
-            { numToSerial(c, fse(c)), store() });
+            { numToSerial(c, fse(c, codecs)), store() });
 }
 
 GraphID delta(Compressor& c, GraphID next)

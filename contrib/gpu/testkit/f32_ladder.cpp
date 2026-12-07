@@ -56,7 +56,7 @@ std::vector<LadderStep> buildLadder()
                                     .cardinality = 2 }),
           .frameBytes = 64,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       return numeric32(
                               c,
                               tokenize(
@@ -72,7 +72,7 @@ std::vector<LadderStep> buildLadder()
                                      .runLength = 6 }),
           .frameBytes = 256,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -94,7 +94,7 @@ std::vector<LadderStep> buildLadder()
           .spec       = f32(FloatNormal{ .mean = 0, .stddev = 1 }),
           .frameBytes = 4 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -103,7 +103,7 @@ std::vector<LadderStep> buildLadder()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                huffman(c) }),
+                                                huffman(c, codecs) }),
                                       storeStruct(c),
                                       storeNum(c),
                                       storeNum(c),
@@ -118,7 +118,7 @@ std::vector<LadderStep> buildLadder()
           .spec       = f32(GapAlphabetFloats{ .cardinality = 64 }),
           .frameBytes = 1 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       const GraphID alphabet =
                               delta(c,
                                     fieldLz(c,
@@ -154,7 +154,7 @@ std::vector<LadderStep> buildLadder()
                                      .copyOffsetCodes = 4 }),
           .frameBytes = 1 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -188,7 +188,7 @@ std::vector<LadderStep> buildLadder()
                           .copyOffsetCodes = 8 }),
           .frameBytes = 4 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -197,7 +197,7 @@ std::vector<LadderStep> buildLadder()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                huffman(c) }),
+                                                huffman(c, codecs) }),
                                       bitpackTokens(c),
                                       quantOffsets(c, bitpackSerial(c)),
                                       quantLengths(c, store()),
@@ -224,7 +224,7 @@ std::vector<LadderStep> buildLadder()
                                                       .byte2Grow = 0.85 } }),
           .frameBytes = 1 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -257,7 +257,7 @@ std::vector<LadderStep> buildLadder()
                                      .minCopyDistance = 256 }),
           .frameBytes = 4 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -266,9 +266,9 @@ std::vector<LadderStep> buildLadder()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                huffman(c) }),
+                                                huffman(c, codecs) }),
                                       bitpackTokens(c),
-                                      quantOffsets(c, fse(c)),
+                                      quantOffsets(c, fse(c, codecs)),
                                       quantLengths(c, store()),
                                       storeNum(c)));
                   },
@@ -301,7 +301,7 @@ std::vector<LadderStep> buildLadder()
                           .maxDistanceOctave    = 20 }),
           .frameBytes = 16 * kMiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -310,12 +310,18 @@ std::vector<LadderStep> buildLadder()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                splitSerial(c, huffman(c)) }),
+                                                splitSerial(
+                                                        c,
+                                                        huffman(c, codecs)) }),
                                       tokenizeTokens(
-                                              c, splitSerial(c, huffman(c))),
-                                      quantOffsets(c, splitSerial(c, fse(c))),
-                                      quantLengths(c, fse(c)),
-                                      quantLengths(c, fse(c))));
+                                              c,
+                                              splitSerial(
+                                                      c, huffman(c, codecs))),
+                                      quantOffsets(
+                                              c,
+                                              splitSerial(c, fse(c, codecs))),
+                                      quantLengths(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs))));
                   },
           // clang-format off
           //   bitpack_int[n1] --#0--> huffman_v2[b] --#0--> splitn[b]* --#3--> transpose_split[s4] --#0--+--> field_lz[s4]
@@ -358,20 +364,24 @@ std::vector<LadderStep> buildLadder()
                           .rep0Every            = 10 }),
           .frameBytes = 8 * kMiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
                                       transposeSplit(
                                               c,
-                                              { huffman(c),
+                                              { huffman(c, codecs),
                                                 store(),
                                                 zstd(c),
-                                                deltaBytes(c, huffman(c)) }),
-                                      huffmanStruct(c),
-                                      quantOffsets(c, splitSerial(c, fse(c))),
-                                      quantLengths(c, fse(c)),
-                                      quantLengths(c, fse(c))));
+                                                deltaBytes(
+                                                        c,
+                                                        huffman(c, codecs)) }),
+                                      huffmanStruct(c, codecs),
+                                      quantOffsets(
+                                              c,
+                                              splitSerial(c, fse(c, codecs))),
+                                      quantLengths(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs))));
                   },
           // clang-format off
           //                   bitpack_int[n1] --#0--> huffman_v2[b] --#0--+--> transpose_split[s4] --#0--+--> field_lz[s4]
@@ -421,27 +431,34 @@ std::vector<LadderStep> buildLadder()
                           .rep0Every            = 7 }),
           .frameBytes = 4 * kMiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
                                       transposeSplit(
                                               c,
-                                              { splitSerial(c, huffman(c)),
+                                              { splitSerial(
+                                                        c, huffman(c, codecs)),
                                                 store(),
                                                 deltaBytes(
                                                         c,
                                                         splitSerial(
-                                                                c, huffman(c))),
+                                                                c,
+                                                                huffman(c,
+                                                                        codecs))),
                                                 deltaBytes(c, zstd(c)) }),
                                       split(c,
                                             ZL_Type_struct,
                                             tokenizeTokens(
                                                     c,
                                                     splitSerial(
-                                                            c, huffman(c)))),
-                                      quantOffsets(c, splitSerial(c, fse(c))),
-                                      quantLengths(c, fse(c)),
+                                                            c,
+                                                            huffman(c,
+                                                                    codecs)))),
+                                      quantOffsets(
+                                              c,
+                                              splitSerial(c, fse(c, codecs))),
+                                      quantLengths(c, fse(c, codecs)),
                                       quantLengths(c, store())));
                   },
           // clang-format off
@@ -473,7 +490,7 @@ std::vector<LadderStep> buildLadder()
                           .base = kOneBits, .range = 0, .cardinality = 0 }),
           .frameBytes = 128,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& /* codecs */) {
                       return numeric32(
                               c,
                               node(c,
@@ -510,7 +527,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                                           .distanceOctaves  = 8 }),
           .frameBytes = 8 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       const GraphID alphabet =
                               delta(c,
                                     fieldLz(c,
@@ -518,7 +535,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                                                     c,
                                                     { store(),
                                                       store(),
-                                                      huffman(c),
+                                                      huffman(c, codecs),
                                                       zstd(c) }),
                                             bitpackTokens(c),
                                             quantOffsets(c, store()),
@@ -528,8 +545,9 @@ std::vector<LadderStep> buildExtraWorkloads()
                               c,
                               transposeSplit(
                                       c,
-                                      { deltaBytes(c, huffman(c)), zstd(c) }),
-                              tokenizeTokens(c, huffman(c)),
+                                      { deltaBytes(c, huffman(c, codecs)),
+                                        zstd(c) }),
+                              tokenizeTokens(c, huffman(c, codecs)),
                               quantOffsets(c, bitpackSerial(c)),
                               quantLengths(c, store()),
                               storeNum(c));
@@ -579,7 +597,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                           .copyOffsetCodes = 6 }),
           .frameBytes = 2 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -588,7 +606,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                huffman(c) }),
+                                                huffman(c, codecs) }),
                                       bitpackTokens(c),
                                       quantOffsets(c, store()),
                                       quantLengths(c, store()),
@@ -621,7 +639,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                           .minCopyDistance = 256 }),
           .frameBytes = 512 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -630,10 +648,12 @@ std::vector<LadderStep> buildExtraWorkloads()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                splitSerial(c, huffman(c)) }),
+                                                splitSerial(
+                                                        c,
+                                                        huffman(c, codecs)) }),
                                       bitpackTokens(c),
-                                      quantOffsets(c, fse(c)),
-                                      quantLengths(c, fse(c)),
+                                      quantOffsets(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs)),
                                       quantLengths(c, store())));
                   },
           // clang-format off
@@ -664,7 +684,7 @@ std::vector<LadderStep> buildExtraWorkloads()
                           .minCopyDistance = 256 }),
           .frameBytes = 512 * kKiB,
           .buildGraph =
-                  [](Compressor& c) {
+                  [](Compressor& c, const EntropyCodecs& codecs) {
                       return numeric32(
                               c,
                               fieldLz(c,
@@ -673,10 +693,12 @@ std::vector<LadderStep> buildExtraWorkloads()
                                               { store(),
                                                 store(),
                                                 store(),
-                                                splitSerial(c, huffman(c)) }),
-                                      tokenizeTokens(c, huffman(c)),
-                                      quantOffsets(c, fse(c)),
-                                      quantLengths(c, fse(c)),
+                                                splitSerial(
+                                                        c,
+                                                        huffman(c, codecs)) }),
+                                      tokenizeTokens(c, huffman(c, codecs)),
+                                      quantOffsets(c, fse(c, codecs)),
+                                      quantLengths(c, fse(c, codecs)),
                                       quantLengths(c, store())));
                   },
           // clang-format off
@@ -701,7 +723,10 @@ std::vector<LadderStep> buildExtraWorkloads()
 
 } // namespace
 
-std::string compressStep(const LadderStep& step, std::string_view data)
+std::string compressStep(
+        const LadderStep& step,
+        std::string_view data,
+        const EntropyCodecs& codecs)
 {
     const NimbleCompressParams params;
     openzl::Compressor compressor;
@@ -709,7 +734,7 @@ std::string compressStep(const LadderStep& step, std::string_view data)
             openzl::CParam::CompressionLevel, params.compressionLevel);
     return makeFrameWithGraph(
             compressor,
-            step.buildGraph(compressor),
+            step.buildGraph(compressor, codecs),
             openzl::Input::refSerial(data.data(), data.size()),
             params.formatVersion);
 }

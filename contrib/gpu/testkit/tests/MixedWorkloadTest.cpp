@@ -90,6 +90,25 @@ TEST(MixedWorkloadTest, framesMixTheParts)
     EXPECT_GT(firstEighth.size(), 1U);
 }
 
+TEST(MixedWorkloadTest, framesUseTheEntropyCodecs)
+{
+    const MixedWorkload mix    = smallMix(4 * kMiB);
+    const EntropyCodecs kPivco = { .pivcoForHuffman = true,
+                                   .pivcoForFse     = true };
+
+    const MixedFrames frames = makeMixedFrames(mix, 3, 8, kPivco);
+
+    openzl::DCtx dctx;
+    for (size_t i = 0; i < frames.raw.size(); ++i) {
+        const LadderStep& step = *mix.parts[frames.part[i]].step;
+        EXPECT_EQ(
+                frames.compressed[i], compressStep(step, frames.raw[i], kPivco))
+                << step.name << " frame " << i;
+        EXPECT_EQ(dctx.decompressSerial(frames.compressed[i]), frames.raw[i])
+                << step.name << " frame " << i;
+    }
+}
+
 TEST(MixedWorkloadTest, framesDoNotDependOnThreads)
 {
     const MixedWorkload mix = smallMix(4 * kMiB);

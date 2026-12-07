@@ -107,8 +107,11 @@ const MixedWorkload& f32U64ZstdMixedWorkload()
     return mix;
 }
 
-MixedFrames
-makeMixedFrames(const MixedWorkload& mix, uint64_t seed, size_t threads)
+MixedFrames makeMixedFrames(
+        const MixedWorkload& mix,
+        uint64_t seed,
+        size_t threads,
+        const EntropyCodecs& codecs)
 {
     // (part, frame index in the part) of each frame.
     std::vector<std::pair<size_t, size_t>> plan;
@@ -143,7 +146,8 @@ makeMixedFrames(const MixedWorkload& mix, uint64_t seed, size_t threads)
                 spec.seed                     = seed;
                 frames.part[i]                = p;
                 frames.raw[i] = generateFrame(spec, part.step->frameBytes, j);
-                frames.compressed[i] = compressStep(*part.step, frames.raw[i]);
+                frames.compressed[i] =
+                        compressStep(*part.step, frames.raw[i], codecs);
             }
         } catch (...) {
             errors[first] = { i, std::current_exception() };

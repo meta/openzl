@@ -13,6 +13,14 @@ namespace {
 
 constexpr size_t kKiB = 1024;
 
+// 22:b(b). The graph has no Huffman or FSE stream for `codecs` to replace.
+openzl::GraphID zstdOnly(
+        openzl::Compressor& c,
+        const EntropyCodecs& /* codecs */)
+{
+    return zstd(c);
+}
+
 // Frames of `frameBytes` that hold a PinnedValues column of `type` with
 // `cardinality` distinct values from 0 through `range`.
 LadderStep zstdStep(
@@ -28,7 +36,7 @@ LadderStep zstdStep(
                                                            .range       = range,
                                                            .cardinality = cardinality } },
              .frameBytes      = frameBytes,
-             .buildGraph      = zstd,
+             .buildGraph      = zstdOnly,
              .graph           = "22:b(b)",
              .trivialInNimble = false };
 }
