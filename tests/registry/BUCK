@@ -31,6 +31,7 @@ zs_cxxlibrary(
     name = "openzl_components",
     srcs = [
         "OpenZLComponents.cpp",
+        "UntrustedParams.cpp",
     ]
     + glob([
         "components/*.cpp",
@@ -38,8 +39,10 @@ zs_cxxlibrary(
     headers = {
         "OpenZLComponents.h": "OpenZLComponents.h",
         "tests/registry/OpenZLComponents.h": "OpenZLComponents.h",
+        "tests/registry/UntrustedParams.h": "UntrustedParams.h",
     },
     deps = [
+        "..:utils",
         "../..:zstronglib",
         "../datagen:datagen",
         "fbsource//third-party/zstd:zstd",

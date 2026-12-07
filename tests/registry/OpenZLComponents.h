@@ -94,6 +94,10 @@ enum class OpenZLComponentID {
     PivCoHuffmanGraph,
     TransformerNumeric,
     BruteForce,
+    DispatchNByTag,
+    ConvertSerialToString,
+    CustomTokenize,
+    SerialSelector,
     // Must be last enum value
     NumComponents,
 };
@@ -174,6 +178,10 @@ std::unique_ptr<OpenZLComponent> makePivCoHuffmanComponent();
 std::unique_ptr<OpenZLComponent> makePivCoHuffmanGraphComponent();
 std::unique_ptr<OpenZLComponent> makeTransformerNumericComponent();
 std::unique_ptr<OpenZLComponent> makeBruteForceComponent();
+std::unique_ptr<OpenZLComponent> makeDispatchNByTagComponent();
+std::unique_ptr<OpenZLComponent> makeConvertSerialToStringComponent();
+std::unique_ptr<OpenZLComponent> makeCustomTokenizeComponent();
+std::unique_ptr<OpenZLComponent> makeSerialSelectorComponent();
 
 } // namespace components
 
@@ -319,6 +327,14 @@ inline std::unique_ptr<OpenZLComponent> makeOpenZLComponent(
             return components::makeTransformerNumericComponent();
         case OpenZLComponentID::BruteForce:
             return components::makeBruteForceComponent();
+        case OpenZLComponentID::DispatchNByTag:
+            return components::makeDispatchNByTagComponent();
+        case OpenZLComponentID::ConvertSerialToString:
+            return components::makeConvertSerialToStringComponent();
+        case OpenZLComponentID::CustomTokenize:
+            return components::makeCustomTokenizeComponent();
+        case OpenZLComponentID::SerialSelector:
+            return components::makeSerialSelectorComponent();
         case OpenZLComponentID::NumComponents:
         default:
             throw std::runtime_error("Invalid component");
