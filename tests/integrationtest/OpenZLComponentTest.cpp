@@ -11,6 +11,7 @@
 #include "openzl/zl_reflection.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
+#include "tests/registry/UntrustedParams.h"
 #include "tests/utils.h"
 
 namespace openzl::tests {
@@ -82,6 +83,24 @@ class OpenZLComponentTest : public ::testing::TestWithParam<int> {
         }
     }
 
+    /**
+     * Compression with untrusted parameters may fail, but must not crash, and a
+     * frame it produces must round trip, which testRoundTrip() checks.
+     */
+    void testComponentWithUntrustedParams()
+    {
+        for (auto graph :
+             enumerateUntrustedParamGraphs(*component_, compressor_, gen_)) {
+            for (const auto& input : component_->predefinedInputs()) {
+                try {
+                    testComponentRoundTrip(
+                            graph, *input, ZL_MAX_FORMAT_VERSION);
+                } catch (const Exception&) {
+                }
+            }
+        }
+    }
+
     void testComponent()
     {
         auto graphs = component_->predefinedGraphs(compressor_);
@@ -117,6 +136,11 @@ class OpenZLComponentTest : public ::testing::TestWithParam<int> {
 TEST_P(OpenZLComponentTest, RoundTrip)
 {
     testComponent();
+}
+
+TEST_P(OpenZLComponentTest, UntrustedParams)
+{
+    testComponentWithUntrustedParams();
 }
 
 INSTANTIATE_TEST_SUITE_P(
