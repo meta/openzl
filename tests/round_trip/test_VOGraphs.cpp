@@ -3,16 +3,29 @@
 #include <gtest/gtest.h>
 
 // standard C
+#include <assert.h>
+#include <stdlib.h>
 #include <cstdio>  // printf
 #include <cstring> // memcpy
+#include <string>
 
 // Zstrong
-#include "openzl/common/debug.h" // ZL_REQUIRE
+#include "openzl/codecs/zl_store.h"
+#include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h" // ZS2_Compressor_*, ZL_Compressor_registerStaticGraph_fromNode1o
 #include "openzl/zl_ctransform.h" // ZL_VOEncoderDesc
+#include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h" // ZL_decompress
 #include "openzl/zl_dtransform.h" // ZL_VODecoderDesc
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_version.h"
 
 namespace {
 

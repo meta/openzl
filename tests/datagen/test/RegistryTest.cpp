@@ -1,5 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <string>
+
 #include <gtest/gtest.h>
 
 #include "tests/datagen/registry_records/ZigzagRegistryRecord.h"

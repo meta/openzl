@@ -4,6 +4,8 @@
 
 #include "tests/datagen/InputExpander.h"
 
+#include <stddef.h>
+#include <string>
 using namespace ::testing;
 
 namespace openzl::tests::datagen {

@@ -2,17 +2,22 @@
 
 #include <gtest/gtest.h>
 
+#include <assert.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "openzl/codecs/zl_store.h"
 #include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_segmenter.h"
 #include "openzl/zl_version.h"
 

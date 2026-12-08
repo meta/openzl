@@ -1,13 +1,23 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/cpp/codecs/BruteForce.hpp"
+#include <stddef.h>
+#include <stdint.h>
+#include <memory>
+#include <span>
+
+#include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/codecs/Bitpack.hpp"
+#include "openzl/cpp/codecs/BruteForce.hpp"
 #include "openzl/cpp/codecs/Compress.hpp"
 #include "openzl/cpp/codecs/Entropy.hpp"
 #include "openzl/cpp/codecs/FieldLz.hpp"
 #include "openzl/cpp/codecs/Store.hpp"
 #include "openzl/cpp/codecs/Zstd.hpp"
+#include "openzl/zl_opaque_types.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 #include "tests/utils.h"

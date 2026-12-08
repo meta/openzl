@@ -3,11 +3,17 @@
 #pragma once
 
 #include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <memory>
+#include <ostream>
 #include <random>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "tests/datagen/distributions/UniformDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/structures/FixedWidthDataProducer.h"
 
 namespace openzl::tests::datagen {

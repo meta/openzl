@@ -1,10 +1,26 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
 #include <limits>
+#include <memory>
+#include <numeric>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "openzl/codecs/bitSplit/encode_bitSplit_binding.h"
+#include "openzl/codecs/zl_illegal.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/codecs/Bitsplit.hpp"
 #include "openzl/zl_reflection.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

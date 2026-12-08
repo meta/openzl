@@ -1,12 +1,19 @@
 // (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "gtest/gtest.h"
 #include "openzl/codecs/encoder_registry.h"
 #include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/compress/graph_registry.h"
 #include "openzl/compress/implicit_conversion.h"
 #include "openzl/cpp/DCtx.hpp"
@@ -17,17 +24,28 @@
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_dictloader.h"
 #include "openzl/zl_dtransform.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_portability.h"
+#include "openzl/zl_public_nodes.h"
 #include "openzl/zl_reflection.h"
 #include "openzl/zl_unique_id.h"
 #include "openzl/zl_version.h"
+#include "security/lionhead/utils/lib_ftest/harness_macro/harness.h"
+#include "security/lionhead/utils/lib_ftest/logging.h"
 #include "tests/constants.h"
 #include "tests/datagen/DataGen.h"
 #include "tests/fuzz_utils.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 
 namespace openzl::tests {

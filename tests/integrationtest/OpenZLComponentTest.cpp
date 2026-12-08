@@ -1,14 +1,28 @@
 // (c) Meta Platforms, Inc. and affiliates.
 
+#include <ctype.h>
+#include <algorithm>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "openzl/cpp/CCtx.hpp"
-#include "openzl/cpp/CustomDecoder.hpp"
-#include "openzl/cpp/CustomEncoder.hpp"
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/FunctionGraph.hpp"
+#include "openzl/cpp/Input.hpp"
 #include "openzl/cpp/codecs/Store.hpp"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_reflection.h"
+#include "openzl/zl_version.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 #include "tests/registry/UntrustedParams.h"

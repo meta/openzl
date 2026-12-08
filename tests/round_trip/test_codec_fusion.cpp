@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -18,8 +19,13 @@
 #include "openzl/common/wire_format.h"   // ZL_StandardTransformID_*
 #include "openzl/compress/private_nodes.h" // ZL_NODE_BITPACK_INT
 #include "openzl/cpp/CCtx.hpp"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/zl_buffer.h"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_opaque_types.h"
 extern "C" {
 #include "openzl/decompress/dctx2.h"
 #include "openzl/decompress/decoder_fusion.h"

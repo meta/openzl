@@ -1,7 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/cpp/codecs/Quantize.hpp"
+#include <stddef.h>
+#include <stdint.h>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/Input.hpp"
+#include "openzl/cpp/codecs/Quantize.hpp"
+#include "openzl/zl_compress.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

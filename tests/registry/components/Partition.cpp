@@ -1,13 +1,31 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <algorithm>
+#include <limits>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "openzl/codecs/partition/common_partition.h"
 #include "openzl/codecs/partition/encode_partition_binding.h"
+#include "openzl/codecs/zl_illegal.h"
+#include "openzl/codecs/zl_partition.h"
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/codecs/Partition.hpp"
 #include "openzl/shared/bits.h"
+#include "openzl/shared/portability.h"
 #include "openzl/zl_reflection.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

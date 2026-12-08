@@ -1,15 +1,34 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <string.h>
+#include <iostream>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_store.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/introspection.h" // WAYPOINT
+#include "openzl/common/logging.h"
+#include "openzl/common/operation_context.h"
 #include "openzl/cpp/CompressIntrospectionHooks.hpp"
+#include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
-#include "openzl/zl_config.h"        // ZL_ALLOW_INTROSPECTION
+#include "openzl/zl_config.h" // ZL_ALLOW_INTROSPECTION
+#include "openzl/zl_ctransform.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
 #include "openzl/zl_introspection.h" // ZL_CompressIntrospectionHooks
+#include "openzl/zl_localParams.h"
 #include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
 #include "openzl/zl_reflection.h"
+#include "tests/datagen/DataProducer.h"
 
 #include "tests/datagen/DataGen.h"
 

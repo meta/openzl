@@ -1,11 +1,31 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <array>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 #include "openzl/codecs/zl_partition.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/LocalParams.hpp"
 #include "openzl/cpp/codecs/Partition.hpp"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_public_nodes.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
 #include "tests/datagen/distributions/ConstantDistribution.h"
 #include "tests/datagen/distributions/LogUniformDistribution.h"
 #include "tests/datagen/distributions/UniformDistribution.h"
 #include "tests/datagen/structures/VectorProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

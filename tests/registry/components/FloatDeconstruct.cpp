@@ -1,8 +1,18 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
 
+#include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/codecs/FloatDeconstruct.hpp"
+#include "tests/datagen/DataGen.h"
+#include "tests/datagen/DataProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

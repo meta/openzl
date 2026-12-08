@@ -1,8 +1,12 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "tests/registry/OpenZLInput.h"
+
+#include <assert.h>
+
+#include "openzl/cpp/Input.hpp"
+#include "openzl/cpp/Type.hpp"
 #include "openzl/shared/bits.h"
-#include "openzl/shared/mem.h"
 
 namespace openzl::tests {
 namespace {

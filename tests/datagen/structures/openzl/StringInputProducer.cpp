@@ -2,6 +2,7 @@
 
 #include "tests/datagen/structures/openzl/StringInputProducer.h"
 
+#include "tests/datagen/structures/StringProducer.h"
 namespace openzl::tests::datagen::openzl {
 
 std::ostream& operator<<(

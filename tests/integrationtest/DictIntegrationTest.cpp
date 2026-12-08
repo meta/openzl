@@ -2,25 +2,40 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "openzl/common/assertion.h"
+#include "openzl/common/logging.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/decompress/decode_frameheader.h"
 #include "openzl/dict/bundle.h"
 #include "openzl/dict/dict.h"
 #include "openzl/dict/dict_constants.h"
 #include "openzl/shared/xxhash.h"
+#include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_dictloader.h"
 #include "openzl/zl_dtransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_localParams.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_portability.h"
+#include "openzl/zl_public_nodes.h"
 #include "openzl/zl_version.h"
 
 #include "openzl/cpp/CCtx.hpp"

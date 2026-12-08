@@ -1,14 +1,26 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <algorithm>
+#include <memory>
 #include <numeric>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "openzl/codecs/zl_illegal.h"
 #include "openzl/codecs/zl_split.h"
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/zl_data.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_reflection.h"
-#include "tests/datagen/structures/CompressibleStringProducer.h"
+#include "tests/datagen/DataGen.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
-#include "tests/utils.h"
 
 namespace openzl::tests::components {
 namespace {
