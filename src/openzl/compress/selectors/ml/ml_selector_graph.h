@@ -4,11 +4,15 @@
 #ifndef OPENZL_TOOLS_ML_SELECTOR_GRAPH_H
 #define OPENZL_TOOLS_ML_SELECTOR_GRAPH_H
 
+#include <stddef.h>
+
 #include "openzl/compress/selectors/ml/gbt.h"
 #include "openzl/shared/a1cbor.h"
 #include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_portability.h"
 
 #if defined(__cplusplus)
 extern "C" {

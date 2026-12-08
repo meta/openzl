@@ -16,6 +16,8 @@
 #include "numeric_features.h"
 #include "numeric_features_v2.h"
 #include "openzl/common/assertion.h"
+#include "openzl/common/logging.h"
+#include "openzl/zl_macro_helpers.h"
 
 /*
  * The guard rails depend only on exact integer fields that are shared by both

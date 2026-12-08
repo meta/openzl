@@ -3,8 +3,12 @@
 #ifndef ZSTRONG_A1CBOR_HELPERS_H
 #define ZSTRONG_A1CBOR_HELPERS_H
 
+#include <stddef.h>
+
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
 #include "openzl/zl_macro_helpers.h"
+#include "openzl/zl_portability.h"
 
 #include "openzl/common/allocation.h"
 

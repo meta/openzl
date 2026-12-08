@@ -3,11 +3,18 @@
 #ifndef ZSTRONG_TRANSFORMS_TRANSPOSE_ENCODE_TRANSPOSE_BINDING_H
 #define ZSTRONG_TRANSFORMS_TRANSPOSE_ENCODE_TRANSPOSE_BINDING_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_pipe.h"         // PIPE_GRAPH
 #include "openzl/codecs/transpose/graph_transpose.h" // TRANSPOSE_GRAPH
 #include "openzl/shared/portability.h"
+#include "openzl/zl_compress.h"
 #include "openzl/zl_ctransform.h" // ZL_Encoder
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_portability.h"
 #include "openzl/zl_selector.h"
 
 ZL_BEGIN_C_DECLS

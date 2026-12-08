@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_ZIGZAG_ENCODE_ZIGZAG_BINDING_H
 #define ZSTRONG_TRANSFORMS_ZIGZAG_ENCODE_ZIGZAG_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_pipe.h" // PIPE_GRAPH
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // ZL_Encoder
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

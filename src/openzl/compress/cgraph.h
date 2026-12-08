@@ -5,14 +5,20 @@
 #ifndef ZSTRONG_COMPRESS_CGRAPH_H
 #define ZSTRONG_COMPRESS_CGRAPH_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/wire_format.h"      // TransformID
 #include "openzl/compress/cnode.h"          // CNode
 #include "openzl/compress/compress_types.h" // NodeType_e, CNode, GraphID_List
 #include "openzl/compress/gcparams.h"       // GCParams
 #include "openzl/shared/portability.h"
 #include "openzl/zl_compressor.h" // ZL_Compressor
-#include "openzl/zl_dict.h"       // ZL_Dict
-#include "openzl/zl_graph_api.h"  // ZL_FunctionGraphDesc
+#include "openzl/zl_ctransform.h"
+#include "openzl/zl_dict.h" // ZL_Dict
+#include "openzl/zl_errors.h"
+#include "openzl/zl_graph_api.h" // ZL_FunctionGraphDesc
+#include "openzl/zl_materializer.h"
 #include "openzl/zl_opaque_types.h"
 #include "openzl/zl_segmenter.h"
 

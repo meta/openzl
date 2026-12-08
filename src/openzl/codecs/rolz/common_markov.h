@@ -3,10 +3,15 @@
 #ifndef ZS_COMMON_MARKOV_H
 #define ZS_COMMON_MARKOV_H
 
+#include <stdint.h>
+
 #include "openzl/codecs/rolz/common_rolz.h"
 #include "openzl/codecs/rolz/common_rolz_sequences.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

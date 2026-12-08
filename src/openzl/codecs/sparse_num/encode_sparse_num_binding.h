@@ -3,9 +3,13 @@
 #ifndef OPENZL_CODECS_SPARSE_NUM_ENCODE_SPARSE_NUM_BINDING_H
 #define OPENZL_CODECS_SPARSE_NUM_ENCODE_SPARSE_NUM_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/sparse_num/graph_sparse_num.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

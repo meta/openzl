@@ -3,6 +3,8 @@
 #ifndef ZSTRONG_TRANSFORMS_SPLITN_ENCODE_SPLITN_BINDING_H
 #define ZSTRONG_TRANSFORMS_SPLITN_ENCODE_SPLITN_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_vo.h" // GRAPH_VO_*
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"       // ZL_Report

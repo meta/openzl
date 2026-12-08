@@ -3,8 +3,11 @@
 #ifndef ZSTRONG_COMPRESS_ROLZ_H
 #define ZSTRONG_COMPRESS_ROLZ_H
 
+#include <stddef.h>
+
 #include "openzl/common/base_types.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 

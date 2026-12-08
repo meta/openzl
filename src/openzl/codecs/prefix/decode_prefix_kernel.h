@@ -16,6 +16,7 @@
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 

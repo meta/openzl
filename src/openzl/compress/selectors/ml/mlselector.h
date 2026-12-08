@@ -2,8 +2,11 @@
 #ifndef ZSTRONG_COMPRESS_SELECTORS_MLSELECTOR_H
 #define ZSTRONG_COMPRESS_SELECTORS_MLSELECTOR_H
 
+#include <stddef.h>
+
 #include "openzl/common/stream.h" //ZL_Type
 #include "openzl/shared/portability.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_opaque_types.h" //ZL_GraphID
 
 ZL_BEGIN_C_DECLS

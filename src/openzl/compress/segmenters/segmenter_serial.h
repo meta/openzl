@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_COMPRESS_SEGMENTERS_SERIAL_H
 #define ZSTRONG_COMPRESS_SEGMENTERS_SERIAL_H
 
+#include <stdbool.h>
+
 #include "openzl/codecs/zl_segmenters.h" // ZL_SEGMENT_SERIAL_CHUNK_BYTE_SIZE_PARAM
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graphs.h" // ZL_StandardGraphID_compress_generic
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_segmenter.h"
 
 ZL_BEGIN_C_DECLS

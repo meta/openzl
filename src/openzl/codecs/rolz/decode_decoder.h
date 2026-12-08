@@ -2,6 +2,9 @@
 #ifndef ZS_DECOMPRESS_DECODER_H
 #define ZS_DECOMPRESS_DECODER_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"
 

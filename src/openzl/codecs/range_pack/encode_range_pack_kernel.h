@@ -3,6 +3,8 @@
 #ifndef ZSTRONG_TRANSFORMS_RANGE_PACK_ENCODE_RANGE_PACK_KERNEL_H
 #define ZSTRONG_TRANSFORMS_RANGE_PACK_ENCODE_RANGE_PACK_KERNEL_H
 
+#include <stddef.h>
+
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS

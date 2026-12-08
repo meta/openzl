@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_ROLZ_ENCODE_ROLZ_BINDING_H
 #define ZSTRONG_TRANSFORMS_ROLZ_ENCODE_ROLZ_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_pipe.h" // PIPE_GRAPH
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // eictx
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

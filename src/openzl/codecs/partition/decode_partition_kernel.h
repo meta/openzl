@@ -2,6 +2,9 @@
 #ifndef OPENZL_CODECS_PARTITION_DECODE_PARTITION_KERNEL_H
 #define OPENZL_CODECS_PARTITION_DECODE_PARTITION_KERNEL_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/codecs/partition/common_partition.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

@@ -3,12 +3,18 @@
 #ifndef ZSTRONG_COMPRESS_CNODES_H
 #define ZSTRONG_COMPRESS_CNODES_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/common/opaque.h"
 #include "openzl/common/vector.h"
 #include "openzl/compress/cnode.h"          // CNode
 #include "openzl/compress/compress_types.h" // InternalTransform_Desc
 #include "openzl/shared/portability.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

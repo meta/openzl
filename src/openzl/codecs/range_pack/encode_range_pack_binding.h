@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_RANGE_PACK_ENCODE_RANGE_PACK_BINDING_H
 #define ZSTRONG_TRANSFORMS_RANGE_PACK_ENCODE_RANGE_PACK_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/range_pack/graph_range_pack.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // ZL_Encoder
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_SPLITBYSTRUCT_ENCODE_SPLITBYSTRUCT_BINDING_H
 #define ZSTRONG_TRANSFORMS_SPLITBYSTRUCT_ENCODE_SPLITBYSTRUCT_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/splitByStruct/graph_splitByStruct.h" // GRAPH_SPLITBYSTRUCT_VO
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // ZL_Encoder
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

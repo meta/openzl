@@ -3,12 +3,22 @@
 #ifndef ZSTRONG_COMPRESS_GRAPHMGR_H
 #define ZSTRONG_COMPRESS_GRAPHMGR_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/compress/cgraph.h" // GraphType_e
+#include "openzl/compress/cnodes.h"
+#include "openzl/compress/name.h"
 #include "openzl/compress/nodemgr.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_localParams.h"
 #include "openzl/zl_opaque_types.h" // ZL_NodeID, ZL_GraphID
 #include "openzl/zl_reflection.h"
+#include "openzl/zl_segmenter.h"
 #include "openzl/zl_selector.h"
 
 ZL_BEGIN_C_DECLS

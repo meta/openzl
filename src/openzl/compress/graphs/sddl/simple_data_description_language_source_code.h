@@ -3,6 +3,8 @@
 #ifndef OPENZL_GRAPHS_SIMPLE_DATA_DESCRIPTION_LANGUAGE_SOURCE_CODE_H
 #define OPENZL_GRAPHS_SIMPLE_DATA_DESCRIPTION_LANGUAGE_SOURCE_CODE_H
 
+#include <stddef.h>
+
 #include "openzl/zl_errors.h"
 
 #include "openzl/shared/portability.h"

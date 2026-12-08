@@ -3,10 +3,15 @@
 #ifndef ZSTRONG_TRANSFORMS_TOKENIZE_ENCODE_TOKENIZE_KERNEL_H
 #define ZSTRONG_TRANSFORMS_TOKENIZE_ENCODE_TOKENIZE_KERNEL_H
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
 #include "openzl/common/map.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/xxhash.h"
 #include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 
