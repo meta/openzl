@@ -2,7 +2,12 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <memory>
+#include <ostream>
+
 #include "tests/datagen/distributions/VecLengthDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 

@@ -2,7 +2,10 @@
 
 #pragma once
 
+#include <stdint.h>
+#include <iterator>
 #include <memory>
+#include <type_traits>
 #include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {

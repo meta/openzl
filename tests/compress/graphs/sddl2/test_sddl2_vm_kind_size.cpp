@@ -5,6 +5,11 @@
  * Verifies that all 24 type kinds return the correct size in bytes.
  */
 
+#include <string>
+
+#include "gtest/gtest.h"
+#include "openzl/compress/graphs/sddl2/sddl2_error.h"
+#include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 #include "tests/compress/graphs/sddl2/utils.h"
 
 using namespace openzl::sddl2::testing;

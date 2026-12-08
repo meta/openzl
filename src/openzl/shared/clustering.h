@@ -3,6 +3,9 @@
 #ifndef ZSTRONG_COMMON_TRANSFORMS_CLUSTERING_H
 #define ZSTRONG_COMMON_TRANSFORMS_CLUSTERING_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/cursor.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

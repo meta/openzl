@@ -4,13 +4,20 @@
 
 #include <gtest/gtest.h>
 
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <algorithm>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "openzl/codecs/zl_clustering.h"
+#include "openzl/compress/graphs/sddl2/sddl2_error.h"
 #include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 #include "openzl/cpp/CompressIntrospectionHooks.hpp"
 #include "openzl/cpp/DecompressIntrospectionHooks.hpp"

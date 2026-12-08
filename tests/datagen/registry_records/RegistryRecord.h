@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <string>
 
 #include "tests/datagen/DataProducer.h"

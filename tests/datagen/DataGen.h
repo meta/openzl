@@ -2,11 +2,23 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include <cassert>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <random>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
+#include "tests/datagen/distributions/StringLengthDistribution.h"
+#include "tests/datagen/distributions/UniformDistribution.h"
+#include "tests/datagen/distributions/VecLengthDistribution.h"
 #include "tests/datagen/random_producer/PRNGWrapper.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/structures/StringProducer.h"
 #include "tests/datagen/structures/VectorProducer.h"
 

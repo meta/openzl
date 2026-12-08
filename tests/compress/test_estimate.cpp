@@ -1,12 +1,17 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <string.h>
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <random>
+#include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>

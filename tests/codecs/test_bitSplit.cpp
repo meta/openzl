@@ -1,14 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
 #include <cstdint>
 #include <numeric>
 #include <random>
+#include <span>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "openzl/codecs/bitSplit/encode_bitSplit_binding.h"
+#include "openzl/codecs/zl_illegal.h"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
 #include "tests/codecs/test_codec.h"
 
 namespace openzl {

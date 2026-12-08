@@ -1,7 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <span>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_quantize.h"
+#include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
 #include "tests/codecs/test_codec.h"
 
 using namespace ::testing;

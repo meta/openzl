@@ -2,17 +2,37 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
+#include <stdlib.h>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <random>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "openzl/codecs/zl_conversion.h"
 #include "openzl/codecs/zl_dispatch.h"
 #include "openzl/codecs/zl_store.h"
 #include "openzl/codecs/zl_tokenize.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/shared/a1cbor.h"
 #include "openzl/zl_compress.h"
+#include "openzl/zl_compressor.h"
 #include "openzl/zl_compressor_serialization.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_graph_api.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
 #include "openzl/zl_selector.h"
+#include "openzl/zl_unique_id.h"
 #include "openzl/zl_version.h"
 
 #include "openzl/common/a1cbor_helpers.h"
@@ -21,12 +41,9 @@
 #include "openzl/compress/private_nodes.h"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/Exception.hpp"
-#include "openzl/dict/dict_constants.h"
 
 #include "tests/datagen/random_producer/PRNGWrapper.h"
 #include "tests/datagen/structures/CompressorProducer.h"
-
-#include "tests/utils.h"
 
 using namespace ::testing;
 

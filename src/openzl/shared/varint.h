@@ -3,11 +3,20 @@
 #ifndef ZSTRONG_COMMON_VARINT_H
 #define ZSTRONG_COMMON_VARINT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/bits.h"
 #include "openzl/shared/mem.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_portability.h"
 
 #if ZL_HAS_BMI2
 #    include <immintrin.h>

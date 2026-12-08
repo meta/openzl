@@ -3,11 +3,15 @@
 #ifndef ZSTRONG_SHARED_STRING_VIEW_H
 #define ZSTRONG_SHARED_STRING_VIEW_H
 
+#include <stdbool.h>
 #include <string.h>
 
 #include "openzl/common/assertion.h" // ZL_ASSERT
+#include "openzl/common/logging.h"
+#include "openzl/shared/portability.h"
 #include "openzl/shared/xxhash.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_macro_helpers.h"
 
 ZL_BEGIN_C_DECLS
 typedef struct StringView {

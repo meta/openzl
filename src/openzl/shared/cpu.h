@@ -9,7 +9,11 @@
  * https://github.com/facebook/folly/blob/master/folly/CpuId.h
  */
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

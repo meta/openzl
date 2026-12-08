@@ -3,11 +3,14 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string>
 
 #include <gtest/gtest.h>
 
 #include "openzl/common/assertion.h"
+#include "openzl/common/logging.h"
 #include "openzl/compress/selectors/transformer/wide_arith.h"
+#include "openzl/zl_macro_helpers.h"
 
 namespace {
 

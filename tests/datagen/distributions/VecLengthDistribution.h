@@ -2,7 +2,15 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <memory>
+#include <ostream>
+#include <stdexcept>
+
 #include "tests/datagen/distributions/Distribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 
