@@ -306,6 +306,9 @@ ZL_FORCE_INLINE ZL_Report ZL_FieldLz_decompress_impl2(
                         }
                     }
                 } else {
+                    // A zero offset would copy unwritten dst bytes onto
+                    // themselves. Checked here so offsets >= 16 skip it.
+                    ZL_ERR_IF_EQ(offset, 0, corruption, "Zero offset");
                     // TODO: Optimize this
                     uint32_t plen = mlen;
                     if (ZL_UNLIKELY(mlCode == kMaxMatchLengthCode)) {
@@ -381,9 +384,9 @@ ZL_FORCE_INLINE ZL_Report ZL_FieldLz_decompress_impl2(
             uint32_t const offset = offsets[idx];
 
             //> Validate offset
-            if (ZL_UNLIKELY(offset > (out - outStart))) {
+            if (ZL_UNLIKELY(offset == 0 || offset > (out - outStart))) {
                 ZL_DLOG(ERROR,
-                        "Corruption: offset too large: %u vs %u",
+                        "Corruption: offset zero or too large: %u vs %u",
                         offset,
                         (unsigned)(out - outStart));
                 ZL_ERR(GENERIC);
@@ -468,6 +471,7 @@ ZL_FORCE_INLINE ZL_Report ZL_FieldLz_decompress_impl2(
         out += literalLength;
 
         //> Validate offset
+        ZL_ERR_IF_EQ(offset, 0, corruption, "Zero offset");
         ZL_ERR_IF_GT(offset, (out - outStart), corruption, "Offset too large");
 
         //> Copy match
