@@ -348,6 +348,8 @@ ZL_END_C_DECLS
  * macro from <assert.h>, which is optional and missing on some platforms.
  */
 #        define ZL_STATIC_ASSERT_IMPL(expr, msg) _Static_assert(expr, msg)
+#    elif defined(__cplusplus) && (__cplusplus >= 201103L || defined(_MSC_VER))
+#        define ZL_STATIC_ASSERT_IMPL(expr, msg) static_assert(expr, msg)
 #    else
 
 /* This fallback static assert idiom was copied from the following URL, where
