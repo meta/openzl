@@ -3,15 +3,19 @@
 #ifndef OPENZL_COMPRESS_CDICTMGR_H
 #define OPENZL_COMPRESS_CDICTMGR_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/common/map.h"        // ZL_DECLARE_CUSTOM_MAP_TYPE
 #include "openzl/compress/nodemgr.h"  // Nodes_manager
 #include "openzl/dict/bundle.h" // ZL_DictBundleConstPtr, ZL_Dict, ZL_UniqueID
 #include "openzl/dict/dict.h"   // ZL_Dict
 #include "openzl/shared/portability.h" // ZL_BEGIN_C_DECLS
-#include "openzl/zl_errors.h"          // ZL_Report
-#include "openzl/zl_materializer.h"    // ZL_MaterializerDesc
-#include "openzl/zl_opaque_types.h"    // ZL_DictID, ZL_BundleID
+#include "openzl/zl_dict.h"
+#include "openzl/zl_errors.h"       // ZL_Report
+#include "openzl/zl_materializer.h" // ZL_MaterializerDesc
+#include "openzl/zl_opaque_types.h" // ZL_DictID, ZL_BundleID
 
 ZL_BEGIN_C_DECLS
 

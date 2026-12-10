@@ -3,10 +3,17 @@
 #ifndef ZSTRONG_COMPRESS_NAME_H
 #define ZSTRONG_COMPRESS_NAME_H
 
+#include <stdbool.h>
+#include <string.h>
+
 #include "openzl/common/allocation.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/string_view.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

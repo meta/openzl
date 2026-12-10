@@ -2,6 +2,9 @@
 #ifndef ZSTRONG_COMMON_OPERATION_CONTEXT_H
 #define ZSTRONG_COMMON_OPERATION_CONTEXT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/introspection.h"
 #include "openzl/common/vector.h"
 #include "openzl/detail/zl_error_context.h"
@@ -12,6 +15,8 @@
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_dtransform.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_introspection.h"
 
 ZL_BEGIN_C_DECLS
 

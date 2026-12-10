@@ -3,12 +3,15 @@
 #ifndef ZSTRONG_COMMON_VECTOR_H
 #define ZSTRONG_COMMON_VECTOR_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include "openzl/common/allocation.h"
 #include "openzl/common/assertion.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_macro_helpers.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

@@ -3,10 +3,14 @@
 #ifndef ZSTRONG_DECOMPRESS_DCTX2_H
 #define ZSTRONG_DECOMPRESS_DCTX2_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/decompress/decode_frameheader.h" // DFH_Struct
 #include "openzl/shared/portability.h"
-#include "openzl/zl_data.h"         // ZL_Type
-#include "openzl/zl_decompress.h"   // ZL_DCtx
+#include "openzl/zl_data.h"       // ZL_Type
+#include "openzl/zl_decompress.h" // ZL_DCtx
+#include "openzl/zl_errors.h"
 #include "openzl/zl_opaque_types.h" // ZL_IDType
 
 ZL_BEGIN_C_DECLS

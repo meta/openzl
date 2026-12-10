@@ -2,9 +2,13 @@
 #ifndef ZSTRONG_COMPRESS_SELECTORS_ML_GBT_H
 #define ZSTRONG_COMPRESS_SELECTORS_ML_GBT_H
 
+#include <stddef.h>
+
 #include "openzl/compress/selectors/ml/features.h"
 #include "openzl/compress/selectors/ml/mlselector.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

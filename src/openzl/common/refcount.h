@@ -2,10 +2,14 @@
 #ifndef ZSTRONG_COMMON_REFCOUNT_H
 #define ZSTRONG_COMMON_REFCOUNT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/allocation.h" // ALLOC_CustomAllocation
 #include "openzl/common/assertion.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

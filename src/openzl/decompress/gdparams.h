@@ -5,6 +5,7 @@
 
 #include "openzl/shared/portability.h"
 #include "openzl/zl_common_types.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 

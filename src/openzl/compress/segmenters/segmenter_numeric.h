@@ -3,7 +3,11 @@
 #ifndef ZSTRONG_COMPRESS_SEGMENTERS_NUMERIC_H
 #define ZSTRONG_COMPRESS_SEGMENTERS_NUMERIC_H
 
+#include <stdbool.h>
+
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_segmenter.h"
 
 ZL_BEGIN_C_DECLS

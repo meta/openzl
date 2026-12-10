@@ -3,6 +3,8 @@
 #ifndef OPENZL_DICT_BUNDLE_H
 #define OPENZL_DICT_BUNDLE_H
 
+#include <stddef.h>
+
 #include "openzl/common/allocation.h"
 #include "openzl/zl_dict.h"
 #include "openzl/zl_errors.h"

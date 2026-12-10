@@ -3,10 +3,16 @@
 #ifndef OPENZL_DICT_DICTLOADER_H
 #define OPENZL_DICT_DICTLOADER_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/allocation.h"  // Arena
 #include "openzl/common/map.h"         // ZL_DECLARE_CUSTOM_MAP_TYPE
 #include "openzl/common/wire_format.h" // PublicTransformInfo
 #include "openzl/zl_dictloader.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
 
 #if defined(__cplusplus)
 extern "C" {

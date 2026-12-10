@@ -3,13 +3,19 @@
 #ifndef ZSTRONG_COMPRESS_NODEMGR_H
 #define ZSTRONG_COMPRESS_NODEMGR_H
 
+#include <stddef.h>
+
 #include "openzl/common/map.h"
 #include "openzl/common/opaque_types_internal.h" // ZL_RESULT_OF(ZL_NodeID)
-#include "openzl/compress/cnodes.h"              // CNodes_manager
+#include "openzl/compress/cnode.h"
+#include "openzl/compress/cnodes.h" // CNodes_manager
+#include "openzl/compress/compress_types.h"
 #include "openzl/compress/name.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_compressor.h"
 #include "openzl/zl_ctransform.h" // ZL_SelectorDesc
 #include "openzl/zl_errors.h"     // ZL_RESULT_OF
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_reflection.h"
 
 ZL_BEGIN_C_DECLS

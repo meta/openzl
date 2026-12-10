@@ -3,6 +3,9 @@
 #ifndef ZSTRONG_DTRANSFORMS_H
 #define ZSTRONG_DTRANSFORMS_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/allocation.h"
 #include "openzl/common/errors_internal.h" // ZL_RESULT_DECLARE_TYPE()
 #include "openzl/common/map.h"
@@ -11,7 +14,9 @@
 #include "openzl/common/wire_format.h" // TransformType_e, ZL_StandardTransformID_end
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_dtransform.h" // ZL_PipeDecoderDesc
+#include "openzl/zl_dtransform_legacy.h"
 #include "openzl/zl_errors.h"
 #include "openzl/zl_opaque_types.h" // ZL_IDType
 
