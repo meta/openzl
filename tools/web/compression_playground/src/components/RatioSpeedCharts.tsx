@@ -5,6 +5,7 @@ import {Box, Heading, Text, VStack, chakra} from '@chakra-ui/react';
 import type {CompressorName} from '../compressors.ts';
 import type {JobResult} from '../benchmarkTypes.ts';
 import {DEFAULT_CHART_SCALE, buildSeries, chartAxisScales, type ChartScale, type SpeedAxis} from '../charts.ts';
+import {NO_MINIMUMS, type CandidateMinimums} from '../measurements.ts';
 import {CODEC_COLOR} from '../theme.ts';
 
 /**
@@ -37,9 +38,10 @@ interface ChartProps {
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
   scale: ChartScale;
+  minimums: CandidateMinimums;
 }
 
-function Chart({results, axis, xLabel, highlighted, onHighlight, hidden, scale}: ChartProps) {
+function Chart({results, axis, xLabel, highlighted, onHighlight, hidden, minimums, scale}: ChartProps) {
   // The plot draws from the same series, so it is what says whether anything
   // is left to draw: a codec with no plottable point has no series to hide.
   const {x: xScale, y: yScale} = chartAxisScales(scale);
@@ -80,6 +82,7 @@ function Chart({results, axis, xLabel, highlighted, onHighlight, hidden, scale}:
                 highlighted={highlighted}
                 onHighlight={onHighlight}
                 hidden={hidden}
+                minimums={minimums}
                 scale={scale}
               />
             </Suspense>
@@ -163,12 +166,15 @@ function LegendChip({compressor, count, shown, onToggle}: LegendChipProps) {
  * charts; `onHighlight` hears the key of the point under the pointer on either
  * one, or null once it leaves. `hidden` holds the codecs switched off in the
  * legend, which the caller keeps so the table can follow; `onToggle` flips one.
+ * Measurements below `minimums` stay on the charts, greyed out, so the
+ * reader can see what the minimums cut, but drop out of the legend's counts.
  */
 export default function RatioSpeedCharts({
   results,
   highlighted = null,
   onHighlight,
   hidden,
+  minimums = NO_MINIMUMS,
   onToggle,
   scale = DEFAULT_CHART_SCALE,
 }: {
@@ -176,6 +182,7 @@ export default function RatioSpeedCharts({
   highlighted?: string | null;
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
+  minimums?: CandidateMinimums;
   onToggle: (compressor: CompressorName) => void;
   scale?: ChartScale;
 }) {
@@ -184,12 +191,15 @@ export default function RatioSpeedCharts({
   }
   // The charts can differ: a speed that is infinite is not plotted, so a codec
   // can have a point on one and not the other. The legend lists a codec if
-  // either chart plots it, and counts the larger of its two.
+  // either chart plots it, and counts the larger of its two. A codec whose
+  // every point the minimums cut is still listed, at zero, since its greyed
+  // points can still be hidden.
   const counts = new Map<CompressorName, number>();
   for (const axis of ['compressMBps', 'decompressMBps'] as const) {
     const onAxis = new Map<CompressorName, number>();
-    for (const series of buildSeries(results, axis).values()) {
-      onAxis.set(series.compressor, (onAxis.get(series.compressor) ?? 0) + series.points.length);
+    for (const series of buildSeries(results, axis, minimums).values()) {
+      const kept = series.points.filter((point) => !point.belowMinimums).length;
+      onAxis.set(series.compressor, (onAxis.get(series.compressor) ?? 0) + kept);
     }
     for (const [compressor, count] of onAxis) {
       counts.set(compressor, Math.max(counts.get(compressor) ?? 0, count));
@@ -243,6 +253,7 @@ export default function RatioSpeedCharts({
                 highlighted={highlighted}
                 onHighlight={onHighlight}
                 hidden={hidden}
+                minimums={minimums}
                 scale={scale}
               />
             </VStack>

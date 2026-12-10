@@ -4,6 +4,7 @@ import {useMemo} from 'react';
 import {Box, Text, useToken} from '@chakra-ui/react';
 import {
   CartesianGrid,
+  Cell,
   DefaultZIndexes,
   ReferenceDot,
   ReferenceLine,
@@ -27,7 +28,7 @@ import {
   type Series,
   type SpeedAxis,
 } from '../charts.ts';
-import {formatRatio, formatSpeed} from '../measurements.ts';
+import {formatRatio, formatSpeed, type CandidateMinimums} from '../measurements.ts';
 import {CODEC_COLOR} from '../theme.ts';
 
 /**
@@ -37,19 +38,20 @@ import {CODEC_COLOR} from '../theme.ts';
  * charts still follow the scheme instead of carrying their own hex.
  */
 function useChartColors() {
-  const [openzl, zstd, gzip, line, label, surface] = useToken('colors', [
+  const [openzl, zstd, gzip, line, label, surface, cut] = useToken('colors', [
     CODEC_COLOR.OpenZL,
     CODEC_COLOR.zstd,
     CODEC_COLOR.gzip,
     'pg.border',
     'pg.faint',
     'pg.surface',
+    'pg.muted',
   ]);
   const codec = useMemo(
     () => ({OpenZL: openzl, zstd, gzip}) satisfies Record<CompressorName, string>,
     [openzl, zstd, gzip],
   );
-  return {codec, line, label, surface};
+  return {codec, line, label, surface, cut};
 }
 
 function PointTooltip({active, payload}: {active?: boolean; payload?: {payload: ChartPoint}[]}) {
@@ -65,7 +67,47 @@ function PointTooltip({active, payload}: {active?: boolean; payload?: {payload: 
       <Text fontSize="12px" color="pg.secondary" m={0} whiteSpace="nowrap">
         {formatRatio(point.y)} at {formatSpeed(point.x)}
       </Text>
+      {point.belowMinimums && (
+        <Text fontSize="12px" color="pg.muted" m={0} whiteSpace="nowrap">
+          Below the minimums
+        </Text>
+      )}
     </Box>
+  );
+}
+
+interface LinePoint {
+  x: number | null;
+  y: number | null;
+}
+
+function CodecLine({
+  points = [],
+  measurements,
+  color,
+}: {
+  points?: readonly LinePoint[];
+  measurements: readonly ChartPoint[];
+  color: string;
+}) {
+  return (
+    <g fill="none" stroke={color} strokeWidth={1.5} pointerEvents="none">
+      {measurements.slice(1).map((end, index) => {
+        const start = measurements[index];
+        const a = points[index];
+        const b = points[index + 1];
+        if (a?.x == null || a.y == null || b?.x == null || b.y == null) {
+          return null;
+        }
+        return (
+          <path
+            key={end.key}
+            d={`M${String(a.x)},${String(a.y)}L${String(b.x)},${String(b.y)}`}
+            strokeDasharray={start.belowMinimums || end.belowMinimums ? '4 3' : undefined}
+          />
+        );
+      })}
+    </g>
   );
 }
 
@@ -75,7 +117,7 @@ function findPoint(
   key: string | null,
 ): {point: ChartPoint; compressor: CompressorName} | null {
   for (const one of series.values()) {
-    const point = one.points.find((candidate) => candidate.key === key);
+    const point = one.points.find((candidate) => candidate.key === key && !candidate.belowMinimums);
     if (point !== undefined) {
       return {point, compressor: one.compressor};
     }
@@ -88,6 +130,8 @@ function findPoint(
  * `highlighted` is the `measurementKey` of the table row or chart point under
  * the pointer. `onHighlight` hears the key of the point under the pointer, or
  * null once it leaves. `hidden` holds the codecs switched off in the legend.
+ * Measurements below `minimums` are grey. A segment touching a filtered
+ * point is dashed, and each minimum on an axis gets its own reference line.
  */
 export default function ScatterPlot({
   results,
@@ -95,6 +139,7 @@ export default function ScatterPlot({
   highlighted,
   onHighlight,
   hidden,
+  minimums,
   scale,
 }: {
   results: readonly JobResult[];
@@ -102,16 +147,17 @@ export default function ScatterPlot({
   highlighted: string | null;
   onHighlight?: (key: string | null) => void;
   hidden: ReadonlySet<CompressorName>;
+  minimums: CandidateMinimums;
   scale: ChartScale;
 }) {
-  const {codec, line, label, surface} = useChartColors();
+  const {codec, line, label, surface, cut} = useChartColors();
   // recharts remounts a series' points whenever the series renders again, and
   // a point swapped out under the pointer never hears it leave. A highlight
   // only adds to what is drawn, so the series do not render again for one.
   const {series, layers} = useMemo(() => {
     const tickStyle = {fill: label, fontSize: 11};
     const shown = results.filter((result) => !hidden.has(result.job.compressor));
-    const series = buildSeries(shown, axis);
+    const series = buildSeries(shown, axis, minimums);
     const {x: xScale, y: yScale} = chartAxisScales(scale);
     const points = [...series.values()].flatMap((one) => one.points);
     const xAxis = buildAxis(
@@ -147,21 +193,46 @@ export default function ScatterPlot({
           width={44}
         />
         <Tooltip content={<PointTooltip />} cursor={false} />
-        {[...series.entries()].map(([key, one]) => (
-          <Scatter
-            key={key}
-            name={one.compressor}
-            data={[...one.points]}
-            fill={codec[one.compressor]}
-            line={one.points.length > 1 ? {stroke: codec[one.compressor], strokeWidth: 1.5} : false}
-            onMouseEnter={(item) => onHighlight?.((item.payload as ChartPoint).key)}
-            onMouseLeave={() => onHighlight?.(null)}
-          />
-        ))}
+        {minimums.ratio !== null && <ReferenceLine y={minimums.ratio} stroke={cut} strokeDasharray="6 4" />}
+        {minimums[axis] !== null && <ReferenceLine x={minimums[axis]} stroke={cut} strokeDasharray="6 4" />}
+        {[...series.entries()].map(([key, one]) => {
+          const color = codec[one.compressor];
+          const hasCutPoints = one.points.some((point) => point.belowMinimums);
+          return (
+            <Scatter
+              key={key}
+              name={one.compressor}
+              data={[...one.points]}
+              fill={color}
+              line={
+                one.points.length < 2
+                  ? false
+                  : hasCutPoints
+                    ? ({points}: {points: readonly LinePoint[]}) => (
+                        <CodecLine points={points} measurements={one.points} color={color} />
+                      )
+                    : {stroke: color, strokeWidth: 1.5}
+              }
+              onMouseEnter={(item) => {
+                const point = item.payload as ChartPoint;
+                onHighlight?.(point.belowMinimums ? null : point.key);
+              }}
+              onMouseLeave={() => onHighlight?.(null)}>
+              {hasCutPoints &&
+                one.points.map((point) => (
+                  <Cell
+                    key={point.key}
+                    fill={point.belowMinimums ? cut : color}
+                    fillOpacity={point.belowMinimums ? 0.35 : 1}
+                  />
+                ))}
+            </Scatter>
+          );
+        })}
       </>
     );
     return {series, layers};
-  }, [results, axis, hidden, onHighlight, codec, line, label, scale]);
+  }, [results, axis, scale, hidden, minimums, onHighlight, codec, line, label, cut]);
   const spot = findPoint(series, highlighted);
 
   return (

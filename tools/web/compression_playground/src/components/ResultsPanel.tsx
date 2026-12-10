@@ -1,15 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useCallback, useState} from 'react';
+import {useCallback, useMemo, useState} from 'react';
 import {Box, Heading, Text, VStack} from '@chakra-ui/react';
 import {LuChartLine, LuChartSpline, LuMicroscope} from 'react-icons/lu';
 import {isRunInProgress, type BenchmarkJob, type Candidate, type JobResult, type RunState} from '../benchmarkTypes.ts';
 import {DEFAULT_CHART_SCALE, toggleCodec, type ChartScale} from '../charts.ts';
 import type {CompressorName} from '../compressors.ts';
-import {formatBytes, measurementKey, resultsOf} from '../measurements.ts';
+import {measurementKey, parseMinimum, resultsOf, type CandidateMinimums, type MinimumKey} from '../measurements.ts';
 import MeasurementsTable from './MeasurementsTable.tsx';
 import RatioSpeedCharts from './RatioSpeedCharts.tsx';
-import ResultsSettings from './ResultsSettings.tsx';
+import ResultsSettings, {NO_MINIMUMS_TEXT, type MinimumsText} from './ResultsSettings.tsx';
 
 const HOW_IT_WORKS_STEPS = ['Choose your data.', 'Pick compressors to compare.', 'Run the benchmark.'];
 
@@ -17,14 +17,6 @@ interface ResultsPanelProps {
   runState: RunState;
   /** Whether to say that the measurements come from WASM; false where they come from native `zli`. */
   showWasmNotice?: boolean;
-}
-
-function Pill({children, bg, color}: {children: string; bg: string; color: string}) {
-  return (
-    <Box bg={bg} color={color} px="12px" py="4px" borderRadius="100px" fontSize="12px" fontWeight="semibold">
-      {children}
-    </Box>
-  );
 }
 
 /** `idle` and `loading` carry no outcome, so there is nothing to list yet. */
@@ -96,6 +88,26 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
     [results],
   );
   const onHighlight = isRunning ? undefined : highlight;
+  // What the minimum inputs hold, dropped with the results like `hidden`: a
+  // minimum picked for one input's numbers says nothing about the next one's.
+  const [minimumsText, setMinimumsText] = useState<MinimumsText>(NO_MINIMUMS_TEXT);
+  if (!hasResults && minimumsText !== NO_MINIMUMS_TEXT) {
+    setMinimumsText(NO_MINIMUMS_TEXT);
+  }
+  // Kept the same while the text is, so the charts need not draw again.
+  const minimums: CandidateMinimums = useMemo(
+    () => ({
+      ratio: parseMinimum(minimumsText.ratio),
+      compressMBps: parseMinimum(minimumsText.compressMBps),
+      decompressMBps: parseMinimum(minimumsText.decompressMBps),
+    }),
+    [minimumsText],
+  );
+  const onMinimumChange = (key: MinimumKey, text: string) => {
+    setMinimumsText((current) => ({...current, [key]: text}));
+    // A row cut under a pointer that has not moved sends no leave.
+    setHovered(null);
+  };
   const onToggle = (compressor: CompressorName) => {
     setHidden((current) => toggleCodec(current, compressor));
     // Rows that go away under a pointer that has not moved send no leave, and
@@ -120,12 +132,19 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
           <Heading id="results-title" as="h2" color="pg.ink" fontSize="20px" fontWeight="extrabold" m={0}>
             Results
           </Heading>
-          {results.length > 0 && (
-            <Box display="flex" alignItems="center" flexWrap="wrap" justifyContent="flex-end" gap="8px">
-              <Pill bg="pg.chip" color="pg.secondary">{`${formatBytes(results[0].srcSize)} input`}</Pill>
-              <Pill bg="pg.accentBg" color="pg.tagSpeedFg">{`${String(results.length)} measured`}</Pill>
-              <ResultsSettings scale={scale} onScaleChange={setScale} />
-            </Box>
+          {hasResults && (
+            <ResultsSettings
+              scale={scale}
+              onScaleChange={(next) => {
+                setScale(next);
+                setHovered(null);
+              }}
+              filters={{
+                minimums: minimumsText,
+                onMinimumChange,
+                onReset: () => setMinimumsText(NO_MINIMUMS_TEXT),
+              }}
+            />
           )}
         </Box>
 
@@ -143,11 +162,18 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
             highlighted={highlighted}
             onHighlight={onHighlight}
             hidden={hidden}
+            minimums={minimums}
             onToggle={onToggle}
             scale={scale}
           />
         )}
-        <MeasurementsTable runState={runState} highlighted={highlighted} hidden={hidden} onHighlight={onHighlight} />
+        <MeasurementsTable
+          runState={runState}
+          highlighted={highlighted}
+          hidden={hidden}
+          minimums={minimums}
+          onHighlight={onHighlight}
+        />
         <FailureList runState={runState} />
 
         {/* Only true of the browser build: the desktop app measures with native zli. */}
