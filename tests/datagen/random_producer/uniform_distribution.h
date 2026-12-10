@@ -2,9 +2,14 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include <istream>
+#include <limits>
 #include <ostream>
 #include <random>
+#include <type_traits>
+#include <utility>
 
 #include "openzl/shared/bits.h"
 

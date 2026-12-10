@@ -1,13 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <gtest/gtest.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <initializer_list>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 namespace {
 

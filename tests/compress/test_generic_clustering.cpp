@@ -1,11 +1,31 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <string.h>
+#include <iosfwd>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_clustering.h"
 #include "openzl/common/a1cbor_helpers.h"
+#include "openzl/common/allocation.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/compress/graphs/generic_clustering_graph.h"
+#include "openzl/shared/a1cbor.h"
 #include "openzl/shared/string_view.h"
+#include "openzl/zl_compress.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 #include "tests/utils.h"
 

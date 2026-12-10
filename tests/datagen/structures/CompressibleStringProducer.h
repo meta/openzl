@@ -3,9 +3,17 @@
 #pragma once
 
 #include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <memory>
+#include <ostream>
+#include <stdexcept>
+#include <string>
 
 #include "tests/datagen/DataProducer.h"
 #include "tests/datagen/distributions/StringLengthDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 

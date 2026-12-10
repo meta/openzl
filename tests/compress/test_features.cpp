@@ -1,9 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <type_traits>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 #include "openzl/common/stream.h"
+#include "openzl/common/vector.h"
 #include "openzl/compress/selectors/ml/features.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "tests/zstrong/test_zstrong_fixture.h"
 
 using namespace ::testing;

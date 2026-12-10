@@ -2,8 +2,12 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include <memory>
 #include <random>
+#include <stdexcept>
+#include <vector>
 
 #include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/random_producer/compat_uniform_distribution.h"

@@ -1,16 +1,21 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "openzl/compress/selectors/transformer/cardinality.h"
 #include "openzl/compress/selectors/transformer/numeric_extract.h"
+#include "openzl/compress/selectors/transformer/numeric_features.h"
+#include "openzl/compress/selectors/transformer/numeric_features_v2.h"
 #include "openzl/compress/selectors/transformer/numeric_stats.h"
 #include "openzl/shared/mem.h"
 #include "openzl/shared/xxhash.h"

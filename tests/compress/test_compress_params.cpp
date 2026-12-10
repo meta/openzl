@@ -1,6 +1,10 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <limits>
 #include <string>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
@@ -8,10 +12,16 @@
 #include <random>
 #include <vector>
 #include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/compress/gcparams.h"
 #include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 using namespace ::testing;
 
