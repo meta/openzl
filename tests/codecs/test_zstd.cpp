@@ -1,13 +1,18 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <zstd.h>
 
+#include "openzl/codecs/zl_zstd.h"
 #include "openzl/compress/private_nodes.h"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
 #include "tests/codecs/test_codec.h"
 
 namespace openzl {

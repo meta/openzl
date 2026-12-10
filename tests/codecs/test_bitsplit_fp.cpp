@@ -4,11 +4,16 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_bitsplit.h"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
 #include "tests/codecs/test_codec.h"
 
 namespace openzl {

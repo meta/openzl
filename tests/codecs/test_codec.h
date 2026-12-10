@@ -2,12 +2,25 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Type.hpp"
+#include "openzl/cpp/poly/StringView.hpp"
 #include "openzl/openzl.hpp"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_version.h"
 #include "tests/utils.h" // @manual
 
 namespace openzl {

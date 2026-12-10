@@ -2,7 +2,12 @@
 #ifndef ZSTRONG_COMMON_OVERFLOW_H
 #define ZSTRONG_COMMON_OVERFLOW_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

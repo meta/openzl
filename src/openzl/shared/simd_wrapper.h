@@ -9,6 +9,7 @@
 #include "openzl/shared/bits.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
+#include "openzl/zl_portability.h"
 
 #if ZL_HAS_NEON
 #    include <arm_neon.h>

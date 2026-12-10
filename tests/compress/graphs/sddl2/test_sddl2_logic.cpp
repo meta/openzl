@@ -1,7 +1,11 @@
 // (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
 
-#include <cstdint>
+#include <stddef.h>
+#include <string>
 
+#include "gtest/gtest.h"
+#include "openzl/compress/graphs/sddl2/sddl2_error.h"
+#include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 #include "tests/compress/graphs/sddl2/utils.h"
 
 using namespace openzl::sddl2::testing;
