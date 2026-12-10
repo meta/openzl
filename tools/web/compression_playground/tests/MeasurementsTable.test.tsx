@@ -170,7 +170,7 @@ describe('MeasurementsTable', () => {
     expect(screen.queryByRole('button', {name: 'Sort by level / profile'})).not.toBeInTheDocument();
   });
 
-  it('names the ends of a trained frontier, and its profile on every candidate', () => {
+  it('ranks each trained candidate and gives its profile on every one', () => {
     renderWithPlaygroundTheme(
       <MeasurementsTable
         runState={completed([
@@ -181,9 +181,7 @@ describe('MeasurementsTable', () => {
       />,
     );
 
-    expect(screen.getByText('max ratio')).toBeInTheDocument();
-    expect(screen.getByText('balanced')).toBeInTheDocument();
-    expect(screen.getByText('max speed')).toBeInTheDocument();
+    expect(screen.getByText('#1')).toBeInTheDocument();
     expect(screen.getAllByText('trained · serial')).toHaveLength(3);
   });
 

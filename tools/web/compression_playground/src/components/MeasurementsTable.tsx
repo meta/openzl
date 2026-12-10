@@ -9,7 +9,6 @@ import {
   formatBytes,
   formatRatio,
   formatSpeed,
-  frontierTag,
   measurementKey,
   peaksOf,
   rowDetail,
@@ -17,7 +16,6 @@ import {
   sortMeasurements,
   DEFAULT_SORT,
   FIRST_DIRECTION,
-  type FrontierTag,
   type Peaks,
   type Sort,
   type SortDirection,
@@ -44,12 +42,6 @@ const COLUMNS = [
 
 // The frame's own columns come to 830px.
 const TABLE_MIN_WIDTH = '830px';
-
-const TAG_COLOR: Record<FrontierTag, {bg: string; fg: string}> = {
-  'max ratio': {bg: 'pg.tagRatioBg', fg: 'pg.tagRatioFg'},
-  balanced: {bg: 'pg.tagBalancedBg', fg: 'pg.tagBalancedFg'},
-  'max speed': {bg: 'pg.tagSpeedBg', fg: 'pg.tagSpeedFg'},
-};
 
 /**
  * The sorted column shows the one arrow it is sorted by, the rest both faintly,
@@ -108,32 +100,16 @@ function BarCell({
   );
 }
 
-/** Which of a trained frontier's compressors this is, and its tag if it has one. */
+/** Which of a trained frontier's compressors this is. */
 function CandidateRank({result}: {result: JobResult}) {
   const candidate = result.candidate;
   if (candidate === null) {
     return null;
   }
-  const tag = frontierTag(candidate.index, candidate.total);
   return (
-    <>
-      <Text fontSize="12px" color="pg.faint" m={0}>
-        #{candidate.index}
-      </Text>
-      {tag !== null && (
-        <Box
-          px="6px"
-          py="2px"
-          borderRadius="4px"
-          bg={TAG_COLOR[tag].bg}
-          color={TAG_COLOR[tag].fg}
-          fontSize="11px"
-          fontWeight="semibold"
-          whiteSpace="nowrap">
-          {tag}
-        </Box>
-      )}
-    </>
+    <Text fontSize="12px" color="pg.faint" m={0}>
+      #{candidate.index}
+    </Text>
   );
 }
 
