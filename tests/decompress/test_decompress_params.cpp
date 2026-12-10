@@ -1,14 +1,18 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
 #include <string>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_constant.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_version.h"
 
 using namespace ::testing;

@@ -3,10 +3,13 @@
 #include "tests/local_params_utils.h"
 
 #include <set>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
 #include "openzl/compress/localparams.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_portability.h"
 
 namespace openzl {
 namespace tests {

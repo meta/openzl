@@ -1,10 +1,17 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <random>
+#include <span>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <openssl/sha.h>
 
@@ -12,8 +19,16 @@
 #include <folly/String.h>
 
 #include "openzl/cpp/CCtx.hpp"
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/DCtx.hpp"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_version.h"
 #include "tests/datagen/DataGen.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
+#include "tests/registry/OpenZLInput.h"
 #include "tests/utils.h"
 
 namespace openzl::tests {

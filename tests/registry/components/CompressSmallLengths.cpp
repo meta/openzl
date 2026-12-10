@@ -1,9 +1,24 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "openzl/compress/private_nodes.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/zl_version.h"
+#include "tests/datagen/DataGen.h"
 #include "tests/datagen/distributions/ConstantDistribution.h"
 #include "tests/datagen/distributions/LogUniformDistribution.h"
 #include "tests/datagen/structures/VectorProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

@@ -2,19 +2,28 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "openzl/codecs/zl_store.h"
 #include "openzl/common/errors_internal.h"
-#include "openzl/common/wire_format.h"
 #include "openzl/dict/bundle.h"
 #include "openzl/dict/dict.h"
 #include "openzl/dict/dict_constants.h"
+#include "openzl/zl_common_types.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_portability.h"
 #include "openzl/zl_reflection.h"
 
 #include "tests/datagen/DataGen.h"

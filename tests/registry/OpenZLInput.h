@@ -2,8 +2,16 @@
 
 #pragma once
 
+#include <stdint.h>
+#include <string.h>
+#include <algorithm>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "openzl/cpp/Input.hpp"

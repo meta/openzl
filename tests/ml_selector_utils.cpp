@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <random>
 #include "openzl/compress/selectors/ml/features.h"
+#include "openzl/compress/selectors/ml/gbt.h"
 
 namespace openzl {
 namespace tests {

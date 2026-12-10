@@ -2,11 +2,22 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <ostream>
+#include <string>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_opaque_types.h"
+#include "tests/local_params_utils.h"
 
 #include "openzl/common/assertion.h"
 

@@ -1,14 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #pragma once
+#include <stddef.h>
+#include <stdint.h>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "openzl/shared/overflow.h"
 #include "tests/datagen/DataProducer.h"
 #include "tests/datagen/distributions/UniformDistribution.h"
 #include "tests/datagen/distributions/VecLengthDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 

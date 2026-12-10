@@ -9,6 +9,7 @@
 
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_decompress.h"
+#include "openzl/zl_opaque_types.h"
 
 #include "tests/datagen/structures/FixedWidthDataProducer.h"
 

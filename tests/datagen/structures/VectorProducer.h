@@ -2,11 +2,17 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <algorithm>
 #include <memory>
+#include <ostream>
+#include <utility>
 #include <vector>
 
+#include "tests/datagen/DataProducer.h"
 #include "tests/datagen/distributions/UniformDistribution.h"
 #include "tests/datagen/distributions/VecLengthDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 

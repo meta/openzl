@@ -3,10 +3,14 @@
 #include "tests/datagen/structures/LocalParamsProducer.h"
 
 #include <limits.h>
+#include <string.h>
 #include <algorithm>
 #include <random>
 #include <set>
+#include <string>
 
+#include "gtest/gtest.h"
+#include "tests/local_params_utils.h"
 #include "tests/utils.h"
 
 namespace openzl {

@@ -1,6 +1,20 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <array>
 #include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "custom_transforms/thrift/kernels/decode_thrift_binding.h"
 #include "custom_transforms/thrift/kernels/encode_thrift_binding.h"
@@ -12,13 +26,21 @@
 #include "openzl/codecs/splitByStruct/encode_splitByStruct_binding.h" // ZL_createNode_splitByStruct
 #include "openzl/codecs/tokenize/encode_tokenize_binding.h"
 #include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/zl_data.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 #include "tests/datagen/random_producer/PRNGWrapper.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/structures/FSENCountProducer.h"
+#include "tests/datagen/structures/FixedWidthDataProducer.h"
 #include "tests/datagen/test_registry/CustomNodes.h"
 
+#include <thrift/lib/cpp2/protocol/Serializer.h>
 using apache::thrift::BinarySerializer;
 using apache::thrift::CompactSerializer;
 

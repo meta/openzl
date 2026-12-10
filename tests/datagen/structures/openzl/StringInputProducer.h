@@ -2,10 +2,17 @@
 
 #pragma once
 
+#include <stdint.h>
+#include <iterator>
+#include <memory>
+#include <ostream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "tests/datagen/DataProducer.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/structures/StringProducer.h"
 
 namespace openzl::tests::datagen::openzl {

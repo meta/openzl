@@ -1,15 +1,27 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <gtest/gtest.h>
+#include <stdio.h>
+#include <initializer_list>
 #include <numeric>
 #include <random>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
+#include "openzl/decompress/decode_frameheader.h"
+#include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 #include "tests/utils.h" // @manual
 
 using namespace ::testing;
