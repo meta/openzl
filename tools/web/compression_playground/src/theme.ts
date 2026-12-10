@@ -135,15 +135,6 @@ const playgroundConfig = defineConfig({
           barCompress: {value: {base: '#2563eb', _osDark: '#60a5fa'}},
           barDecompress: {value: {base: '#8b5cf6', _osDark: '#a78bfa'}},
 
-          // Frontier tags. `tagRatioFg` is darker than Figma's #16a34a for the
-          // same reason `pg.muted` is: that value reaches only 3.00:1 on the
-          // wash behind it, and the tag is 11px. Dark foregrounds are lifted
-          // off Figma's too, which were picked against a light background.
-          tagRatioBg: {value: {base: '#dcfce7', _osDark: '#14432a'}},
-          tagRatioFg: {value: {base: '#15803d', _osDark: '#6ee7a8'}},
-          tagBalancedBg: {value: {base: '#fff7ed', _osDark: '#43290f'}},
-          tagBalancedFg: {value: {base: '#c2410c', _osDark: '#fdba74'}},
-          tagSpeedBg: {value: {base: '#eff6ff', _osDark: '#1e3a5f'}},
           tagSpeedFg: {value: {base: '#1d4ed8', _osDark: '#93c5fd'}},
         },
       },
