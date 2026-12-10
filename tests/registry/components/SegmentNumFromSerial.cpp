@@ -1,10 +1,21 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "openzl/codecs/zl_conversion.h"
 #include "openzl/codecs/zl_field_lz.h"
 #include "openzl/codecs/zl_segmenters.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/zl_compress.h" // ZL_MIN_CHUNK_SIZE
+#include "openzl/zl_version.h"
+#include "tests/datagen/DataGen.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 

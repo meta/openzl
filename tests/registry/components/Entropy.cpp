@@ -1,9 +1,25 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/cpp/codecs/Entropy.hpp"
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
 #include "openzl/codecs/entropy/encode_entropy_binding.h"
+#include "openzl/codecs/zl_entropy.h"
 #include "openzl/compress/private_nodes.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/codecs/Entropy.hpp"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_version.h"
+#include "tests/datagen/DataGen.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 #include "tests/utils.h"

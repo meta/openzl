@@ -1,7 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include <gtest/gtest.h>
 
+#include "openzl/cpp/Input.hpp"
 #include "tests/datagen/DataGen.h"
 #include "tests/datagen/structures/openzl/StringInputProducer.h"
 #include "tests/zstrong/InterleaveTestFixture.h"

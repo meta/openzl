@@ -1,10 +1,16 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/cpp/codecs/SparseNum.hpp"
+#include "openzl/cpp/Compressor.hpp"
+#include "tests/datagen/DataGen.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 
+#include <stddef.h>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace openzl::tests::components {
 namespace {
