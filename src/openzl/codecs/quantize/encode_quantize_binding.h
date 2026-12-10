@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_QUANTIZE_ENCODE_QUANTIZE_BINDING_H
 #define ZSTRONG_TRANSFORMS_QUANTIZE_ENCODE_QUANTIZE_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/quantize/graph_quantize.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

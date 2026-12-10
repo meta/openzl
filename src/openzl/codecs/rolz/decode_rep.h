@@ -2,11 +2,15 @@
 #ifndef ZS_COMMON_REP_H
 #define ZS_COMMON_REP_H
 
+#include <stdint.h>
 #include <string.h>
 
 #include "openzl/codecs/rolz/common_rolz.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 #define kRepML 0
 

@@ -3,8 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_TOKENIZE_DECODE_TOKENIZE_KERNEL_H
 #define ZSTRONG_TRANSFORMS_TOKENIZE_DECODE_TOKENIZE_KERNEL_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 #include "openzl/zl_data.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

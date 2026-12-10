@@ -3,6 +3,8 @@
 #ifndef OPENZL_CODECS_SPLITN_ENCODE_SPLIT_BYRANGE_BINDING_H
 #define OPENZL_CODECS_SPLITN_ENCODE_SPLIT_BYRANGE_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_vo.h" /* GRAPH_VO_NUM */
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" /* ZL_Encoder */

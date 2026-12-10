@@ -2,6 +2,9 @@
 #ifndef ZSTRONG_TRANSFORMS_QUANTIZE_DECODE_QUANTIZE_KERNEL_H
 #define ZSTRONG_TRANSFORMS_QUANTIZE_DECODE_QUANTIZE_KERNEL_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/codecs/quantize/common_quantize.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

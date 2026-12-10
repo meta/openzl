@@ -3,6 +3,7 @@
 #ifndef OPENZL_CODECS_PIVCO_HUFFMAN_DECODE_PIVCO_KERNEL_H
 #define OPENZL_CODECS_PIVCO_HUFFMAN_DECODE_PIVCO_KERNEL_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

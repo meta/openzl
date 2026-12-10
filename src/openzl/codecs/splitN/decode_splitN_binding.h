@@ -3,9 +3,13 @@
 #ifndef ZSTRONG_TRANSFORMS_SPLITN_DECODE_SPLITN_BINDING_H
 #define ZSTRONG_TRANSFORMS_SPLITN_DECODE_SPLITN_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_vo.h" // GRAPH_VO_SERIAL
 #include "openzl/shared/portability.h"
 #include "openzl/zl_dtransform.h" // ZL_Decoder*
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

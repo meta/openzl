@@ -3,6 +3,7 @@
 #define OPENZL_CODECS_MUX_LENGTHS_ENCODE_MUX_LENGTHS_KERNEL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

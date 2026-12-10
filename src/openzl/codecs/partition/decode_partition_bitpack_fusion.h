@@ -4,6 +4,7 @@
 
 #include "openzl/decompress/decoder_fusion.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 

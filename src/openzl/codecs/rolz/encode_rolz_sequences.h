@@ -3,12 +3,16 @@
 #ifndef ZS_COMMON_SEQUENCES_H
 #define ZS_COMMON_SEQUENCES_H
 
+#include <stdint.h>
 #include <string.h>
 
 #include "openzl/codecs/common/copy.h"
 #include "openzl/codecs/rolz/common_rolz_sequences.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

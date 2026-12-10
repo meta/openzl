@@ -2,6 +2,10 @@
 #ifndef ZS_COMPRESS_ENCODER_H
 #define ZS_COMPRESS_ENCODER_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/codecs/rolz/encode_rolz_sequences.h"
 #include "openzl/shared/portability.h"
 

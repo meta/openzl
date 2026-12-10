@@ -2,6 +2,9 @@
 #ifndef ZSTRONG_TRANSFORMS_QUANTIZE_COMMON_QUANTIZE_H
 #define ZSTRONG_TRANSFORMS_QUANTIZE_COMMON_QUANTIZE_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS

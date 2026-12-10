@@ -5,6 +5,8 @@
 #include "openzl/codecs/partition/graph_partition.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_dtransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

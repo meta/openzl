@@ -3,6 +3,8 @@
 #ifndef ZSTRONG_ENCODE_PARSE_INT_BINDING_H
 #define ZSTRONG_ENCODE_PARSE_INT_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/parse_int/graph_parse_int.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

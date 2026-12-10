@@ -2,9 +2,13 @@
 #ifndef OPENZL_CODECS_SENTINEL_ENCODE_SENTINEL_BINDING_H
 #define OPENZL_CODECS_SENTINEL_ENCODE_SENTINEL_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/sentinel/graph_sentinel.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

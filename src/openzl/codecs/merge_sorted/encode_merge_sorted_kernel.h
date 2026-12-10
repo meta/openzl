@@ -2,6 +2,9 @@
 #ifndef ZSTRONG_TRANSFORMS_MERGE_SORTED_ENCODE_MERGE_SORTED_KERNEL_H
 #define ZSTRONG_TRANSFORMS_MERGE_SORTED_ENCODE_MERGE_SORTED_KERNEL_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"
 
