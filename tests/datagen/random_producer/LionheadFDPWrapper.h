@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
 #include <limits>
 #include <random>
 #include <vector>

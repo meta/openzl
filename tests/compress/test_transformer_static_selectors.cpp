@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -8,7 +10,11 @@
 
 #include "openzl/compress/implicit_conversion.h"
 #include "openzl/compress/selectors/transformer/static_selectors.h"
+#include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
 #include "openzl/zl_opaque_types.h"
 #include "openzl/zl_selector.h"
 #include "openzl/zl_version.h"

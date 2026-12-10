@@ -3,8 +3,14 @@
 #pragma once
 
 #include "tests/datagen/distributions/Distribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 #include <cmath>
+#include <limits>
+#include <memory>
+#include <ostream>
+#include <type_traits>
+#include <utility>
 
 namespace openzl::tests::datagen {
 

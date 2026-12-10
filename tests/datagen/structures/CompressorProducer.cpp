@@ -2,16 +2,27 @@
 
 #include "tests/datagen/structures/CompressorProducer.h"
 
+#include <stdio.h>
 #include <cstring>
 #include <set>
 
+#include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_compressor.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_ctransform_legacy.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
 #include "openzl/zl_graph_api.h"
 #include "openzl/zl_graphs.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_portability.h"
+#include "openzl/zl_public_nodes.h"
 #include "openzl/zl_reflection.h"
-#include "openzl/zl_selector.h"
 #include "openzl/zl_unique_id.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
+#include "tests/datagen/structures/LocalParamsProducer.h"
 
 #include "openzl/dict/bundle.h"
 #include "openzl/dict/dict.h"

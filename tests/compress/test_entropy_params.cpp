@@ -2,7 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
 #include <cmath>
+#include <initializer_list>
+#include <iterator>
 #include <random>
 #include <string>
 #include <utility>
@@ -11,7 +16,11 @@
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 namespace {
 

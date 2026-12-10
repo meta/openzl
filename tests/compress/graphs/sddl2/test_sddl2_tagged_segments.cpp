@@ -9,8 +9,15 @@
  * - When tags differ or positions are not consecutive, new segments are created
  */
 
+#include <stdint.h>
+#include <stdlib.h>
 #include <climits>
+#include <string>
+#include <vector>
 
+#include "gtest/gtest.h"
+#include "openzl/compress/graphs/sddl2/sddl2_error.h"
+#include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 #include "tests/compress/graphs/sddl2/utils.h"
 
 using namespace openzl::sddl2::testing;

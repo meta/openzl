@@ -1,5 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -7,13 +9,19 @@
 #include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/limits.h"
+#include "openzl/common/logging.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/compress/cctx.h"
 #include "openzl/cpp/CCtx.hpp"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 #include "tests/utils.h"
 

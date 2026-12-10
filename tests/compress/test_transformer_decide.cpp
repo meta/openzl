@@ -1,8 +1,11 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -16,6 +19,10 @@
 #include "openzl/compress/selectors/transformer/generated/score_numeric64.h"
 #include "openzl/compress/selectors/transformer/generated/score_numeric8.h"
 #include "openzl/compress/selectors/transformer/generic_numeric_decide.h"
+#include "openzl/compress/selectors/transformer/generic_numeric_ops.h"
+#include "openzl/compress/selectors/transformer/numeric_extract.h"
+#include "openzl/compress/selectors/transformer/numeric_features.h"
+#include "openzl/compress/selectors/transformer/numeric_features_v2.h"
 #include "openzl/compress/selectors/transformer/numeric_stats.h"
 #include "openzl/compress/selectors/transformer/score_guard.h"
 #include "tests/datagen/DataGen.h"

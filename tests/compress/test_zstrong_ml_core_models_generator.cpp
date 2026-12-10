@@ -1,9 +1,23 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
+#include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/common/stream.h" // For stream usage in hardcoded feature generators
+#include "openzl/common/vector.h"
+#include "openzl/compress/selectors/ml/features.h"
 #include "openzl/compress/selectors/ml/gbt.h"
-#include "openzl/shared/mem.h" // For uint64_t ... types
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
 #include "tests/compress/ml_selectors/test_zstrong_ml_core_models.h"
 #include "tests/zstrong/test_zstrong_fixture.h"
 

@@ -2,8 +2,13 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <array>
+#include <ostream>
+#include <string>
+#include <string_view>
 
+#include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/datagen/registry_records/RegistryRecord.h"
 
 namespace openzl::tests::datagen {
