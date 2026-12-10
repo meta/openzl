@@ -3,6 +3,7 @@
 #ifndef ZSTRONG_CODECS_ZSTD_COMMON_ZSTD_H
 #define ZSTRONG_CODECS_ZSTD_COMMON_ZSTD_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

@@ -2,6 +2,10 @@
 #ifndef OPENZL_CODECS_PARTITION_COMMON_PARTITION_H
 #define OPENZL_CODECS_PARTITION_COMMON_PARTITION_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/codecs/zl_partition.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"

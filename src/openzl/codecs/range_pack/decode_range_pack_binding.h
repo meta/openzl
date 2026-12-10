@@ -6,6 +6,8 @@
 #include "openzl/codecs/range_pack/graph_range_pack.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_dtransform.h" // ZL_Decoder
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

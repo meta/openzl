@@ -5,6 +5,8 @@
 #include "openzl/codecs/quantize/graph_quantize.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_dtransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_Report DI_quantizeOffsets(ZL_Decoder* dictx, const ZL_Input* ins[]);
 ZL_Report DI_quantizeLengths(ZL_Decoder* dictx, const ZL_Input* ins[]);

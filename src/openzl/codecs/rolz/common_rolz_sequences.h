@@ -3,6 +3,8 @@
 #ifndef ZS_TRANSFORMS_ROLZ_COMMON_ROLZ_SEQUENCES_H
 #define ZS_TRANSFORMS_ROLZ_COMMON_ROLZ_SEQUENCES_H
 
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS

@@ -3,9 +3,13 @@
 #ifndef OPENZL_CODECS_MUX_LENGTHS_ENCODE_MUX_LENGTHS_BINDING_H
 #define OPENZL_CODECS_MUX_LENGTHS_ENCODE_MUX_LENGTHS_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/mux_lengths/graph_mux_lengths.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

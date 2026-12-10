@@ -3,7 +3,11 @@
 #ifndef OPENZL_CODECS_PARTITION_ENCODE_PARTITION_BITPACK_H
 #define OPENZL_CODECS_PARTITION_ENCODE_PARTITION_BITPACK_H
 
+#include <stddef.h>
+
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
 
 #if defined(__cplusplus)
 extern "C" {

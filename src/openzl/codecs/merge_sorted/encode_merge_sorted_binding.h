@@ -2,10 +2,13 @@
 #ifndef ZSTRONG_TRANSFORMS_MERGE_SORTED_ENCODE_MERGE_SORTED_BINDING_H
 #define ZSTRONG_TRANSFORMS_MERGE_SORTED_ENCODE_MERGE_SORTED_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/merge_sorted/graph_merge_sorted.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

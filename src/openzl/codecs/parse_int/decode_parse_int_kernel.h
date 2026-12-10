@@ -3,6 +3,9 @@
 #ifndef ZSTRONG_DECODE_PARSE_INT_KERNEL_H
 #define ZSTRONG_DECODE_PARSE_INT_KERNEL_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS

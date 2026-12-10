@@ -4,10 +4,12 @@
 #define OPENZL_CODECS_PIVCO_COMMON_PIVCO_KERNEL_H
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

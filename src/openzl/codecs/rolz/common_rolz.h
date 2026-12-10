@@ -3,15 +3,21 @@
 #ifndef ZS_COMMON_ROLZ_H
 #define ZS_COMMON_ROLZ_H
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "openzl/codecs/common/window.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/hash.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

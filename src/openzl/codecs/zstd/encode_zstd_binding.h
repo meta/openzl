@@ -2,11 +2,15 @@
 #ifndef ZSTRONG_TRANSFORMS_ZSTD_ENCODE_ZSTD_BINDING_H
 #define ZSTRONG_TRANSFORMS_ZSTD_ENCODE_ZSTD_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_pipe.h"
 #include "openzl/codecs/entropy/graph_entropy.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

@@ -3,9 +3,16 @@
 #ifndef ZSTRONG_TRANSFORMS_TOKENIZE_ENCODE_TOKENIZE_BINDING_H
 #define ZSTRONG_TRANSFORMS_TOKENIZE_ENCODE_TOKENIZE_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/common/graph_tokenize.h" // TOKENIZE_GRAPH
+#include "openzl/codecs/zl_tokenize.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // ZL_Encoder
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

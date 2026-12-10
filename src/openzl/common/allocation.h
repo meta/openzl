@@ -5,6 +5,7 @@
 
 #include <stddef.h> // size_t
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

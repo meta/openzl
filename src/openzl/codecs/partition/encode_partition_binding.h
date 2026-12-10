@@ -3,10 +3,16 @@
 #ifndef OPENZL_CODECS_PARTITION_ENCODE_PARTITION_BINDING_H
 #define OPENZL_CODECS_PARTITION_ENCODE_PARTITION_BINDING_H
 
+#include <stddef.h>
+
 #include "openzl/codecs/partition/common_partition.h"
 #include "openzl/codecs/partition/graph_partition.h"
+#include "openzl/codecs/zl_partition.h"
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

@@ -3,15 +3,20 @@
 #ifndef ZS_DECOMPRESS_ROLZ_H
 #define ZS_DECOMPRESS_ROLZ_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "openzl/codecs/common/window.h"
 #include "openzl/codecs/rolz/common_rolz.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 
