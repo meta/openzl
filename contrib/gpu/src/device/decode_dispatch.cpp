@@ -32,13 +32,13 @@ const DecodeKernel* selectDecodeKernel(
     return nullptr;
 }
 
-ZL_Report chooseDecodeBatches(
+ZL_Report chooseDecodeShards(
         const DecodeKernelTable& table,
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches)
+        std::vector<DecodeShard>& shards)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    std::vector<DecodeBatch> chosen;
+    std::vector<DecodeShard> chosen;
     for (size_t i = 0; i < runs.size(); ++i) {
         const DecodeKernel* const kernel = selectDecodeKernel(
                 kernelsFor(table, runs[i].transform), runs[i]);
@@ -49,19 +49,19 @@ ZL_Report chooseDecodeBatches(
                    i,
                    static_cast<unsigned>(runs[i].transform.trid));
         }
-        DecodeBatch* batch = nullptr;
-        for (DecodeBatch& existing : chosen) {
+        DecodeShard* shard = nullptr;
+        for (DecodeShard& existing : chosen) {
             if (existing.kernel == kernel) {
-                batch = &existing;
+                shard = &existing;
                 break;
             }
         }
-        if (batch == nullptr) {
-            batch = &chosen.emplace_back(DecodeBatch{ .kernel = kernel });
+        if (shard == nullptr) {
+            shard = &chosen.emplace_back(DecodeShard{ .kernel = kernel });
         }
-        batch->runs.push_back(i);
+        shard->runs.push_back(i);
     }
-    batches = std::move(chosen);
+    shards = std::move(chosen);
     return ZL_returnSuccess();
 }
 

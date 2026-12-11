@@ -54,73 +54,69 @@ Result<DecodeInfo> buildDecodeInfo(
         poly::span<const PreparedGpuChunkView> chunks);
 
 /**
- * Codec runs of one wave that one kernel decodes together, and the scratch that
- * they need.
+ * One planned decode's codec runs that share a kernel in a single wave, along
+ * with their scratch requirements.
  */
-struct PlannedDecodeBatch {
-    /// Index of the batch's wave in @c WorkSchedule::waves.
+struct PlannedShard {
+    /// Wave index in @c WorkSchedule::waves.
     size_t wave = 0;
-    /// Kernel in the device's table. It lives as long as the device.
+    /// Kernel from the device table; lives as long as the device.
     const DecodeKernel* kernel = nullptr;
-    /// The batch's codec runs, in their order in the wave.
+    /// Codec runs in this shard, in wave order.
     std::vector<PlannedCodecRunIndex> codecRuns;
     ScratchSize scratch;
 };
 
 /**
- * Binding, part 1: chooses a kernel for every codec run that a wave of
- * @p schedule runs, and sizes the scratch of each batch.
+ * Selects a kernel for every scheduled codec run, groups runs into shards by
+ * (wave, kernel), and sizes each shard's scratch.
  *
- * Within each wave, runs that choose the same kernel form one batch, as
- * @c Device::chooseDecodeBatches groups them. Allocates no device memory, so a
- * decode that cannot run on @p device fails before any allocation.
+ * Allocates no device memory, so unsupported runs fail before allocation.
  *
- * @param info Info from @c buildDecodeInfo, for the plan that @p schedule
- * schedules.
- * @returns The batches in wave order; @c temporaryLibraryLimitation if no
- * kernel accepts a run; a kernel's @c scratchSize error; or @c allocation if an
- * allocation fails.
+ * @param info Codec run metadata from @c buildDecodeInfo for the same plan as
+ * @p schedule.
+ * @returns Shards in wave order, @c temporaryLibraryLimitation if no kernel
+ * accepts a run, a kernel @c scratchSize error, or @c allocation on host OOM.
  */
-Result<std::vector<PlannedDecodeBatch>> planDecodeBatches(
+Result<std::vector<PlannedShard>> planDecodeShards(
         const Device& device,
         const WorkSchedule& schedule,
         const DecodeInfo& info);
 
 /**
- * Adds one @c StorageContent::BatchScratch requirement to @p requirements for
- * each batch that needs scratch, in the workspace arena, and records its index
+ * Appends one @c StorageContent::BatchScratch requirement in the workspace
+ * arena for each shard that needs scratch, and records its requirement index
  * in @c ExecutionRequirements::batchScratch.
  *
- * The runs of a batch use its scratch at the same time, and the dependency
- * graph orders none of them before another, so no interval of codec-run
- * stages covers them. The scratch therefore lives for the whole decode, as
- * storage shared by independent uses does.
+ * Runs within a shard execute concurrently and have no ordering in the
+ * dependency graph, so their scratch spans the entire decode lifetime.
  *
- * @throws std::bad_alloc if an allocation fails.
+ * @throws std::bad_alloc on host allocation failure.
  */
 void addScratchRequirements(
-        poly::span<const PlannedDecodeBatch> batches,
+        poly::span<const PlannedShard> shards,
         ExecutionRequirements& requirements);
 
-/** One batch with addresses: everything that @c Stream::decodeBatch takes. */
-struct BoundBatch {
-    /// Kernel in the device's table. It lives as long as the device.
+/** One shard with resolved device addresses, ready for @c Stream::decodeBatch.
+ */
+struct BoundShard {
+    /// Kernel from the device table; lives as long as the device.
     const DecodeKernel* kernel = nullptr;
-    /// The batch's runs with addresses, in the batch's order.
+    /// Bound codec runs for this shard, in shard order.
     poly::span<const BoundCodecRun> runs;
-    /// The batch's scratch, or null if the batch needs none.
+    /// Device scratch buffer, or nullptr if the shard needs no scratch.
     std::byte* scratch_d = nullptr;
-    /// Bytes at @c scratch_d.
+    /// Size of @c scratch_d in bytes.
     size_t scratchBytes = 0;
 };
 
 /**
- * Device addresses for every batch of a planned decode.
+ * Device addresses resolved for every shard of a planned decode.
  *
- * The spans in @c batches point into @c codecRuns, and the runs point into
- * @c inputs, @c outputs, and the @c DecodeInfo that @c bindDecode received,
- * which must outlive this. A move keeps them valid. A copy would point into
- * the original, so copying is deleted.
+ * Spans in @c shards point into @c codecRuns; each run points into @c inputs,
+ * @c outputs, and the @c DecodeInfo passed to @c bindDecode (which must
+ * outlive this object). Non-copyable because copies would dangle into the
+ * original vectors.
  */
 struct BoundDecode {
     BoundDecode()                              = default;
@@ -130,14 +126,14 @@ struct BoundDecode {
     BoundDecode& operator=(const BoundDecode&) = delete;
     ~BoundDecode()                             = default;
 
-    /// One entry per batch, in batch order.
-    std::vector<BoundBatch> batches;
-    /// Storage for the run spans of @c batches, in batch order. A run that no
-    /// batch holds, such as an aliasing run, has no entry.
+    /// Bound shards in shard order.
+    std::vector<BoundShard> shards;
+    /// Backing storage for the run spans in @c shards. Runs not in any shard
+    /// (such as aliasing runs) have no entry.
     std::vector<BoundCodecRun> codecRuns;
     /**
-     * Copies that move each final @c Stored or @c StreamRef output into the
-     * caller's output, in chunk order and then output order.
+     * Device-to-device copies that move final @c Stored or @c StreamRef
+     * outputs into caller buffers, in chunk then output order.
      */
     std::vector<DeviceToDeviceCopy> terminalCopies;
     /// Storage for the input spans of @c codecRuns.
@@ -147,27 +143,24 @@ struct BoundDecode {
 };
 
 /**
- * Binding, part 2: gives every stream of @p plan, and every run and scratch of
- * @p batches, its device address.
+ * Resolves device addresses for every stream in @p plan and every run and
+ * scratch buffer in @p shards.
  *
- * A @c Stored stream uses its chunk's address plus its offset in the chunk. A
- * @c Destination or @c StreamArena stream, and a batch's scratch, use the base
- * address of their arena plus their offset in the layout. A @c StreamRef uses
- * its backing stream's address plus its offset.
+ * - @c Stored streams use their chunk address plus stored offset.
+ * - @c Destination, @c StreamArena, and shard scratch use their arena base
+ *   address plus layout offset.
+ * - @c StreamRef streams use their backing stream's address plus alias offset.
  *
  * @param plan Decode graph from @c planDecode.
- * @param info Info from @c buildDecodeInfo of @p plan. It must outlive the
- * result.
- * @param requirements Requirements from @c buildDecodeStorageRequirements of
- * @p plan, with @c addScratchRequirements of @p batches.
- * @param arenas The layout of @p requirements, with an address for each
- * arena.
- * @param chunks_d The device address of each chunk of @p plan, in plan
- * order. A chunk can be at another address than when it was planned, as long
- * as it holds the same bytes.
- * @param batches The batches from @c planDecodeBatches.
- * This function trusts its inputs, as storage trusts the plan.
- * @returns The addresses, or @c allocation if an allocation fails.
+ * @param info Metadata from @c buildDecodeInfo; must outlive the result.
+ * @param requirements Storage requirements for @p plan plus
+ * @c addScratchRequirements for @p shards.
+ * @param arenas Layout of @p requirements paired with base addresses.
+ * @param chunks_d Device address of each chunk in plan order. Chunks may live
+ * at different addresses than during planning as long as their bytes match.
+ * @param shards Shards from @c planDecodeShards.
+ * Trusts its inputs (validated earlier during planning and layout).
+ * @returns The bound decode, or @c allocation on host OOM.
  */
 Result<BoundDecode> bindDecode(
         const DecodePlan& plan,
@@ -175,6 +168,6 @@ Result<BoundDecode> bindDecode(
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
         poly::span<const void* const> chunks_d,
-        poly::span<const PlannedDecodeBatch> batches);
+        poly::span<const PlannedShard> shards);
 
 } // namespace openzl::gpu
