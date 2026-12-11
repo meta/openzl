@@ -1,0 +1,414 @@
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+//
+// This source code is licensed under the BSD-style license found in the
+// LICENSE file in the root directory of this source tree.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
+#include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/testkit/frame_factory.h"
+#include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
+
+namespace openzl::gpu {
+namespace {
+
+constexpr uint8_t kCanary    = 0x55;
+constexpr size_t kGuardBytes = 16;
+
+struct RunData {
+    ZL_IDType transform;
+    size_t eltWidth;
+    size_t indexWidth = 0;
+    std::vector<uint8_t> alphabet;
+    std::vector<uint8_t> indices;
+    std::vector<uint8_t> original;
+};
+
+struct RunOffsets {
+    size_t alphabet;
+    size_t indices;
+    size_t output;
+};
+
+DevicePtr<uint8_t> upload(const std::vector<uint8_t>& bytes, size_t offset)
+{
+    auto dst = deviceAlloc<uint8_t>(bytes.size() + offset);
+    if (!bytes.empty()) {
+        ZL_CUDA_CHECK(cudaMemcpy(
+                dst.get() + offset,
+                bytes.data(),
+                bytes.size(),
+                cudaMemcpyHostToDevice));
+    }
+    return dst;
+}
+
+// The device runs end exactly at the input allocations' ends. On an
+// unaligned run, the bytes before the streams were never initialized.
+struct DeviceRun {
+    DeviceRun(const RunData& data, RunOffsets streamOffsets)
+            : original(data.original),
+              offsets(streamOffsets),
+              alphabet(upload(data.alphabet, streamOffsets.alphabet)),
+              indices(upload(data.indices, streamOffsets.indices)),
+              output(deviceAlloc<uint8_t>(outputAllocationBytes())),
+              info{
+                  .transform          = { trt_standard, data.transform },
+                  .frameFormatVersion = ZL_MAX_FORMAT_VERSION,
+              },
+              inputs{
+                  InputStreamInfo{
+                          .shape = { data.transform == ZL_StandardTransformID_tokenize_numeric
+                                             ? ZL_Type_numeric
+                                             : ZL_Type_struct,
+                                     data.alphabet.size() / data.eltWidth,
+                                     data.eltWidth },
+                          .availableStorage = { data.alphabet.size(), 0 } },
+                  InputStreamInfo{
+                          .shape            = { ZL_Type_numeric,
+                                                data.indices.size() / data.indexWidth,
+                                                data.indexWidth },
+                          .availableStorage = { data.indices.size(), 0 } },
+              },
+              outputInfo{ { inputs[0].shape.type,
+                            data.original.size() / data.eltWidth,
+                            data.eltWidth },
+                          { data.original.size(), 0 } },
+              boundInputs{
+                  BoundInputStream{ .data_d = data.alphabet.empty()
+                                            ? nullptr
+                                            : alphabet.get()
+                                                    + streamOffsets.alphabet },
+                  BoundInputStream{ .data_d = data.indices.empty()
+                                            ? nullptr
+                                            : indices.get()
+                                                    + streamOffsets.indices },
+              },
+              boundOutput{ .data_d = output.get() + streamOffsets.output }
+    {
+        ZL_CUDA_CHECK(
+                cudaMemset(output.get(), kCanary, outputAllocationBytes()));
+    }
+
+    BoundCodecRun bound() const
+    {
+        CodecRunInfo run = info;
+        run.inputs       = inputs;
+        run.outputs      = { &outputInfo, 1 };
+        return { run, boundInputs, { &boundOutput, 1 } };
+    }
+
+    void expectOriginalBytes() const
+    {
+        SCOPED_TRACE(
+                testing::Message()
+                << "transform=" << info.transform.trid
+                << " alphabet=" << inputs[0].shape.numElts << " entries of "
+                << inputs[0].shape.eltWidth << " bytes"
+                << " indices=" << inputs[1].shape.numElts << " of "
+                << inputs[1].shape.eltWidth << " bytes"
+                << " offsets (alphabet, indices, output)=(" << offsets.alphabet
+                << ", " << offsets.indices << ", " << offsets.output << ")");
+
+        std::vector<uint8_t> actual(outputAllocationBytes());
+        ZL_CUDA_CHECK(cudaMemcpy(
+                actual.data(),
+                output.get(),
+                actual.size(),
+                cudaMemcpyDeviceToHost));
+
+        const auto decoded  = actual.cbegin() + offsets.output;
+        const auto end      = decoded + original.size();
+        const auto isCanary = [](uint8_t byte) { return byte == kCanary; };
+        EXPECT_TRUE(std::all_of(actual.cbegin(), decoded, isCanary))
+                << "Write before the output buffer";
+        EXPECT_TRUE(std::all_of(end, actual.cend(), isCanary))
+                << "Write past the output buffer";
+
+        const auto [want, got] =
+                std::mismatch(original.cbegin(), original.cend(), decoded);
+        if (want != original.cend()) {
+            ADD_FAILURE() << "Mismatch at decoded byte "
+                          << want - original.cbegin() << ": expected "
+                          << static_cast<unsigned>(*want) << ", got "
+                          << static_cast<unsigned>(*got);
+        }
+    }
+
+    const std::vector<uint8_t>& original;
+    RunOffsets offsets;
+    DevicePtr<uint8_t> alphabet;
+    DevicePtr<uint8_t> indices;
+    DevicePtr<uint8_t> output;
+    CodecRunInfo info;
+    std::array<InputStreamInfo, 2> inputs;
+    OutputStreamInfo outputInfo;
+    std::array<BoundInputStream, 2> boundInputs;
+    BoundOutputStream boundOutput;
+
+   private:
+    size_t outputAllocationBytes() const
+    {
+        return offsets.output + original.size() + kGuardBytes;
+    }
+};
+
+void expectDeviceRunsDecode(const std::vector<DeviceRun>& device)
+{
+    const DecodeKernel& kernel = tokenizeCudaKernels().front();
+    std::vector<BoundCodecRun> runs;
+    std::vector<CodecRunInfo> info;
+    for (const auto& run : device) {
+        runs.push_back(run.bound());
+        ASSERT_TRUE(kernel.accepts(runs.back().info)) << "run " << runs.size();
+        info.push_back(runs.back().info);
+    }
+
+    const CudaStream stream;
+    ScratchSize scratchSize;
+    ASSERT_FALSE(ZL_isError(kernel.scratchSize(info, scratchSize)));
+    const auto scratch = deviceAlloc<uint8_t>(scratchSize.bytes);
+    const ZL_Report result =
+            kernel.decode(runs, scratch.get(), scratchSize.bytes, stream.get());
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    for (size_t i = 0; i < device.size(); ++i) {
+        SCOPED_TRACE(i);
+        device[i].expectOriginalBytes();
+    }
+}
+
+void expectBatchDecodes(const std::vector<RunData>& data, bool unaligned)
+{
+    std::vector<DeviceRun> device;
+    device.reserve(data.size() * (unaligned ? 7 : 1));
+    for (const auto& run : data) {
+        if (!unaligned) {
+            device.emplace_back(run, RunOffsets{});
+            continue;
+        }
+        const RunOffsets offsets[]{
+            // Offset each stream on its own, then offset inputs together
+            // with a byte-misaligned or naturally aligned destination.
+            { 1, 0, 0 },
+            { 0, 1, 0 },
+            { 0, 0, 1 },
+            { 1, 1, 1 },
+            { 1, 1, run.eltWidth },
+            // Natural alignment does not imply packed-load alignment.
+            { run.eltWidth, std::max(size_t{ 4 }, run.indexWidth), 0 },
+            // A 7-byte input offset also covers the larger index lookahead.
+            { 7, 7, 0 },
+        };
+        for (const auto& offset : offsets) {
+            device.emplace_back(run, offset);
+        }
+    }
+    expectDeviceRunsDecode(device);
+}
+
+std::vector<uint8_t> copyBytes(const Input& input)
+{
+    if (input.contentSize() == 0) {
+        return {};
+    }
+    const auto* const begin = static_cast<const uint8_t*>(input.ptr());
+    return { begin, begin + input.contentSize() };
+}
+
+// Capture the real CPU encoder's outputs before they are stored. No CPU
+// decoder runs, and the test does not prescribe the dictionary or index data.
+class CaptureTokenizeOutputs final : public FunctionGraph {
+   public:
+    CaptureTokenizeOutputs(NodeID node, RunData& run) : node_(node), run_(run)
+    {
+    }
+
+    FunctionGraphDescription functionGraphDescription() const override
+    {
+        return {
+            .name           = "capture_tokenize_outputs",
+            .inputTypeMasks = { TypeMask::Any },
+            .customNodes    = { node_ },
+        };
+    }
+
+    void graph(GraphState& state) const override
+    {
+        auto outputs = state.edges()[0].runNode(state.customNodes()[0]);
+        ASSERT_EQ(outputs.size(), 2u);
+        run_.alphabet   = copyBytes(outputs[0].getInput());
+        run_.indices    = copyBytes(outputs[1].getInput());
+        run_.indexWidth = outputs[1].getInput().eltWidth();
+        for (auto& output : outputs) {
+            output.setDestination(graphs::Store{}());
+        }
+    }
+
+   private:
+    NodeID node_;
+    RunData& run_;
+};
+
+enum class TokenizeMode { Numeric, SortedNumeric, Fixed };
+
+void appendCpuEncodedRun(
+        std::vector<RunData>& runs,
+        const Input& input,
+        TokenizeMode mode)
+{
+    const bool fixed = mode == TokenizeMode::Fixed;
+    RunData run{
+        .transform = static_cast<ZL_IDType>(
+                fixed ? ZL_StandardTransformID_tokenize_fixed
+                      : ZL_StandardTransformID_tokenize_numeric),
+        .eltWidth = input.eltWidth(),
+        .original = copyBytes(input),
+    };
+    Compressor compressor;
+    const NodeID node = fixed
+            ? nodes::TokenizeStruct::node
+            : nodes::TokenizeNumeric{ mode == TokenizeMode::SortedNumeric }
+                      .parameterize(compressor);
+    const auto graph  = compressor.registerFunctionGraph(
+            std::make_shared<CaptureTokenizeOutputs>(node, run));
+    (void)testkit::makeFrameWithGraph(compressor, graph, input);
+    ASSERT_NE(run.indexWidth, 0u) << "CPU tokenize did not produce indices";
+    runs.push_back(std::move(run));
+}
+
+template <typename Value>
+void appendCpuEncodedRuns(std::vector<RunData>& runs)
+{
+    for (auto mode : { TokenizeMode::Numeric,
+                       TokenizeMode::SortedNumeric,
+                       TokenizeMode::Fixed }) {
+        const size_t firstRun = runs.size();
+        const auto append     = [&](size_t count, size_t distinct) {
+            SCOPED_TRACE(
+                    testing::Message()
+                    << "mode=" << static_cast<int>(mode)
+                    << " value bytes=" << sizeof(Value) << " values=" << count
+                    << " distinct=" << distinct);
+            std::vector<Value> values(count);
+            for (size_t i = 0; i < count; ++i) {
+                // Permute the low bits to get distinct values without
+                // presenting the same order as the sorted dictionary.
+                values[i] = static_cast<Value>(
+                        (distinct - 1 - i % distinct)
+                        * uint64_t{ 0x9e3779b97f4a7c15 });
+            }
+            const auto input = mode == TokenizeMode::Fixed
+                        ? Input::refStruct(values.data(), values.size())
+                        : Input::refNumeric(values.data(), values.size());
+            appendCpuEncodedRun(runs, input, mode);
+        };
+
+        // Short runs, packet/warp tails, and a long run with a small table.
+        for (size_t count : { 0,
+                              1,
+                              7,
+                              8,
+                              9,
+                              15,
+                              16,
+                              17,
+                              255,
+                              256,
+                              257,
+                              511,
+                              512,
+                              513,
+                              8193 }) {
+            ASSERT_NO_FATAL_FAILURE(
+                    append(count, std::min(count, size_t{ 64 })));
+        }
+        // Let the encoder choose the index width at both cardinality
+        // transitions. Narrow values cannot have as many distinct symbols.
+        for (size_t distinct : { 256, 257, 65536, 65537 }) {
+            if (distinct - 1 <= std::numeric_limits<Value>::max()) {
+                ASSERT_NO_FATAL_FAILURE(append(distinct + 17, distinct));
+            }
+        }
+        if constexpr (sizeof(Value) == 4 || sizeof(Value) == 8) {
+            constexpr size_t kCachedEntries = 544 / sizeof(Value);
+            ASSERT_NO_FATAL_FAILURE(append(513, kCachedEntries));
+            ASSERT_NO_FATAL_FAILURE(append(513, kCachedEntries + 1));
+        }
+        // Require decoder coverage across the batch without prescribing how
+        // the encoder represents any individual fixture.
+        for (size_t width : { 1, 2, 4 }) {
+            if (width > sizeof(Value)) {
+                continue;
+            }
+            EXPECT_TRUE(
+                    std::any_of(
+                            runs.cbegin() + firstRun,
+                            runs.cend(),
+                            [width](const auto& run) {
+                                return run.indexWidth == width
+                                        && !run.indices.empty();
+                            }))
+                    << "No run with " << width
+                    << "-byte indices for mode=" << static_cast<int>(mode)
+                    << " and " << sizeof(Value) << "-byte values";
+        }
+    }
+}
+
+void expectCpuEncodedRoundTrip(bool unaligned)
+{
+    std::vector<RunData> runs;
+    // Every value differs from its neighbor. This catches a one-entry
+    // lookup error even if the incorrect lookup stays inside the table.
+    std::array<uint32_t, 37> alternating{};
+    for (size_t i = 0; i < alternating.size(); ++i) {
+        alternating[i] = i % 2 == 0 ? 0x10203040u : 0x50607080u;
+    }
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRun(
+            runs,
+            Input::refNumeric(alternating.data(), alternating.size()),
+            TokenizeMode::Numeric));
+
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRuns<uint8_t>(runs));
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRuns<uint16_t>(runs));
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRuns<uint32_t>(runs));
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRuns<uint64_t>(runs));
+
+    // Numeric tokenize preserves raw FP32 bit patterns, including signed
+    // zero and NaN payloads.
+    const uint32_t bits[]{ 0, 0x80000000, 0x7fc12345, 0x7f800000, 0xff800000 };
+    ASSERT_NO_FATAL_FAILURE(appendCpuEncodedRun(
+            runs,
+            Input::refNumeric(bits, std::size(bits)),
+            TokenizeMode::Numeric));
+
+    expectBatchDecodes(runs, unaligned);
+}
+
+TEST(DecodeTokenizeCudaTest, RoundTripsCpuEncodedDataWithAlignedBuffers)
+{
+    expectCpuEncodedRoundTrip(false);
+}
+
+TEST(DecodeTokenizeCudaTest, RoundTripsCpuEncodedDataWithMisalignedBuffers)
+{
+    expectCpuEncodedRoundTrip(true);
+}
+
+} // namespace
+} // namespace openzl::gpu

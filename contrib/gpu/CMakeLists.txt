@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 # openzl_gpu plans and runs decodes against the Device interface and needs no
 # GPU toolkit. Each runtime backend is an optional library on top of it.
@@ -63,6 +64,11 @@ if (OPENZL_GPU_CUDA)
         src/codecs/float_deconstruct/bench/bench_decode_bf16.cu
     )
     target_link_libraries(bench_decode_bf16 PRIVATE openzl_gpu_cuda)
+
+    add_executable(bench_decode_tokenize
+        src/codecs/tokenize/bench/bench_decode_tokenize.cu
+    )
+    target_link_libraries(bench_decode_tokenize PRIVATE openzl_gpu_cuda)
 endif()
 
 # The Nimble frame benchmark makes its frames with testkit, which links the
