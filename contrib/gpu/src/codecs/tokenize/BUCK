@@ -20,16 +20,23 @@ oncall("data_compression")
 cpp_library(
     # @autodeps-skip
     name = "plan_tokenize_output",
+    srcs = ["plan_tokenize_output.cpp"],
     headers = relative_headers(["plan_tokenize_output.hpp"]),
     header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
     exported_deps = ["../../common:codec_decode_planning"],
 )
 
 cpp_library(
     # @autodeps-skip
     name = "decode_tokenize_binding",
+    srcs = ["decode_tokenize_binding.cpp"],
     headers = relative_headers(["decode_tokenize_binding.hpp"]),
     header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":plan_tokenize_output",
+    ],
     exported_deps = ["../../common:codec_decode_execution"],
 )
 
@@ -40,6 +47,7 @@ cpp_library(
     headers = relative_headers(["decode_tokenize.cuh"]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = ["../../common:cuda_error"],
     exported_deps = [
         "../../common:cuda_launch",
         ":decode_tokenize_binding",
@@ -53,8 +61,14 @@ cpp_library(
     srcs = ["decode_tokenize_cuda.cpp"],
     headers = relative_headers(["decode_tokenize_cuda.hpp"]),
     header_namespace = "",
-    deps = ["../../../../..:zstronglib"],
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_error",
+        ":decode_tokenize",
+        ":decode_tokenize_binding",
+    ],
     exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(

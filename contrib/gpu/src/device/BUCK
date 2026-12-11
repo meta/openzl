@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
@@ -69,6 +70,7 @@ cpp_library(
         "../../../..:zstronglib",
         "../checksum:cuda_checksum",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
+        "../codecs/tokenize:decode_tokenize_cuda",
         "../codecs/zigzag:decode_zigzag_cuda",
         "../codecs/zstd:decode_zstd_cuda",
         "../common:cuda_launch",
