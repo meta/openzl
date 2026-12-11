@@ -94,6 +94,30 @@ describe('measureOpenZL', () => {
     expect(readFileSync(inputs, 'utf8').trim().split('\n')).toEqual(Array(5).fill(inputPath));
   });
 
+  it.each([
+    [undefined, '30'],
+    [0, '30'],
+    [5, '5'],
+  ])('uses the training budget (%s becomes %s) without limiting the benchmark', async (maxTimeSecs, seconds) => {
+    const inputPath = inputFile();
+    const argsPath = join(dirname(inputPath), 'args.jsonl');
+    process.env.FAKE_ZLI_ARGS = argsPath;
+    const training = maxTimeSecs === undefined ? TRAINED : {...TRAINED, maxTimeSecs};
+
+    await collect(measureOpenZL(fakeZli(), inputPath, openZLJob(training)));
+
+    const calls = readFileSync(argsPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+    expect(calls.map(([command]) => command)).toEqual(['train', 'benchmark']);
+    const [trainArgs, benchmarkArgs] = calls;
+    const flag = '--max-time-secs';
+    expect(trainArgs.filter((arg) => arg === flag)).toHaveLength(1);
+    expect(trainArgs[trainArgs.indexOf(flag) + 1]).toBe(seconds);
+    expect(benchmarkArgs).not.toContain(flag);
+  });
+
   it('reports why zli failed even when its scratch directory cannot be removed', async () => {
     // As on Windows, where a zli that was just killed can still hold a file open.
     const rm = vi.spyOn(fsPromises, 'rm').mockRejectedValue(new Error('EBUSY: resource busy or locked'));
@@ -117,6 +141,7 @@ describe('measureOpenZL', () => {
       [1, 2, 3, 11].map((compressedSize, index) => ({
         candidate: {index: index + 1, total: 4},
         measurement: {...MEASUREMENT, compressedSize},
+        serializedCompressor: new TextEncoder().encode(String(compressedSize)),
       })),
     );
   });
