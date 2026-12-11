@@ -7,6 +7,7 @@ load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
 load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
 load("../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
@@ -53,20 +54,24 @@ cpp_library(
     # @autodeps-skip
     name = "cuda_device",
     srcs = [
+        "cuda_decode_status.cu",
         "cuda_device.cpp",
         "cuda_kernel_table.cpp",
     ],
     headers = relative_headers([
+        "cuda_decode_status.hpp",
         "cuda_kernel_table.hpp",
         "cuda_device.hpp",
     ]),
     header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
     deps = [
         "../../../..:zstronglib",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
+        "../common:cuda_launch",
     ],
     exported_deps = [":device"],
-    external_deps = [("cuda", None, "cuda-lazy")],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
