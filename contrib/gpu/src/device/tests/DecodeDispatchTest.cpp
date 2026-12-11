@@ -42,6 +42,13 @@ std::vector<Launched>& launched()
     return calls;
 }
 
+/// A failure word in host memory, for kernels that never set it.
+uint64_t* failureWord()
+{
+    static uint64_t word = 0;
+    return &word;
+}
+
 ZL_Report record(
         const char* kernel,
         poly::span<const std::byte> descriptors_h,
@@ -74,6 +81,7 @@ ZL_Report launchAsFast(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t*,
         void* stream)
 {
     return record("fast", descriptors_h, scratch_d, scratchBytes, stream);
@@ -84,20 +92,31 @@ ZL_Report launchAsFallback(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t*,
         void* stream)
 {
     return record("fallback", descriptors_h, scratch_d, scratchBytes, stream);
 }
 
-ZL_Report
-fail(const BatchChoices&, poly::span<const std::byte>, void*, size_t, void*)
+ZL_Report fail(
+        const BatchChoices&,
+        poly::span<const std::byte>,
+        void*,
+        size_t,
+        uint64_t*,
+        void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(transform_executionFailure, "injected failure");
 }
 
-ZL_Report
-limit(const BatchChoices&, poly::span<const std::byte>, void*, size_t, void*)
+ZL_Report limit(
+        const BatchChoices&,
+        poly::span<const std::byte>,
+        void*,
+        size_t,
+        uint64_t*,
+        void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(temporaryLibraryLimitation, "injected limitation");
@@ -260,6 +279,7 @@ TEST_F(DecodeDispatchTest, PassesTheDescriptorsScratchAndStreamToTheKernel)
             descriptorsOf(runIds),
             &marker[0],
             64,
+            failureWord(),
             &marker[1]);
 
     ASSERT_FALSE(ZL_isError(result));
@@ -280,6 +300,7 @@ TEST_F(DecodeDispatchTest, ForwardsAKernelError)
             descriptorsOf(runIds),
             nullptr,
             0,
+            failureWord(),
             nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
@@ -298,6 +319,7 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
             descriptorsOf(runIds),
             nullptr,
             0,
+            failureWord(),
             nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
@@ -306,8 +328,8 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
 TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
 {
     // This fails if an empty batch reaches a kernel.
-    ZL_Report const result =
-            launchBatchWith(kFast, BatchChoices{}, {}, nullptr, 0, nullptr);
+    ZL_Report const result = launchBatchWith(
+            kFast, BatchChoices{}, {}, nullptr, 0, failureWord(), nullptr);
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_TRUE(launched().empty());
