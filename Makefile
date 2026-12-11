@@ -127,7 +127,7 @@ python-bindings:
 
 .PHONY: test-cli
 test-cli: zli
-	cd cli/tests && python3 cli_integration_tests.py ../../zli
+	cd cli/tests && python3 cli_integration_tests.py "$(strip $(EXEC_PREFIX) ../../zli)"
 
 .PHONY: test-train
 test-train: zli

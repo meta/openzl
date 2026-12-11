@@ -3,6 +3,7 @@
 import csv
 import ntpath
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -153,7 +154,7 @@ class BenchmarkOutputCsvTest(unittest.TestCase):
         csv_path = os.path.join(self.tmpdir, "benchmark.csv")
         subprocess.run(
             [
-                command_utils.CLI_CPP,
+                *shlex.split(command_utils.CLI_CPP),
                 "benchmark",
                 input_path,
                 "--profile",
