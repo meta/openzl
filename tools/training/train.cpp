@@ -1,8 +1,12 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <chrono>
+#include <string>
 #include <vector>
 
+#include "openzl/cpp/codecs/SegmentSerial.hpp"
+#include "openzl/zl_reflection.h"
+#include "openzl/zl_version.h"
 #include "tools/logger/Logger.h"
 #if defined(OPENZL_HAS_ML_SELECTOR_TRAINER)
 #    include "tools/ml_selector/ml_selector_trainer.h"
@@ -19,6 +23,52 @@ using namespace openzl::training::graph_mutation;
 using namespace openzl::tools::logger;
 
 namespace openzl::training {
+
+namespace {
+
+/// @returns true iff @p graph can compress any chunk of its input, unlike e.g.
+/// parsers, which need whole records.
+bool supportsChunking(const Compressor& compressor, GraphID graph)
+{
+    const auto name = getGraphBasePrefix(
+            ZL_Compressor_Graph_getName(compressor.get(), graph));
+    return name == LZ_GRAPH_NAME;
+}
+
+/// Applies `TrainParams::chunkSize` to @p compressor.
+void applyChunkSize(Compressor& compressor, int formatVersion, size_t chunkSize)
+{
+    if (chunkSize == 0) {
+        // The segmenter would silently use its default instead.
+        throw Exception("Chunk size must not be 0");
+    }
+    if (formatVersion < ZL_CHUNK_VERSION_MIN) {
+        throw FormatVersionUnsupportedError(
+                "Chunking requires format version >= "
+                + std::to_string(ZL_CHUNK_VERSION_MIN) + "; target version "
+                + std::to_string(formatVersion) + " is unsupported");
+    }
+
+    GraphID successor;
+    if (!ZL_Compressor_getStartingGraphID(compressor.get(), &successor)) {
+        throw Exception("Chunking requires a starting graph");
+    }
+    if (successor == ZL_GRAPH_LZ) {
+        // Only parameterized graphs can be tuned.
+        successor =
+                compressor.parameterizeGraph(ZL_GRAPH_LZ, GraphParameters{});
+    }
+    if (!supportsChunking(compressor, successor)) {
+        throw Exception(
+                std::string("Starting graph ")
+                + ZL_Compressor_Graph_getName(compressor.get(), successor)
+                + " does not support chunking");
+    }
+    compressor.selectStartingGraph(
+            graphs::SegmentSerial{ successor, chunkSize }(compressor));
+}
+
+} // namespace
 
 std::vector<TrainedCandidate> train(
         const std::vector<MultiInput>& inputs,
@@ -43,6 +93,10 @@ std::vector<TrainedCandidate> train(
                 "ML selector training is not available in this build.");
     }
 #endif
+
+    if (trainParams.chunkSize.has_value()) {
+        applyChunkSize(compressor, formatVersion, *trainParams.chunkSize);
+    }
 
     // Try compressing with the base graph to train. This is not exhaustive
     // because function graphs may select different nodes for other inputs.
