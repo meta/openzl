@@ -55,7 +55,8 @@ ZL_Report planConversionOutputs(
 
     // Decoder transforms reverse their encoder-side type conversion. Cases
     // that preserve byte order can alias the complete input stream.
-    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, invalidTransform);
+    // The registry calls this planner only for its own transforms.
+    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, logicError);
     switch (codec.transform.trid) {
         case ZL_StandardTransformID_convert_serial_to_struct:
             ZL_ERR_IF_NE(input.shape.type, ZL_Type_struct, corruption);
@@ -131,7 +132,7 @@ ZL_Report planConversionOutputs(
             break;
         }
         default:
-            ZL_ERR(invalidTransform);
+            ZL_ERR(logicError);
     }
 
     // Fixed-width conversions preserve total data bytes even when their

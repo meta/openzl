@@ -1,10 +1,10 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -17,10 +17,12 @@
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/opaque.h"
 #include "openzl/common/operation_context.h"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/shared/overflow.h"
@@ -36,6 +38,141 @@ namespace {
 // not throw.
 using FrameInfoPtr =
         std::unique_ptr<ZL_FrameInfo, decltype(&ZL_FrameInfo_free)>;
+
+/**
+ * Checks the device status buffers of a call of @p numFrames frames. Kernels
+ * set them with atomics, and the low 32 bits of the word hold a frame index.
+ */
+ZL_Report checkFailureOutputs(const FailureOutputs& failure, size_t numFrames)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            !hasValidFailureOutputs(failure),
+            parameter_invalid,
+            "The failure word or the frame status array is null or "
+            "unaligned");
+    ZL_ERR_IF_GT(
+            numFrames,
+            UINT32_MAX,
+            parameter_invalid,
+            "A call takes at most UINT32_MAX frames");
+    return ZL_returnSuccess();
+}
+
+FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
+{
+    return { .word_d          = status.failure_d,
+             .frameStatuses_d = status.frameStatuses_d };
+}
+
+/**
+ * The codes of a broken frame: the CPU decoder rejects the frame too, with the
+ * same buffer. Core's parser of the frame header, the chunk list, and the
+ * decode graph returns them for bytes that no valid frame holds, and so do
+ * the checks of the GPU planners that repeat a check of core's decoders, such
+ * as equal element counts or stream sizes that fit their frame. Every other
+ * code means that only the GPU path cannot decode the frame, so the CPU must
+ * decode it. When in doubt, a code does not belong here: a frame that the
+ * CPU can decode must never be reported as broken. @c graph_invalid is not
+ * here: core also returns it for a custom transform that the GPU decoder's
+ * core contexts do not register, and a CPU decoder with that transform
+ * decodes the frame. Parsing and preparation report any other
+ * @c graph_invalid as @c corruption (see graphInvalidError()), and give a code
+ * of this list to the other rejections of core's parsers that no decoder
+ * setting can change (see coreFrameHeaderError() and coreChunkHeaderError()).
+ * So the code alone gives the kind of a frame.
+ */
+constexpr uint32_t kBrokenFrameCodes[] = {
+    ZL_ErrorCode_srcSize_tooSmall,         ZL_ErrorCode_srcSize_tooLarge,
+    ZL_ErrorCode_header_unknown,           ZL_ErrorCode_corruption,
+    ZL_ErrorCode_nodeRegen_countIncorrect, ZL_ErrorCode_internalBuffer_tooSmall,
+};
+
+/**
+ * The status of a frame that planning rejects with @p report. GPU planning
+ * itself never returns @c GENERIC. Core's decoding helpers return it only for
+ * bytes that no valid frame holds, such as a varint that runs past its end,
+ * a bit width above 32, or an output count of 0, and the CPU decoder runs the
+ * same helpers on the same bytes. So such a frame is corrupt.
+ */
+uint32_t frameStatusOf(ZL_Report report)
+{
+    const ZL_ErrorCode code = ZL_errorCode(report);
+    return code == ZL_ErrorCode_GENERIC ? ZL_ErrorCode_corruption : code;
+}
+
+} // namespace
+
+bool isBrokenFrameCode(uint32_t code)
+{
+    // A hand-built status can be any value, so it is not converted to the
+    // enum.
+    return std::find(
+                   std::begin(kBrokenFrameCodes),
+                   std::end(kBrokenFrameCodes),
+                   code)
+            != std::end(kBrokenFrameCodes);
+}
+
+namespace {
+
+/**
+ * The failure word value of the first broken frame that planning rejected,
+ * in frame order, or 0 if there is none. The value has the layout of
+ * @c ZL_GPU_DecodeStatus::failure_d. An empty @p frameStatuses_h means that
+ * every frame planned.
+ */
+uint64_t planningFailureOf(poly::span<const uint32_t> frameStatuses_h)
+{
+    for (size_t f = 0; f < frameStatuses_h.size(); ++f) {
+        if (isBrokenFrameCode(frameStatuses_h[f])) {
+            return (uint64_t{ frameStatuses_h[f] } << 32) | f;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Writes to the caller's host array, if there is one, the code of each frame
+ * that the CPU must decode, and 0 for every other frame. An empty
+ * @p frameStatuses_h means that every frame planned.
+ */
+void writeCpuFallback(
+        const ZL_GPU_DecodeStatus& status,
+        poly::span<const uint32_t> frameStatuses_h,
+        size_t numFrames)
+{
+    ZL_ASSERT(frameStatuses_h.empty() || frameStatuses_h.size() == numFrames);
+    if (status.cpuFallback_h == nullptr) {
+        return;
+    }
+    for (size_t f = 0; f < numFrames; ++f) {
+        const uint32_t code = frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        status.cpuFallback_h[f] = isBrokenFrameCode(code) ? 0 : code;
+    }
+}
+
+/**
+ * Whether @p code is the code of an error of the frame or frames that caused
+ * it, which the call rejects, and not of an error of the whole call. Bad
+ * arguments, a buffer that is too small, a failed allocation, and a bug fail
+ * the call.
+ */
+bool isFrameErrorCode(uint32_t code)
+{
+    // A hand-built status can be any value, and a value outside the enum's
+    // range cannot be converted to ZL_ErrorCode, so the codes convert instead.
+    return code != ZL_ErrorCode_no_error && code != ZL_ErrorCode_allocation
+            && code != ZL_ErrorCode_logicError
+            && code != ZL_ErrorCode_parameter_invalid
+            && code != ZL_ErrorCode_dstCapacity_tooSmall;
+}
+
+/// Whether @p report is an error that @c isFrameErrorCode accepts.
+bool isFrameError(ZL_Report report)
+{
+    return isFrameErrorCode(ZL_errorCode(report));
+}
 
 } // namespace
 
@@ -82,8 +219,12 @@ class FrameReader {
     /**
      * Reads the bytes at @p offset of frame @p frameIdx into @p dst_h.
      *
-     * @returns Success, or @c corruption if no single host range of the frame
-     * holds the bytes.
+     * @returns Success, @c corruption if the frame ends before the bytes, or
+     * @c parameter_invalid if the bytes are inside the frame but no single
+     * host range of the frame holds them. A corrupt frame can name bytes past
+     * its end. Bytes inside the frame that no host range holds are a mistake
+     * of the caller that built the batch, and the CPU can still decode the
+     * frame.
      */
     ZL_Report read(poly::span<std::byte> dst_h, size_t frameIdx, size_t offset)
             const
@@ -94,10 +235,18 @@ class FrameReader {
         }
         const poly::span<const std::byte> src_h =
                 find(frameIdx, offset, dst_h.size());
-        ZL_ERR_IF(
-                src_h.empty(),
-                corruption,
-                "No host range of the frame holds bytes that planning reads");
+        if (src_h.empty()) {
+            const size_t frameSize = frameIdx < frames_.frames.size()
+                    ? frames_.frames[frameIdx].frameSize
+                    : 0;
+            ZL_ERR_IF(
+                    offset > frameSize || dst_h.size() > frameSize - offset,
+                    corruption,
+                    "The frame ends before bytes that planning reads");
+            ZL_ERR(parameter_invalid,
+                   "No host range of the frame holds bytes that planning "
+                   "reads");
+        }
         std::memcpy(dst_h.data(), src_h.data(), dst_h.size());
         return ZL_returnSuccess();
     }
@@ -107,14 +256,87 @@ class FrameReader {
 };
 
 /**
- * Checks that each frame has host ranges, that they have addresses, are sorted
- * and disjoint, and are inside the frame, and that every header and chunk is
- * inside its frame.
+ * The error for @p report, the result of core's parser of a frame header.
+ * Core's CPU decoder runs the same parser, and no decoder setting changes its
+ * limits: they depend only on the format version (`limits.c`). So a frame
+ * that the parser rejects is broken, and its code must be on the broken list:
+ * - `temporaryLibraryLimitation` (an output of unknown size) and
+ *   `outputs_tooNumerous` (more outputs than the format version allows) become
+ *   `corruption`.
+ * - `formatVersion_unsupported` (a magic number of no version that core
+ *   supports) becomes `header_unknown`. The GPU decoder's own minimum version
+ *   is a different check, which leaves the frame to the CPU.
+ * Other results pass through.
+ */
+ZL_Report coreFrameHeaderError(ZL_Report report)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (!ZL_isError(report)) {
+        return report;
+    }
+    const ZL_ErrorCode code = ZL_errorCode(report);
+    ZL_ERR_IF(
+            code == ZL_ErrorCode_temporaryLibraryLimitation
+                    || code == ZL_ErrorCode_outputs_tooNumerous,
+            corruption,
+            "Core's frame-header parser rejects the frame: %s",
+            ZL_ErrorCode_toString(code));
+    ZL_ERR_IF_EQ(
+            code,
+            ZL_ErrorCode_formatVersion_unsupported,
+            header_unknown,
+            "The magic number names no format version that core supports");
+    return report;
+}
+
+/**
+ * The error for a chunk header that core's parser rejects with @p code, if the
+ * code is @c temporaryLibraryLimitation (more nodes or streams than the format
+ * version allows), @c formatVersion_unsupported (a standard transform or a
+ * stream count that the frame's format version does not allow), or
+ * @c invalidTransform (a standard transform ID that this build of core does
+ * not have). These rules depend only on the frame's bytes and the build of
+ * core, and the CPU decoder parses every chunk header with the same parser,
+ * so the frame is broken (@c corruption). @returns success for every other
+ * code.
+ */
+ZL_Report coreChunkHeaderError(ZL_ErrorCode code)
+{
+    // No context is in scope: the caller keeps the error of core's parser.
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            code == ZL_ErrorCode_temporaryLibraryLimitation
+                    || code == ZL_ErrorCode_formatVersion_unsupported
+                    || code == ZL_ErrorCode_invalidTransform,
+            corruption,
+            "Core's chunk-header parser rejects a limit of the format "
+            "version or of this build of core: %s",
+            ZL_ErrorCode_toString(code));
+    return ZL_returnSuccess();
+}
+
+/**
+ * Checks that a rejected frame has no header, no host ranges, and the code of
+ * a frame error, not of a call error, that each other frame has host ranges,
+ * that they have addresses, are sorted and disjoint, and are inside the frame,
+ * and that every header and chunk is inside its frame and no chunk names a
+ * rejected frame.
  */
 ZL_Report checkBatch(const ParsedFrames& frames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     for (const ParsedFrame& frame : frames.frames) {
+        if (frame.status != 0) {
+            ZL_ERR_IF(
+                    frame.frameHeaderSize != 0 || !frame.ranges_h.empty(),
+                    parameter_invalid,
+                    "A rejected frame has no header and no host ranges");
+            ZL_ERR_IF(
+                    !isFrameErrorCode(frame.status),
+                    parameter_invalid,
+                    "A rejected frame has the code of a call error");
+            continue;
+        }
         ZL_ERR_IF(
                 frame.frameHeaderSize == 0
                         || frame.frameHeaderSize > frame.frameSize,
@@ -141,6 +363,11 @@ ZL_Report checkBatch(const ParsedFrames& frames)
     }
     for (const GPUChunk& chunk : frames.chunks) {
         ZL_ERR_IF_GE(chunk.frameIdx, frames.frames.size(), parameter_invalid);
+        ZL_ERR_IF_NE(
+                frames.frames[chunk.frameIdx].status,
+                0,
+                parameter_invalid,
+                "A chunk names a rejected frame");
         const size_t frameSize = frames.frames[chunk.frameIdx].frameSize;
         ZL_ERR_IF(
                 chunk.chunkHeaderSize == 0
@@ -227,18 +454,33 @@ Result<StagedHeaders> readHeaders(
 }
 
 Result<std::vector<FrameInfoPtr>> readFrameInfos(
-        const StagedHeaders& stagedHeaders)
+        const StagedHeaders& stagedHeaders,
+        bool headersDecoded)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<FrameInfoPtr> frameInfos;
     frameInfos.reserve(stagedHeaders.frameHeaders_h.size());
     for (poly::span<const std::byte> frameHeader_h :
          stagedHeaders.frameHeaders_h) {
+        // A frame that parsing rejected has no header and no chunks.
+        if (frameHeader_h.empty()) {
+            frameInfos.emplace_back(nullptr, ZL_FrameInfo_free);
+            continue;
+        }
         FrameInfoPtr frameInfo{
             ZL_FrameInfo_create(frameHeader_h.data(), frameHeader_h.size()),
             ZL_FrameInfo_free,
         };
-        ZL_ERR_IF_NULL(frameInfo.get(), corruption);
+        // Core returns null both for a failed allocation and for a header that
+        // it rejects. A header that parseFrames decoded is not rejected, and
+        // for another header ZL_getHeaderSize gives the rejection's code.
+        if (frameInfo == nullptr) {
+            if (!headersDecoded) {
+                ZL_ERR_IF_ERR(coreFrameHeaderError(ZL_getHeaderSize(
+                        frameHeader_h.data(), frameHeader_h.size())));
+            }
+            ZL_ERR(allocation);
+        }
         frameInfos.push_back(std::move(frameInfo));
     }
     return frameInfos;
@@ -295,6 +537,28 @@ ZL_Report readPlanningBytes(
 }
 
 /**
+ * The error for core's @c graph_invalid from the chunk that @p dctx last
+ * prepared. Core returns that code for a custom transform that @p dctx does
+ * not register, and also for a malformed graph of standard transforms. Only
+ * the first can decode on a CPU that registers the transform, so the error is
+ * @c temporaryLibraryLimitation if the graph names a custom transform, and
+ * @c corruption otherwise. A graph with a custom transform that is also
+ * malformed goes to the CPU as well, which rejects it.
+ */
+ZL_Report graphInvalidError(ZL_DCtx* dctx)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(dctx);
+    const DFH_Struct* const header = DCtx_getFrameHeader(dctx);
+    for (size_t i = 0; i < VECTOR_SIZE(header->nodes); ++i) {
+        ZL_ERR_IF(
+                VECTOR_AT(header->nodes, i).trpid.trt == trt_custom,
+                temporaryLibraryLimitation,
+                "The GPU decoder has no custom transforms");
+    }
+    ZL_ERR(corruption, "The decode graph of this chunk is malformed");
+}
+
+/**
  * Prepares @p prepared, whose context comes from the pool, for planning. It
  * reads @p frameInfo and writes only @p prepared, so the chunks of a batch can
  * be prepared at the same time.
@@ -318,13 +582,20 @@ ZL_Report prepareChunk(
             chunk_h.empty(),
             parameter_invalid,
             "Planning needs each chunk in one host range");
-    prepared.chunkStart = chunk_h.data();
-    ZL_ERR_IF_ERR(DCTX_prepareFrameChunkFromHeader(
+    prepared.chunkStart        = chunk_h.data();
+    const ZL_Report fromHeader = DCTX_prepareFrameChunkFromHeader(
             dctx,
             chunkHeader_h.data(),
             chunkHeader_h.size(),
             prepared.chunkStart,
-            chunk.chunkSize));
+            chunk.chunkSize);
+    if (ZL_isError(fromHeader)) {
+        if (ZL_errorCode(fromHeader) == ZL_ErrorCode_graph_invalid) {
+            ZL_ERR_IF_ERR(graphInvalidError(dctx));
+        }
+        ZL_ERR_IF_ERR(coreChunkHeaderError(ZL_errorCode(fromHeader)));
+        ZL_ERR_IF_ERR(fromHeader);
+    }
 
     const DFH_Struct* const frameHeader = DCtx_getFrameHeader(dctx);
     ZL_ERR_IF_NULL(frameHeader, logicError);
@@ -363,7 +634,7 @@ ZL_Report prepareTask(
         return stagedHeaders.report();
     }
     Result<std::vector<FrameInfoPtr>> const frameInfos =
-            readFrameInfos(stagedHeaders.value());
+            readFrameInfos(stagedHeaders.value(), frames.headersDecoded);
     if (frameInfos.isError()) {
         return frameInfos.report();
     }
@@ -380,8 +651,55 @@ ZL_Report prepareTask(
 }
 
 /**
- * Prepares the chunks of each of @p tasks, then calls @p planTask with the
- * task index and its chunks in the same executor task.
+ * One chunk to prepare for each entry of @c frames.chunks, each with a
+ * context from @p pool. The pool is not thread-safe, so the calling thread
+ * takes every context.
+ */
+std::vector<PreparedGPUChunk> takeChunks(
+        const ParsedFrames& frames,
+        DCtxPool& pool)
+{
+    std::vector<PreparedGPUChunk> chunks;
+    chunks.reserve(frames.chunks.size());
+    for (const GPUChunk& chunk : frames.chunks) {
+        chunks.push_back({ .chunk = chunk, .dctx = pool.take() });
+    }
+    return chunks;
+}
+
+/**
+ * Prepares the chunks of each of @p tasks in @p chunks, which @c takeChunks
+ * gives, then calls @p planTask with the task index and its chunks in the
+ * same executor task.
+ *
+ * @returns The result of each task, in task order.
+ */
+template <typename PlanTask>
+std::vector<ZL_Report> prepareTasks(
+        const FrameReader& reader,
+        const ParsedFrames& frames,
+        poly::span<const PlanningTask> tasks,
+        poly::span<PreparedGPUChunk> chunks,
+        const Executor& executor,
+        const PlanTask& planTask)
+{
+    std::vector<ZL_Report> reports(tasks.size(), ZL_returnSuccess());
+    auto run = [&](size_t t) {
+        ZL_ASSERT_LT(t, tasks.size());
+        const poly::span<PreparedGPUChunk> taskChunks =
+                chunks.subspan(tasks[t].firstChunk, tasks[t].numChunks);
+        reports[t] = prepareTask(reader, frames, tasks[t], taskChunks);
+        if (!ZL_isError(reports[t])) {
+            reports[t] = planTask(t, taskChunks);
+        }
+    };
+    executor.parallelFor(tasks.size(), run);
+    return reports;
+}
+
+/**
+ * Prepares the chunks of each of @p tasks, as @c prepareTasks does, with
+ * contexts from @p pool.
  *
  * @returns One prepared chunk per entry of @c frames.chunks, or the error of
  * the first task that fails, after the contexts go back to @p pool.
@@ -396,46 +714,11 @@ Result<std::vector<PreparedGPUChunk>> prepareInTasks(
         const PlanTask& planTask)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    // The pool is not thread-safe, so the calling thread takes every context.
-    std::vector<PreparedGPUChunk> chunks;
-    chunks.reserve(frames.chunks.size());
-    for (const GPUChunk& chunk : frames.chunks) {
-        chunks.push_back({ .chunk = chunk, .dctx = pool.take() });
-    }
-    std::vector<ZL_Report> reports(tasks.size(), ZL_returnSuccess());
-    std::atomic<size_t> firstFailure{ tasks.size() };
-    auto recordFailure = [&](size_t t) {
-        size_t cur = firstFailure.load(std::memory_order_relaxed);
-        while (t < cur
-               && !firstFailure.compare_exchange_weak(
-                       cur, t, std::memory_order_relaxed)) {
-        }
-    };
-    auto run = [&](size_t t) {
-        if (t >= firstFailure.load(std::memory_order_relaxed)) {
-            return;
-        }
-        const poly::span<PreparedGPUChunk> taskChunks =
-                poly::span<PreparedGPUChunk>{ chunks }.subspan(
-                        tasks[t].firstChunk, tasks[t].numChunks);
-        reports[t] = prepareTask(reader, frames, tasks[t], taskChunks);
-        if (ZL_isError(reports[t])) {
-            recordFailure(t);
-            return;
-        }
-        if (t >= firstFailure.load(std::memory_order_relaxed)) {
-            return;
-        }
-        reports[t] = planTask(t, taskChunks);
-        if (ZL_isError(reports[t])) {
-            recordFailure(t);
-        }
-    };
-    executor.parallelFor(tasks.size(), run);
+    std::vector<PreparedGPUChunk> chunks = takeChunks(frames, pool);
+    const std::vector<ZL_Report> reports =
+            prepareTasks(reader, frames, tasks, chunks, executor, planTask);
     for (const ZL_Report report : reports) {
         if (ZL_isError(report)) {
-            // temporaryLibraryLimitation is routine: the caller decodes on the
-            // CPU, and the next call reuses the contexts.
             pool.giveBack(chunks);
             ZL_ERR_IF_ERR(report);
         }
@@ -588,20 +871,52 @@ namespace {
 
 /**
  * The plan for decompressing one @c ParsedFrames: one decode for each planning
- * task. It holds no device address. Each decode points into the staged
- * transform headers of its task's chunks in @c chunks, which a move keeps.
+ * task that plans. It holds no device address. Each decode points into the
+ * staged transform headers of its task's chunks in @c chunks, which a move
+ * keeps.
  */
 struct DecompressPlan {
     std::vector<PreparedGPUChunk> chunks;
     std::vector<PlanningTask> tasks;
-    /// The decode of each task, in task order.
+    /// One planned decode per planning task, in task order. Batch scratch is
+    /// stored separately in @c merged rather than inside each decode's layout.
     std::vector<PlannedDecode> decodes;
+    /// Merged kernel batches across @c decodes, one per (wave, kernel).
+    MergedBatches merged;
+    /// Empty when every frame plans. Otherwise one error code per input frame.
+    std::vector<uint32_t> frameStatuses_h;
 };
 
-/// Plans the decode of @p chunks, the prepared chunks of one planning task.
+/**
+ * Sets @p outputs to the buffer of each final output of @p decode, so that
+ * frame i decodes into @c dsts_d[i].
+ */
+void outputsOf(
+        const PlannedDecode& decode,
+        poly::span<const poly::span<std::byte>> dsts_d,
+        std::vector<poly::span<std::byte>>& outputs)
+{
+    // Every frame has one final output, so its first final output is its only
+    // one.
+    outputs.resize(decode.plan.numFinalOutputs());
+    for (const PlannedFrame& frame : decode.plan.frames) {
+        // Each planned frame names a frame of the batch, and dsts_d has one
+        // buffer for each frame of the batch.
+        ZL_ASSERT_LT(frame.frameIndex, dsts_d.size());
+        ZL_ASSERT_LT(frame.firstFinalOutput, outputs.size());
+        outputs[frame.firstFinalOutput] = dsts_d[frame.frameIndex];
+    }
+}
+
+/**
+ * Plans the decode of @p chunks, the prepared chunks of one planning task, and
+ * checks the buffer of each of its frames in @p dsts_d before any work uses
+ * the buffer.
+ */
 ZL_Report planTask(
         const Device& device,
         poly::span<PreparedGPUChunk> chunks,
+        poly::span<const poly::span<std::byte>> dsts_d,
         PlannedDecode& decode)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -613,60 +928,286 @@ ZL_Report planTask(
     Result<PlannedDecode> planned = planDecodeExecution(device, views);
     ZL_ERR_IF_ERR(planned.report());
     ZL_ERR_IF_ERR(requireOneSerialOutputPerFrame(planned.value().plan));
+    std::vector<poly::span<std::byte>> outputs;
+    outputsOf(planned.value(), dsts_d, outputs);
+    ZL_ERR_IF_ERR(checkOutputBuffers(planned.value().layout, outputs));
     decode = std::move(planned).value();
     return ZL_returnSuccess();
 }
 
+/// One planning task for each frame of @p task that has chunks.
+std::vector<PlanningTask> framesAlone(
+        const ParsedFrames& frames,
+        const PlanningTask& task)
+{
+    std::vector<PlanningTask> alone;
+    size_t c = task.firstChunk;
+    for (size_t f = task.firstFrame; f < task.firstFrame + task.numFrames;
+         ++f) {
+        const size_t first = c;
+        while (c < task.firstChunk + task.numChunks
+               && frames.chunks.at(c).frameIdx == f) {
+            ++c;
+        }
+        if (c != first) {
+            alone.push_back(
+                    { .firstFrame = f,
+                      .numFrames  = 1,
+                      .firstChunk = first,
+                      .numChunks  = c - first });
+        }
+    }
+    return alone;
+}
+
+/// Sorts @p tasks by their first frame, and @p decodes, the decode of each
+/// task, with them.
+void sortByFirstFrame(
+        std::vector<PlanningTask>& tasks,
+        std::vector<PlannedDecode>& decodes)
+{
+    ZL_ASSERT_EQ(tasks.size(), decodes.size());
+    std::vector<size_t> order(tasks.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return tasks[a].firstFrame < tasks[b].firstFrame;
+    });
+    std::vector<PlanningTask> sortedTasks;
+    std::vector<PlannedDecode> sortedDecodes;
+    sortedTasks.reserve(order.size());
+    sortedDecodes.reserve(order.size());
+    for (const size_t i : order) {
+        sortedTasks.push_back(tasks[i]);
+        sortedDecodes.push_back(std::move(decodes[i]));
+    }
+    tasks   = std::move(sortedTasks);
+    decodes = std::move(sortedDecodes);
+}
+
+/**
+ * Rejects each frame of @p task that parsing did not reject, with the code of
+ * @p report.
+ */
+void rejectFrames(
+        const PlanningTask& task,
+        ZL_Report report,
+        size_t numFrames,
+        std::vector<uint32_t>& frameStatuses_h)
+{
+    if (frameStatuses_h.empty()) {
+        frameStatuses_h.resize(numFrames);
+    }
+    // planningTasksOf gives each task frames of the batch, and the caller
+    // holds one status per frame.
+    ZL_ASSERT_LE(task.firstFrame + task.numFrames, frameStatuses_h.size());
+    for (size_t f = task.firstFrame; f < task.firstFrame + task.numFrames;
+         ++f) {
+        uint32_t& status = frameStatuses_h[f];
+        if (status == 0) {
+            status = frameStatusOf(report);
+        }
+    }
+}
+
 /**
  * Plans the decompression of @p frames on @p device, from host memory only.
- * Each planning task prepares its chunks and plans their decode, and the tasks
- * run at the same time when @p executor is parallel.
+ * The planning tasks run at the same time when @p executor is parallel.
+ *
+ * If a planning task fails with an error that @c isFrameError accepts, each
+ * of its frames plans alone in one more round of @p executor, so the other
+ * frames of the task still decode. A frame that fails alone is rejected with
+ * its own error. Any other error of a task, or an error of the merge, fails
+ * the call. A call without a failed task pays nothing extra.
+ *
+ * @param dsts_d The buffer of each frame, which @c planTask checks.
  */
 Result<DecompressPlan> planDecompress(
         const Device& device,
         const ParsedFrames& frames,
+        poly::span<const poly::span<std::byte>> dsts_d,
         DCtxPool& pool,
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_ERR(checkBatch(frames));
     ZL_ERR_IF(
-            frames.chunks.empty(),
+            frames.frames.empty(),
             parameter_invalid,
-            "No chunks to decompress");
-    Result<std::vector<PlanningTask>> tasks = planningTasksOf(frames);
-    ZL_ERR_IF_ERR(tasks.report());
+            "No frames to decompress");
+    Result<std::vector<PlanningTask>> allTasks = planningTasksOf(frames);
+    ZL_ERR_IF_ERR(allTasks.report());
+    // A frame of status 0 must be planned, so it needs a chunk to decode.
+    std::vector<bool> hasChunk(frames.frames.size(), false);
+    for (const GPUChunk& chunk : frames.chunks) {
+        // checkBatch gives each chunk a frame of the batch.
+        ZL_ERR_IF_GE(chunk.frameIdx, hasChunk.size(), logicError);
+        hasChunk[chunk.frameIdx] = true;
+    }
     DecompressPlan plan;
-    plan.tasks = std::move(tasks).value();
-    plan.decodes.resize(plan.tasks.size());
-    Result<std::vector<PreparedGPUChunk>> chunks = prepareInTasks(
+    for (size_t f = 0; f < frames.frames.size(); ++f) {
+        const uint32_t status = frames.frames[f].status;
+        if (status == 0) {
+            ZL_ERR_IF(
+                    !hasChunk[f],
+                    parameter_invalid,
+                    "A frame that parsing did not reject has no chunks");
+            continue;
+        }
+        if (plan.frameStatuses_h.empty()) {
+            plan.frameStatuses_h.resize(frames.frames.size());
+        }
+        plan.frameStatuses_h[f] = status;
+    }
+    // A task of frames that parsing rejected has no chunks to plan.
+    std::vector<PlanningTask> tasks;
+    for (const PlanningTask& task : allTasks.value()) {
+        if (task.numChunks != 0) {
+            tasks.push_back(task);
+        }
+    }
+    plan.chunks = takeChunks(frames, pool);
+    std::vector<PlannedDecode> taskDecodes(tasks.size());
+    const std::vector<ZL_Report> reports = prepareTasks(
             FrameReader{ frames },
             frames,
-            plan.tasks,
-            pool,
+            tasks,
+            plan.chunks,
             executor,
             [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
-                return planTask(device, taskChunks, plan.decodes[t]);
+                return planTask(device, taskChunks, dsts_d, taskDecodes[t]);
             });
-    ZL_ERR_IF_ERR(chunks.report());
-    plan.chunks = std::move(chunks).value();
+    std::vector<PlanningTask> alone;
+    for (size_t t = 0; t < tasks.size(); ++t) {
+        if (!ZL_isError(reports[t])) {
+            plan.tasks.push_back(tasks[t]);
+            plan.decodes.push_back(std::move(taskDecodes[t]));
+            continue;
+        }
+        if (!isFrameError(reports[t])) {
+            pool.giveBack(plan.chunks);
+            ZL_ERR_IF_ERR(reports[t]);
+        }
+        const std::vector<PlanningTask> ofTask = framesAlone(frames, tasks[t]);
+        if (ofTask.size() == 1) {
+            // The task's only frame with chunks failed alone already.
+            rejectFrames(
+                    tasks[t],
+                    reports[t],
+                    frames.frames.size(),
+                    plan.frameStatuses_h);
+            continue;
+        }
+        alone.insert(alone.end(), ofTask.begin(), ofTask.end());
+    }
+    if (!alone.empty()) {
+        // A failed task can leave its chunks prepared in part. Each chunk of
+        // a frame that plans alone starts again with a reset context and no
+        // staged bytes.
+        for (const PlanningTask& task : alone) {
+            const poly::span<PreparedGPUChunk> taskChunks =
+                    poly::span<PreparedGPUChunk>{ plan.chunks }.subspan(
+                            task.firstChunk, task.numChunks);
+            pool.giveBack(taskChunks);
+            for (PreparedGPUChunk& chunk : taskChunks) {
+                chunk = { .chunk = chunk.chunk, .dctx = pool.take() };
+            }
+        }
+        std::vector<PlannedDecode> aloneDecodes(alone.size());
+        const std::vector<ZL_Report> aloneReports = prepareTasks(
+                FrameReader{ frames },
+                frames,
+                alone,
+                plan.chunks,
+                executor,
+                [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
+                    return planTask(
+                            device, taskChunks, dsts_d, aloneDecodes[t]);
+                });
+        for (size_t t = 0; t < alone.size(); ++t) {
+            if (!ZL_isError(aloneReports[t])) {
+                plan.tasks.push_back(alone[t]);
+                plan.decodes.push_back(std::move(aloneDecodes[t]));
+                continue;
+            }
+            if (!isFrameError(aloneReports[t])) {
+                pool.giveBack(plan.chunks);
+                ZL_ERR_IF_ERR(aloneReports[t]);
+            }
+            rejectFrames(
+                    alone[t],
+                    aloneReports[t],
+                    frames.frames.size(),
+                    plan.frameStatuses_h);
+        }
+        sortByFirstFrame(plan.tasks, plan.decodes);
+    }
+    if (plan.decodes.empty()) {
+        return plan;
+    }
+    std::vector<const PlannedDecode*> decodes;
+    decodes.reserve(plan.decodes.size());
+    for (const PlannedDecode& decode : plan.decodes) {
+        decodes.push_back(&decode);
+    }
+    Result<MergedBatches> merged = mergeDecodeShards(decodes);
+    if (merged.isError()) {
+        pool.giveBack(plan.chunks);
+        ZL_ERR_IF_ERR(merged.report());
+    }
+    plan.merged = std::move(merged).value();
     return plan;
 }
 
 /**
+ * Gives the contexts of @p plan back to @p pool, then frees the host memory of
+ * each planning task in its own task of @p executor. Nothing may read the plan
+ * after this call.
+ */
+void releasePlan(DecompressPlan& plan, DCtxPool& pool, const Executor& executor)
+{
+    // The pool is not thread-safe, so the calling thread gives back every
+    // context.
+    pool.giveBack(plan.chunks);
+    auto release = [&](size_t t) {
+        (void)std::exchange(plan.decodes[t], {});
+        const PlanningTask& task = plan.tasks[t];
+        for (size_t c = task.firstChunk; c < task.firstChunk + task.numChunks;
+             ++c) {
+            PreparedGPUChunk& chunk = plan.chunks[c];
+            (void)std::exchange(chunk.transformHeaders_h, {});
+            (void)std::exchange(chunk.planningBytesStorage_h, {});
+            (void)std::exchange(chunk.streamPlanningBytes_h, {});
+        }
+    };
+    executor.parallelFor(plan.tasks.size(), release);
+}
+
+/**
  * The bytes of device memory that the frames of @p frames without a device
- * copy take back to back.
+ * copy take back to back. A frame with a nonzero entry in @p frameStatuses_h
+ * takes none.
  *
  * @returns The size, or @c parameter_invalid if such a frame has no host copy
  * of the whole frame, or @c srcSize_tooLarge if the size does not fit in
  * @c size_t.
  */
-ZL_Report uploadSizeOf(const ParsedFrames& frames)
+ZL_Report uploadSizeOf(
+        const ParsedFrames& frames,
+        poly::span<const uint32_t> frameStatuses_h)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    // An empty array means that every frame planned.
+    ZL_ERR_IF(
+            !frameStatuses_h.empty()
+                    && frameStatuses_h.size() != frames.frames.size(),
+            logicError);
     size_t totalSize = 0;
-    for (const ParsedFrame& frame : frames.frames) {
-        if (frame.src_d != nullptr) {
+    for (size_t f = 0; f < frames.frames.size(); ++f) {
+        const ParsedFrame& frame = frames.frames[f];
+        if (frame.src_d != nullptr
+            || (!frameStatuses_h.empty() && frameStatuses_h[f] != 0)) {
             continue;
         }
         ZL_ERR_IF(
@@ -685,24 +1226,40 @@ ZL_Report uploadSizeOf(const ParsedFrames& frames)
 /**
  * Gives each frame of @p frames a device address: its device copy, or its
  * upload. The frames without a device copy go back to back to @p upload_d,
- * which holds @c uploadSizeOf(frames) bytes, on @p stream. It returns without
- * waiting for the copies.
+ * which holds @c uploadSizeOf(frames, frameStatuses_h) bytes, on @p stream. A
+ * rejected frame gets no upload, and its address is its device copy or null.
+ * It returns without waiting for the copies.
  */
 ZL_Report placeFramesOnDevice(
         const Stream& stream,
         const ParsedFrames& frames,
+        poly::span<const uint32_t> frameStatuses_h,
         std::byte* upload_d,
         std::vector<const std::byte*>& frames_d)
 {
+    // The stream and the parsed frames carry no operation context.
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    // An empty array means that every frame planned.
+    ZL_ERR_IF(
+            !frameStatuses_h.empty()
+                    && frameStatuses_h.size() != frames.frames.size(),
+            logicError);
     std::vector<HostToDeviceCopy> frameCopies;
     std::vector<HostToDeviceCopy> sharedCopies;
     frames_d.reserve(frames.frames.size());
-    for (const ParsedFrame& frame : frames.frames) {
-        if (frame.src_d != nullptr) {
+    for (size_t f = 0; f < frames.frames.size(); ++f) {
+        const ParsedFrame& frame = frames.frames[f];
+        if (frame.src_d != nullptr
+            || (!frameStatuses_h.empty() && frameStatuses_h[f] != 0)) {
             frames_d.push_back(frame.src_d);
             continue;
         }
-        // The first loop checked that the frame's one host range is all of it.
+        // uploadSizeOf checked that the frame's one host range is all of it.
+        ZL_ERR_IF_NE(
+                frame.ranges_h.size(),
+                1,
+                logicError,
+                "A frame to upload has no single host range");
         const poly::span<const std::byte> frame_h = frame.ranges_h[0].bytes_h;
         frameCopies.push_back({ .dst_d = upload_d, .src_h = frame_h });
         frames_d.push_back(upload_d);
@@ -787,51 +1344,57 @@ ZL_Report layOutWorkspaces(
     return ZL_returnValue(end);
 }
 
+/// Per-task device chunk addresses and output spans backing a @c DecodeLaunch.
+struct TaskBuffers {
+    std::vector<const void*> chunks_d;
+    std::vector<poly::span<std::byte>> outputs;
+};
+
 /**
- * Launches the decode of task @p t of @p plan on @p stream, so that frame i
- * decodes into @c dsts_d[i].
+ * Populates @p buffers with the device chunk addresses and output buffers of
+ * task @p t so that frame @c i decodes into @c dsts_d[i].
  *
- * @param frames_d The device address of each frame of the batch.
- * @param workspace_d The task's workspace, as @c layOutWorkspaces places it.
- * @returns The decompressed size of the task's frames, or the error of
- * @c launchDecode.
+ * @param frames_d Device address of each frame in the call.
+ * @returns Success, or @c logicError if a chunk names a frame index outside
+ * @p frames_d.
  */
-ZL_Report launchTask(
-        const Stream& stream,
+ZL_Report buffersOfTask(
         const DecompressPlan& plan,
         size_t t,
         poly::span<const std::byte* const> frames_d,
         poly::span<const poly::span<std::byte>> dsts_d,
-        poly::span<std::byte> workspace_d)
+        TaskBuffers& buffers)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const PlanningTask& task    = plan.tasks.at(t);
     const PlannedDecode& decode = plan.decodes.at(t);
-    std::vector<const void*> chunks_d;
-    chunks_d.reserve(task.numChunks);
+    buffers.chunks_d.reserve(task.numChunks);
     for (size_t c = task.firstChunk; c < task.firstChunk + task.numChunks;
          ++c) {
         const GPUChunk& chunk = plan.chunks.at(c).chunk;
         // Planning rejects a chunk of a frame that does not exist.
         ZL_ERR_IF_GE(chunk.frameIdx, frames_d.size(), logicError);
-        chunks_d.push_back(frames_d[chunk.frameIdx] + chunk.chunkOffset);
+        buffers.chunks_d.push_back(
+                frames_d[chunk.frameIdx] + chunk.chunkOffset);
     }
-    // Every frame has one final output, so its first final output is its only
-    // one.
-    std::vector<poly::span<std::byte>> outputs(decode.plan.numFinalOutputs());
-    for (const PlannedFrame& frame : decode.plan.frames) {
-        outputs.at(frame.firstFinalOutput) = dsts_d[frame.frameIndex];
-    }
-    return launchDecode(stream, decode, chunks_d, outputs, workspace_d);
+    outputsOf(decode, dsts_d, buffers.outputs);
+    return ZL_returnSuccess();
 }
 
 /**
- * Places @p frames on the device, then launches the decode of each task of
- * @p plan, in task order, so that frame i decodes into @c dsts_d[i]. The
- * workspaces and then the uploads take one block from @p deviceMemory.
+ * Uploads any host-resident frames to device memory, then binds and launches
+ * all planning tasks in @p plan as merged kernel batches so frame @c i decodes
+ * into @c dsts_d[i].
  *
- * @param dstSizes Receives the decompressed size of each frame on success, and
- * 0 for a frame without chunks, or is empty.
+ * Each task binds and describes its shards in parallel on @p executor. Task
+ * workspaces, merged batch scratch, and frame uploads share a single block
+ * from @p deviceMemory, placed in that order.
+ *
+ * @param dstSizes Receives each frame's decompressed byte size on success (0
+ * for a rejected frame), or is empty if the caller does not need per-frame
+ * sizes.
+ * @param failure The failure word and the frame status array of the call,
+ * which every launch gets.
  */
 ZL_Report launchDecompress(
         const Stream& stream,
@@ -839,7 +1402,9 @@ ZL_Report launchDecompress(
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
-        DeviceMemoryProvider& deviceMemory)
+        FailureOutputs failure,
+        DeviceMemoryProvider& deviceMemory,
+        const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<ByteRange> workspaces;
@@ -848,11 +1413,17 @@ ZL_Report launchDecompress(
             size_t,
             workspacesEnd,
             layOutWorkspaces(plan, workspaces, alignment));
-    ZL_TRY_LET_CONST(size_t, uploadSize, uploadSizeOf(frames));
-    size_t blockSize = 0;
-    ZL_ERR_IF(
-            ZL_overflowAddST(workspacesEnd, uploadSize, &blockSize),
-            integerOverflow);
+    const ScratchSize& scratch = plan.merged.scratch;
+    alignment                  = std::max(alignment, scratch.alignment);
+    ZL_TRY_LET_CONST(
+            size_t, uploadSize, uploadSizeOf(frames, plan.frameStatuses_h));
+    size_t blockSize = workspacesEnd;
+    ZL_TRY_LET_CONST(
+            size_t,
+            scratchOffset,
+            placeAligned(scratch.bytes, scratch.alignment, blockSize));
+    ZL_TRY_LET_CONST(
+            size_t, uploadOffset, placeAligned(uploadSize, 1, blockSize));
     std::byte* block_d = nullptr;
     std::optional<ReleaseOnExit> releaseBlock;
     if (blockSize != 0) {
@@ -860,26 +1431,43 @@ ZL_Report launchDecompress(
                 deviceMemory.acquire(stream, blockSize, alignment, block_d));
         releaseBlock.emplace(deviceMemory, stream, block_d);
     }
+    auto blockSlice = [&](size_t offset, size_t size) -> poly::span<std::byte> {
+        return block_d == nullptr || size == 0
+                ? poly::span<std::byte>{}
+                : poly::span<std::byte>{ block_d + offset, size };
+    };
+    ZL_ERR_IF_ERR(stream.initializeDecodeStatuses(
+            failure,
+            plan.frameStatuses_h,
+            frames.frames.size(),
+            planningFailureOf(plan.frameStatuses_h)));
     std::vector<const std::byte*> frames_d;
     ZL_ERR_IF_ERR(placeFramesOnDevice(
-            stream, frames, block_d + workspacesEnd, frames_d));
-    size_t decompressedSize = 0;
+            stream,
+            frames,
+            plan.frameStatuses_h,
+            block_d == nullptr ? nullptr : block_d + uploadOffset,
+            frames_d));
+    std::vector<TaskBuffers> taskBuffers(plan.tasks.size());
+    std::vector<DecodeLaunch> launches;
+    launches.reserve(plan.tasks.size());
     for (size_t t = 0; t < plan.tasks.size(); ++t) {
-        const ZL_Report report = launchTask(
-                stream,
-                plan,
-                t,
-                frames_d,
-                dsts_d,
-                { block_d + workspaces[t].offset, workspaces[t].size });
-        ZL_ERR_IF_ERR(report);
-        ZL_ERR_IF(
-                ZL_overflowAddST(
-                        decompressedSize,
-                        ZL_validResult(report),
-                        &decompressedSize),
-                integerOverflow);
+        ZL_ERR_IF_ERR(buffersOfTask(plan, t, frames_d, dsts_d, taskBuffers[t]));
+        launches.push_back(
+                { .decode      = &plan.decodes[t],
+                  .chunks_d    = taskBuffers[t].chunks_d,
+                  .outputs     = taskBuffers[t].outputs,
+                  .workspace_d = blockSlice(
+                          workspaces[t].offset, workspaces[t].size) });
     }
+    const ZL_Report report = launchDecodes(
+            stream,
+            plan.merged,
+            launches,
+            blockSlice(scratchOffset, scratch.bytes),
+            failure,
+            executor);
+    ZL_ERR_IF_ERR(report);
     if (!dstSizes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
         for (const PlannedDecode& decode : plan.decodes) {
@@ -889,7 +1477,7 @@ ZL_Report launchDecompress(
             }
         }
     }
-    return ZL_returnValue(decompressedSize);
+    return report;
 }
 
 } // namespace
@@ -898,13 +1486,16 @@ ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        const ZL_GPU_DecodeStatus& status,
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const size_t numFrames = frames.frames.size();
+    const size_t numFrames       = frames.frames.size();
+    const FailureOutputs failure = failureOutputsOf(status);
+    ZL_ERR_IF_ERR(checkFailureOutputs(failure, numFrames));
     ZL_ERR_IF_NE(
             dsts_d.size(),
             numFrames,
@@ -915,15 +1506,40 @@ ZL_Report decompressChunks(
             parameter_invalid,
             "decompressChunks: one output size per frame");
     // An upload can still read its host copy after this function returns, so
-    // a corrupt frame must fail in planning, before any upload starts.
+    // planning must reject a corrupt frame before any upload starts.
     Result<DecompressPlan> plan =
-            planDecompress(stream.device(), frames, pool, executor);
+            planDecompress(stream.device(), frames, dsts_d, pool, executor);
     ZL_ERR_IF_ERR(plan.report());
-    const ZL_Report launched = launchDecompress(
-            stream, frames, plan.value(), dsts_d, dstSizes, deviceMemory);
+    ZL_Report launched = ZL_returnValue(0);
+    if (plan.value().decodes.empty()) {
+        std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
+        launched = stream.initializeDecodeStatuses(
+                failure,
+                plan.value().frameStatuses_h,
+                numFrames,
+                planningFailureOf(plan.value().frameStatuses_h));
+    } else {
+        launched = launchDecompress(
+                stream,
+                frames,
+                plan.value(),
+                dsts_d,
+                dstSizes,
+                failure,
+                deviceMemory,
+                executor);
+    }
+    size_t numPlanned = 0;
+    if (!ZL_isError(launched)) {
+        for (const PlannedDecode& decode : plan.value().decodes) {
+            numPlanned += decode.plan.frames.size();
+        }
+        writeCpuFallback(status, plan.value().frameStatuses_h, numFrames);
+    }
     // The launched decodes read no host state of the plan.
-    pool.giveBack(plan.value().chunks);
-    return launched;
+    releasePlan(plan.value(), pool, executor);
+    ZL_ERR_IF_ERR(launched);
+    return ZL_returnValue(numPlanned);
 }
 
 namespace {
@@ -960,11 +1576,16 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
             break;
         }
 
-        ZL_TRY_LET_CONST(
-                DCTX_FrameChunkInfo,
-                chunkInfo,
+        const ZL_RESULT_OF(DCTX_FrameChunkInfo) prepared =
                 DCTX_prepareFrameChunk(
-                        dctx.get(), src_h.data(), src_h.size(), chunkOffset));
+                        dctx.get(), src_h.data(), src_h.size(), chunkOffset);
+        if (ZL_RES_isError(prepared)) {
+            if (ZL_RES_code(prepared) == ZL_ErrorCode_graph_invalid) {
+                ZL_ERR_IF_ERR(graphInvalidError(dctx.get()));
+            }
+            ZL_ERR_IF_ERR(coreChunkHeaderError(ZL_RES_code(prepared)));
+        }
+        ZL_TRY_LET_CONST(DCTX_FrameChunkInfo, chunkInfo, prepared);
         ZL_ERR_IF_EQ(chunkInfo.chunkSize, 0, corruption);
         ZL_ERR_IF_GT(
                 chunkInfo.chunkSize,
@@ -1017,6 +1638,31 @@ Result<std::vector<std::byte>> copyFramesToHost(
 }
 
 /**
+ * The error of a frame without chunks. The compressor writes at least one
+ * chunk, even for an empty input, but core decodes such a frame into typed
+ * buffers when every output that its header declares is empty. The GPU
+ * decoder plans no frame without chunks, so such a frame needs the CPU (@c
+ * temporaryLibraryLimitation). Core rejects a frame that declares a nonempty
+ * output, so such a frame is corrupt (@c corruption). Core's header parser
+ * already rejects an output without a size (see coreFrameHeaderError()).
+ */
+ZL_Report frameWithoutChunksError(const ZL_FrameInfo* frameInfo)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_TRY_LET_CONST(size_t, numOutputs, ZL_FrameInfo_getNumOutputs(frameInfo));
+    for (size_t i = 0; i < numOutputs; ++i) {
+        const ZL_Report size =
+                ZL_FrameInfo_getDecompressedSize(frameInfo, (int)i);
+        ZL_ERR_IF(
+                !ZL_isError(size) && ZL_validResult(size) != 0,
+                corruption,
+                "A frame without chunks declares a nonempty output");
+    }
+    ZL_ERR(temporaryLibraryLimitation,
+           "The GPU decoder plans no frame without chunks");
+}
+
+/**
  * Parses one frame from its host bytes @p src_h with @p dctx into @p frame
  * and @p chunks, with its device copy @p src_d, which can be null. The chunks
  * name the frame as frame @p frameIdx.
@@ -1033,13 +1679,15 @@ ZL_Report parseFrame(
     ZL_TRY_LET_CONST(
             size_t,
             frameHeaderSize,
-            ZL_getHeaderSize(src_h.data(), src_h.size()));
+            coreFrameHeaderError(ZL_getHeaderSize(src_h.data(), src_h.size())));
 
     FrameInfoPtr const frameInfo{
         ZL_FrameInfo_create(src_h.data(), src_h.size()),
         ZL_FrameInfo_free,
     };
-    ZL_ERR_IF_NULL(frameInfo.get(), corruption);
+    // ZL_getHeaderSize decodes the whole frame header, checksum included, so
+    // a null result here is a failed allocation and not a corrupt header.
+    ZL_ERR_IF_NULL(frameInfo.get(), allocation);
     ZL_TRY_LET_CONST(
             size_t,
             formatVersion,
@@ -1050,8 +1698,9 @@ ZL_Report parseFrame(
     Result<std::vector<GPUChunk>> parsed = parseChunkDirectory(
             dctx, frameInfo.get(), src_h, frameHeaderSize, frameIdx);
     ZL_ERR_IF_ERR(parsed.report());
-    // The compressor writes at least one chunk, even for an empty input.
-    ZL_ERR_IF(parsed.value().empty(), corruption, "Frame has no chunks");
+    if (parsed.value().empty()) {
+        ZL_ERR_IF_ERR(frameWithoutChunksError(frameInfo.get()));
+    }
 
     frame  = { .frameHeaderSize = frameHeaderSize,
                .frameSize       = src_h.size(),
@@ -1128,6 +1777,7 @@ ZL_Report parseFrames(
         dctxs.push_back(pool.take());
     }
     const size_t firstIdx = parsed.frames.size();
+    parsed.headersDecoded = firstIdx == 0 || parsed.headersDecoded;
     std::vector<ParsedFrame> newFrames(frames.size());
     std::vector<std::vector<GPUChunk>> newChunks(frames.size());
     std::vector<ZL_Report> reports(frames.size(), ZL_returnSuccess());
@@ -1142,14 +1792,31 @@ ZL_Report parseFrames(
                     newFrames[f],
                     newChunks[f]);
             if (ZL_isError(reports[f])) {
-                return;
+                // The next frame of the task must not see the errors of a
+                // frame that failed.
+                ZL_OC_startOperation(
+                        ZL_GET_OPERATION_CONTEXT(dctx.get()),
+                        ZL_Operation_decompress);
             }
         }
     };
     executor.parallelForBlocks(frames.size(), kFramesPerParseTask, parse);
     pool.giveBack(dctxs);
-    for (const ZL_Report report : reports) {
-        ZL_ERR_IF_ERR(report);
+    for (size_t f = 0; f < frames.size(); ++f) {
+        if (!ZL_isError(reports[f])) {
+            continue;
+        }
+        if (!isFrameError(reports[f])) {
+            ZL_ERR_IF_ERR(reports[f]);
+        }
+        newFrames[f] = {
+            .frameHeaderSize = 0,
+            .frameSize       = frames[f].srcSize,
+            .src_d           = static_cast<const std::byte*>(frames[f].src_d),
+            .ranges_h        = {},
+            .status          = frameStatusOf(reports[f]),
+        };
+        newChunks[f].clear();
     }
     parsed.frames.insert(
             parsed.frames.end(),
@@ -1177,11 +1844,23 @@ DeviceMemoryProvider& DCtx::deviceMemory()
 ZL_Report DCtx::decompress(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        const ZL_GPU_DecodeStatus& status,
         poly::span<const ZL_GPU_Frame> frames,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
+    ZL_ERR_IF(frames.empty(), parameter_invalid, "A call needs a frame");
+    ZL_ERR_IF_ERR(checkFailureOutputs(failureOutputsOf(status), frames.size()));
+    ZL_ERR_IF_NE(
+            dsts_d.size(),
+            frames.size(),
+            parameter_invalid,
+            "One output buffer per frame");
+    ZL_ERR_IF(
+            !dstSizes.empty() && dstSizes.size() != frames.size(),
+            parameter_invalid,
+            "One output size per frame");
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
     ParsedFrames parsed;
@@ -1191,6 +1870,7 @@ ZL_Report DCtx::decompress(
             *gpuStream,
             dsts_d,
             dstSizes,
+            status,
             parsed,
             dctxPool_,
             deviceMemory(),
@@ -1356,13 +2036,15 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
         size_t* dstSizes,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
+        const ZL_GPU_DecodeStatus* status,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF(
-            numFrames == 0 || dsts_d == nullptr || dstCapacities == nullptr
-                    || frames == nullptr,
-            parameter_invalid);
+    if (numFrames == 0 || numFrames > UINT32_MAX || dctx == nullptr
+        || dsts_d == nullptr || dstCapacities == nullptr || status == nullptr
+        || frames == nullptr) {
+        ZL_ERR(parameter_invalid);
+    }
     try {
         std::vector<openzl::poly::span<std::byte>> dstSpans_d(numFrames);
         for (size_t f = 0; f < numFrames; ++f) {
@@ -1374,11 +2056,16 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
                 dstSizes == nullptr
                         ? openzl::poly::span<size_t>{}
                         : openzl::poly::span<size_t>{ dstSizes, numFrames },
+                *status,
                 { frames, numFrames },
                 stream);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "GPU decompression allocation failed");
+    } catch (const openzl::Exception&) {
+        // The C++ layers throw openzl::Exception only for a failed allocation,
+        // such as a context that core cannot create.
+        ZL_ERR(allocation, "GPU decompression could not create a context");
     } catch (...) {
-        ZL_ERR(GENERIC, "GPU decompression failed with an exception");
+        ZL_ERR(logicError, "GPU decompression failed with an exception");
     }
 }

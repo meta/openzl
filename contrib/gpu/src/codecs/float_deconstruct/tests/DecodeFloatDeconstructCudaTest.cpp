@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,9 +17,11 @@
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
-#include "openzl/common/errors_internal.h"
+#include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/common/wire_format.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_version.h"
 
 namespace openzl::gpu {
@@ -120,6 +123,27 @@ struct DeviceBf16Run {
     }
 };
 
+/// A failure word in device memory that holds 0 before any later work starts.
+DevicePtr<uint64_t> clearedFailureWord()
+{
+    DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+    return failure_d;
+}
+
+/// The value of the failure word at @p failure_d, after the device is idle.
+uint64_t failureWordOf(const DevicePtr<uint64_t>& failure_d)
+{
+    uint64_t failure = 0;
+    ZL_CUDA_CHECK(cudaMemcpy(
+            &failure,
+            failure_d.get(),
+            sizeof(failure),
+            cudaMemcpyDeviceToHost));
+    return failure;
+}
+
 const DecodeKernel& kernelNamed(const std::string& name)
 {
     for (const DecodeKernel& kernel : floatDeconstructCudaKernels()) {
@@ -131,25 +155,22 @@ const DecodeKernel& kernelNamed(const std::string& name)
 }
 
 /**
- * Decodes @p runs as one batch with @p kernel on the default stream, with
- * scratch of the size that @c DecodeKernel::scratchSize reports, and waits.
+ * Decodes @p runs as one batch with @p kernel on the default stream of the
+ * current device, and waits.
  */
 ZL_Report decodeBatch(
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs)
 {
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    std::vector<CodecRunInfo> info;
-    for (const BoundCodecRun& run : runs) {
-        info.push_back(run.info);
-    }
-    ScratchSize size;
-    ZL_ERR_IF_ERR(kernel.scratchSize(info, size));
-    // cudaMalloc aligns to 256 bytes, which covers every scratch alignment.
-    const DevicePtr<std::byte> scratch_d = deviceAlloc<std::byte>(size.bytes);
-    ZL_Report const result =
-            kernel.decode(runs, scratch_d.get(), size.bytes, nullptr);
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
+    ZL_Report const result               = testkit::launchRuns(
+            device->defaultStream(),
+            kernel,
+            runs,
+            testkit::withUnreadFrameStatuses(failure_d.get()));
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
+    EXPECT_EQ(failureWordOf(failure_d), 0u);
     return result;
 }
 
@@ -250,25 +271,27 @@ TEST(DecodeFloatDeconstructCudaTest,
 
 TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
 {
-    // This fails if the decode reports an error that the caller left pending
+    // This fails if the launch reports an error that the caller left pending
     // as its own, or clears it. A dev build links a separate CUDA runtime, with
     // its own pending error, into each library, so only a build with one
     // runtime, such as opt, can catch that.
     const DecodeKernel& kernel = kernelNamed("float_deconstruct.bf16.cuda");
     const RunBatch batch{ { 1000 }, { 0 }, 0 };
-    ScratchSize size;
-    ASSERT_FALSE(
-            ZL_isError(kernel.scratchSize({ &batch.runs[0].info, 1 }, size)));
-    const DevicePtr<std::byte> scratch_d = deviceAlloc<std::byte>(size.bytes);
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
-    ZL_Report const result =
-            kernel.decode(batch.runs, scratch_d.get(), size.bytes, nullptr);
+    ZL_Report const result = testkit::launchRuns(
+            device->defaultStream(),
+            kernel,
+            batch.runs,
+            testkit::withUnreadFrameStatuses(failure_d.get()));
 
     EXPECT_FALSE(ZL_isError(result));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     batch.expectDecoded();
+    EXPECT_EQ(failureWordOf(failure_d), 0u);
 }
 
 TEST(DecodeFloatDeconstructCudaTest, RejectsAnOddDestinationBeforeLaunching)
@@ -290,6 +313,25 @@ TEST(DecodeFloatDeconstructCudaTest, RejectsAnOddDestinationBeforeLaunching)
             output.size(),
             cudaMemcpyDeviceToHost));
     EXPECT_EQ(output, std::vector<std::byte>(output.size(), kSentinel));
+}
+
+TEST(DecodeFloatDeconstructCudaTest, RejectsSliceCountOverUint32MaxInChoose)
+{
+    // bf16DeconDecode takes a uint32_t slice count, so choose must reject a
+    // merged batch whose shards sum above UINT32_MAX before any allocation.
+    // Fails if choose ignores shard counts and defers the error to launch.
+    const DecodeKernel& kernel = kernelNamed("float_deconstruct.bf16.cuda");
+    const std::array<ShardMeasure, 2> shards{
+        ShardMeasure{
+                .scratch = { .numDescriptors =
+                                     std::numeric_limits<uint32_t>::max() } },
+        ShardMeasure{ .scratch = { .numDescriptors = 1 } },
+    };
+    BatchChoices choices;
+
+    ZL_Report const result = kernel.choose(shards, choices);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_allocation);
 }
 
 } // namespace

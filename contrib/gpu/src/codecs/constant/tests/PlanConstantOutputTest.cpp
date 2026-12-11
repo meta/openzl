@@ -112,38 +112,5 @@ TEST(PlanConstantOutputTest, RejectsOutputCapacityOverflow)
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_integerOverflow);
 }
 
-TEST(PlanConstantOutputTest, RejectsCustomTransformIdentity)
-{
-    // This test verifies that a custom transform cannot borrow a standard
-    // transform's numeric ID; it fails if planning ignores the core transform
-    // namespace and dispatches solely on the numeric ID.
-    const StreamPlanningInput input{
-        .shape = {
-                .type     = ZL_Type_struct,
-                .numElts  = 1,
-                .eltWidth = 4,
-        },
-        .availableStorage = {
-                .dataBytes          = 4,
-                .stringLengthsBytes = 0,
-        },
-    };
-    const std::array codecHeader_h{ std::byte{ 9 } };
-    const CodecDecodePlanningContext codec{
-        .transform = {
-                .trt  = trt_custom,
-                .trid = ZL_StandardTransformID_constant_fixed,
-        },
-        .frameFormatVersion = 21,
-        .codecHeader_h      = codecHeader_h,
-    };
-    std::array<CodecDecodeOutputPlan, 1> outputs{};
-
-    const ZL_Report result =
-            planConstantOutputs(codec, { &input, 1 }, outputs, nullptr);
-
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_invalidTransform);
-}
-
 } // namespace
 } // namespace openzl::gpu
