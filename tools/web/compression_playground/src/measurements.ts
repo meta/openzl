@@ -174,3 +174,32 @@ export function measurementKey(measurement: Pick<JobResult, 'job' | 'candidate'>
 export function resultsOf(runState: RunState): readonly JobResult[] {
   return runState.status === 'idle' || runState.status === 'loading' ? [] : runState.results;
 }
+
+/** The numbers a benchmark measurement can be held to; each is higher-is-better. */
+export const MINIMUM_KEYS = ['ratio', 'compressMBps', 'decompressMBps'] as const;
+export type MinimumKey = (typeof MINIMUM_KEYS)[number];
+
+/** A null field means no minimum for that number. */
+export type CandidateMinimums = Readonly<Record<MinimumKey, number | null>>;
+
+export const NO_MINIMUMS: CandidateMinimums = {ratio: null, compressMBps: null, decompressMBps: null};
+
+/** Whether a measurement misses any active minimum. */
+export function isBelowMinimums(result: JobResult, minimums: CandidateMinimums): boolean {
+  return MINIMUM_KEYS.some((key) => {
+    const minimum = minimums[key];
+    return minimum !== null && result[key] < minimum;
+  });
+}
+
+/**
+ * What a minimum input holds, as a minimum. Blank, or anything that is not a
+ * positive number, sets none: every measurement clears a minimum of zero.
+ */
+export function parseMinimum(text: string): number | null {
+  if (text.trim() === '') {
+    return null;
+  }
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}

@@ -10,6 +10,7 @@ import {
   formatRatio,
   formatSpeed,
   frontierTag,
+  isBelowMinimums,
   measurementKey,
   peaksOf,
   rowDetail,
@@ -17,6 +18,8 @@ import {
   sortMeasurements,
   DEFAULT_SORT,
   FIRST_DIRECTION,
+  NO_MINIMUMS,
+  type CandidateMinimums,
   type FrontierTag,
   type Peaks,
   type Sort,
@@ -234,18 +237,21 @@ const NONE_HIDDEN: ReadonlySet<CompressorName> = new Set();
 /**
  * `highlighted` picks out the row with that `measurementKey`. `onHighlight`
  * hears the key of the row under the pointer, or null once it leaves. Rows of
- * a `hidden` codec are left out; the bars still scale to the whole run.
+ * a `hidden` codec and measurements below `minimums` are left out;
+ * the bars still scale to the whole run.
  */
 export default function MeasurementsTable({
   runState,
   highlighted = null,
   onHighlight,
   hidden = NONE_HIDDEN,
+  minimums = NO_MINIMUMS,
 }: {
   runState: RunState;
   highlighted?: string | null;
   onHighlight?: (key: string | null) => void;
   hidden?: ReadonlySet<CompressorName>;
+  minimums?: CandidateMinimums;
 }) {
   const [sort, setSort] = useState<Sort>(DEFAULT_SORT);
 
@@ -254,7 +260,9 @@ export default function MeasurementsTable({
     return null;
   }
   const peaks: Peaks = peaksOf(results);
-  const rows = sortMeasurements(results, sort).filter((row) => !hidden.has(row.job.compressor));
+  const rows = sortMeasurements(results, sort).filter(
+    (row) => !hidden.has(row.job.compressor) && !isBelowMinimums(row, minimums),
+  );
 
   return (
     <Box display="flex" flexDirection="column" gap="16px" pt="12px">

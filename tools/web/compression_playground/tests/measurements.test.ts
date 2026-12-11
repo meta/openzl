@@ -6,6 +6,9 @@ import {
   formatBytes,
   formatRatio,
   frontierTag,
+  isBelowMinimums,
+  NO_MINIMUMS,
+  parseMinimum,
   peaksOf,
   rowDetail,
   runSummary,
@@ -183,5 +186,38 @@ describe('barFraction', () => {
     expect(barFraction(0.0001, 1000)).toBe(0.02);
     expect(barFraction(5, 1)).toBe(1);
     expect(barFraction(1, 0)).toBe(0);
+  });
+});
+
+describe('isBelowMinimums', () => {
+  const trained = result(
+    {compressor: 'OpenZL', training: {paretoFrontier: true, candidates: 6}},
+    {candidate: {index: 1, total: 3}, ratio: 10, compressMBps: 100, decompressMBps: 200},
+  );
+
+  it.each([
+    ['unset minimums', NO_MINIMUMS, false],
+    ['equality', {ratio: 10, compressMBps: 100, decompressMBps: 200}, false],
+    ['minimum ratio', {...NO_MINIMUMS, ratio: 11}, true],
+    ['minimum compression speed', {...NO_MINIMUMS, compressMBps: 101}, true],
+    ['minimum decompression speed', {...NO_MINIMUMS, decompressMBps: 201}, true],
+  ] as const)('handles %s for all codecs, with or without training', (_name, minimums, expected) => {
+    const measurements = [trained, ...(['OpenZL', 'zstd', 'gzip'] as const).map((compressor) => result({compressor}))];
+    expect(measurements.map((measurement) => isBelowMinimums(measurement, minimums))).toEqual(
+      measurements.map(() => expected),
+    );
+  });
+});
+
+describe('parseMinimum', () => {
+  it('reads a positive number', () => {
+    expect(parseMinimum('2.5')).toBe(2.5);
+    expect(parseMinimum(' 300 ')).toBe(300);
+  });
+
+  it('sets no minimum for blank, zero, negative or unreadable text', () => {
+    for (const text of ['', '  ', '0', '-1', 'abc']) {
+      expect(parseMinimum(text)).toBeNull();
+    }
   });
 });
