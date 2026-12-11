@@ -3,6 +3,9 @@
 #ifndef ZSTRONG_DECOMPRESS_DECODE_FRAME_HEADER_H
 #define ZSTRONG_DECOMPRESS_DECODE_FRAME_HEADER_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/vector.h"
 #include "openzl/common/wire_format.h" // PublicTransformInfo, ZL_FrameHeaderInfo
 #include "openzl/shared/portability.h"

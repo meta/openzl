@@ -7,7 +7,9 @@
 #include <stdint.h>
 
 #include "openzl/common/assertion.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_macro_helpers.h"
 
 ZL_BEGIN_C_DECLS
 

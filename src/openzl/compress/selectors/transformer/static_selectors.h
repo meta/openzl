@@ -3,7 +3,10 @@
 #ifndef OPENZL_COMPRESS_SELECTORS_TRANSFORMER_STATIC_SELECTORS_H
 #define OPENZL_COMPRESS_SELECTORS_TRANSFORMER_STATIC_SELECTORS_H
 
+#include <stddef.h>
+
 #include "openzl/shared/portability.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_selector.h"
 
 ZL_BEGIN_C_DECLS

@@ -3,12 +3,16 @@
 #ifndef OPENZL_COMPRESS_ENCODE_FRAMEHEADER_H
 #define OPENZL_COMPRESS_ENCODE_FRAMEHEADER_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/wire_format.h" // ZL_FrameHeaderInfo
 #include "openzl/shared/portability.h"
 #include "openzl/zl_buffer.h" // ZL_RBuffer
 #include "openzl/zl_common_types.h"
 #include "openzl/zl_data.h"   // ZL_Type
 #include "openzl/zl_errors.h" // ZL_Report
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

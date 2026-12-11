@@ -2,7 +2,12 @@
 #ifndef OPENZL_COMPRESS_GRAPHS_SPLIT_GRAPH_H
 #define OPENZL_COMPRESS_GRAPHS_SPLIT_GRAPH_H
 
+#include <stddef.h>
+
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
 
 /**
  * Invokes the custom node, and then passes each output to the corresponding

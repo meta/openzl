@@ -8,6 +8,8 @@
 
 #include "generic_numeric_ops.h"
 #include "numeric_extract.h"
+#include "numeric_features.h"
+#include "numeric_features_v2.h"
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS
