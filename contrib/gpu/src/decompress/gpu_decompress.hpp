@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -57,6 +58,10 @@ struct ParsedFrame {
     /// @c parseFrames makes of a device frame. Temporary: a device frame will
     /// hold only the ranges that its jump table lists.
     std::vector<HostRange> ranges_h;
+    /// 0 for a frame that parsed, which has at least one chunk. Otherwise the
+    /// @c ZL_ErrorCode that rejected the frame, which then has no header, no
+    /// host ranges, and no chunks.
+    uint32_t status = 0;
 };
 
 /**
@@ -254,14 +259,19 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
  * that full copy. Each frame keeps its device copy, if it has one, so the
  * decode does not upload it.
  *
+ * A frame that does not parse does not fail the call: the call appends it
+ * with its error code in @c ParsedFrame::status. Only a code that
+ * @c ZL_GPU_DCtx_decompress names as the code of a call error fails the call.
+ *
  * @param frames The frames, each with a host copy, a device copy, or both. Each
  * copy must stay valid while @p parsed refers to it.
  * @param stream Stream of the device that holds the device copies. Not used
  * when every frame has a host copy.
- * @returns Success, or an error: @c parameter_invalid if @p frames is empty or
- * a frame has no copy, or the error of the first frame that does not parse.
- * After an error, @p parsed can hold part of the frames, so the caller must
- * discard it.
+ * @returns Success, or an error of the whole call: @c parameter_invalid if
+ * @p frames is empty or a frame has no copy, the error of the copy of the
+ * frames that have only a device copy, or the error of a frame whose code is
+ * the code of a call error. After an error, @p parsed can hold part of the
+ * frames, so the caller must discard it.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  *
  * @note Only frame format version 21 and newer is supported.
@@ -275,8 +285,7 @@ ZL_Report parseFrames(
  * Same as the form without a pool, with core contexts from @p pool. Parses
  * the frames at the same time when @p executor is parallel, with one context
  * for each task. When no task throws, the result and the error do not depend
- * on @p executor: the error is the error of the first frame that does not
- * parse.
+ * on @p executor.
  */
 ZL_Report parseFrames(
         const Stream& stream,
@@ -294,25 +303,39 @@ ZL_Report parseFrames(
  * workspaces and the frames without a device copy. The DCTX of each chunk
  * comes from @p pool and goes back to it, also after an error.
  *
+ * Each frame is planned or rejected, as @c ZL_GPU_DCtx_decompress describes.
+ * A frame that parsing rejected keeps the code in its @c ParsedFrame::status.
+ * If a planning task fails with an error that is not a call error, the call
+ * rejects every frame of the task with that error.
+ *
  * @param dsts_d One device buffer per frame.
- * @param dstSizes Receives the decompressed size of each frame on success, or
- * is empty.
+ * @param dstSizes Receives the decompressed size of each frame on success, 0
+ * for a rejected frame, or is empty.
+ * @param frameStatuses_h Receives the outcome of each frame on success, as
+ * @c ZL_GPU_DCtx_decompress describes it, or is empty.
+ * @param failure_d The failure word of the call, as @c ZL_GPU_DCtx_decompress
+ * describes it.
  * @param frames Every copy of every frame must stay valid and unchanged until
  * the enqueued work has completed on @p stream, also after an error.
  * @param executor Prepares and plans the planning tasks at the same time when
- * it is parallel. The result and the error do not depend on it: the error is
- * the error of the first task that fails.
- * @returns The decompressed size of every frame together on success, or an
- * error. An empty batch, or @p dsts_d or a non-empty @p dstSizes of another
- * length than the number of frames, returns @c parameter_invalid. A frame with
- * more than one output, or with an output that is not serial, returns
- * @c temporaryLibraryLimitation.
+ * it is parallel. When no task throws, the result, the error, and the frame
+ * statuses do not depend on it: the error is the first call error in task
+ * order.
+ * @returns The decompressed size of the planned frames together on success,
+ * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
+ * empty batch, or @p dsts_d, a non-empty @p frameStatuses_h, or a non-empty
+ * @p dstSizes of another length than the number of frames, returns
+ * @c parameter_invalid. So do a null @p failure_d, a @p failure_d that is not
+ * aligned to 8 bytes, and more than @c UINT32_MAX frames, before any work is
+ * enqueued.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        poly::span<uint32_t> frameStatuses_h,
+        uint64_t* failure_d,
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
@@ -367,11 +390,16 @@ class DCtx {
      * @param dsts_d The output buffer of each frame.
      * @param dstSizes Receives the decompressed size of each frame, or is
      * empty.
+     * @param frameStatuses_h Receives the outcome of each frame: one entry
+     * per frame, or is empty.
+     * @param failure_d The failure word of the call.
      * @throws std::bad_alloc or openzl::Exception if an allocation fails.
      */
     ZL_Report decompress(
             poly::span<const poly::span<std::byte>> dsts_d,
             poly::span<size_t> dstSizes,
+            poly::span<uint32_t> frameStatuses_h,
+            uint64_t* failure_d,
             poly::span<const ZL_GPU_Frame> frames,
             void* stream);
 

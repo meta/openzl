@@ -2,7 +2,12 @@
 
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
 load("../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
@@ -13,6 +18,49 @@ cpp_library(
     headers = relative_headers(["cuda_error.cuh"]),
     header_namespace = "",
     exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# How a decode kernel reports bad data to the failure word of its call.
+cpp_library(
+    # @autodeps-skip
+    name = "failure_word",
+    headers = relative_headers(["failure_word.cuh"]),
+    header_namespace = "",
+    exported_deps = ["../../../..:zstronglib"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "failure_word_test",
+    srcs = ["tests/FailureWordTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../..:zstronglib",
+        "../device:cuda_device",
+        "../device:device",
+        "fbsource//third-party/googletest:gtest",
+        ":cuda_error",
+        ":cuda_launch",
+        ":cuda_raii",
+        ":failure_word",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # Generic CUDA RAII helpers (owning device pointers, timing events, stream-ordered

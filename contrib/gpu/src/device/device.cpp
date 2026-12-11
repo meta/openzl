@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/src/device/device.hpp"
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -24,14 +25,31 @@ ZL_Report Stream::copyToHostAndSynchronize(
     return device().doCopyToHostAndSynchronize(copies, native_);
 }
 
-ZL_Report Stream::decodeBatch(
+ZL_Report Stream::launchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
-        size_t scratchBytes) const
+        size_t scratchBytes,
+        uint64_t* failure_d) const
 {
-    return device().doDecodeBatch(
-            kernel, runs, scratch_d, scratchBytes, native_);
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            failure_d == nullptr
+                    || reinterpret_cast<uintptr_t>(failure_d) % 8 != 0,
+            parameter_invalid,
+            "The failure word is null or not aligned to 8 bytes");
+    if (descriptors_h.empty()) {
+        return ZL_returnSuccess();
+    }
+    return device().doLaunchBatch(
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure_d,
+            native_);
 }
 
 ZL_Report Stream::allocate(size_t size, size_t alignment, void*& ptr_d) const
@@ -116,11 +134,11 @@ ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::chooseDecodeBatches(
+ZL_Report Device::chooseDecodeShards(
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches) const
+        std::vector<DecodeShard>& shards) const
 {
-    return openzl::gpu::chooseDecodeBatches(decodeKernels_, runs, batches);
+    return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
 }
 
 ZL_Report Device::doCheckStream(void*)
@@ -140,14 +158,23 @@ ZL_Report Device::doJoin(void*, poly::span<const Stream>) noexcept
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::doDecodeBatch(
+ZL_Report Device::doLaunchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t* failure_d,
         void* native)
 {
-    return decodeBatchWith(kernel, runs, scratch_d, scratchBytes, native);
+    return launchBatchWith(
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure_d,
+            native);
 }
 
 } // namespace openzl::gpu
