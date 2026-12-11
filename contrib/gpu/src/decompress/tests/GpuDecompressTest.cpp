@@ -1339,6 +1339,10 @@ TEST(GPUDecompressTest, CApiFreesTheCallersStateWhenCreateFails)
 
 TEST(GPUDecompressTest, DCtxDecodesOnTheCallersExecutor)
 {
+    // The executor parses the 100 frames, then plans, binds, and frees their
+    // two planning tasks at the same time, twice. This fails if a task reads
+    // another frame's bytes, writes to another frame's output, or skips the
+    // caller's executor.
     constexpr size_t kNumFrames = 100;
     std::vector<std::string> values;
     std::vector<std::string> frames;
@@ -1554,7 +1558,7 @@ TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
 TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
 {
     // 200 adjacent host frames make four planning tasks; each task needs a
-    // non-zero workspace (2-byte aligned bf16 output plus kernel scratch).
+    // non-zero workspace (2-byte aligned bf16 output) and batch scratch.
     constexpr size_t kNumFrames = 200;
     constexpr size_t kFrameSize = 100;
     const std::string values    = patternOf(kFrameSize, 3);
@@ -1589,13 +1593,34 @@ TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
             {
                     .name    = "float_deconstruct.test",
                     .accepts = [](const gpu::CodecRunInfo&) { return true; },
-                    .scratchSize =
-                            [](poly::span<const gpu::CodecRunInfo>,
-                               gpu::ScratchSize& size) {
-                                size = { .bytes = 128, .alignment = 16 };
+                    .measure =
+                            [](poly::span<const gpu::CodecRunInfo> runs,
+                               gpu::ShardMeasure& measure) {
+                                measure = {
+                                    .scratch = { .numDescriptors = runs.size(),
+                                                 .extraBytes     = 32 },
+                                };
                                 return ZL_returnSuccess();
                             },
-                    .decode = [](poly::span<const gpu::BoundCodecRun>,
+                    .choose =
+                            [](poly::span<const gpu::ShardMeasure>,
+                               gpu::BatchChoices& choices) {
+                                choices = { .descriptorSize = sizeof(uint32_t),
+                                            .alignment      = 16 };
+                                return ZL_returnSuccess();
+                            },
+                    .describe =
+                            [](const gpu::BatchChoices&,
+                               poly::span<const gpu::BoundCodecRun>,
+                               poly::span<std::byte> descriptors_h) {
+                                std::fill(
+                                        descriptors_h.begin(),
+                                        descriptors_h.end(),
+                                        std::byte{ 0 });
+                                return ZL_returnSuccess();
+                            },
+                    .launch = [](const gpu::BatchChoices&,
+                                 poly::span<const std::byte>,
                                  void*,
                                  size_t,
                                  void*) { return ZL_returnSuccess(); },
