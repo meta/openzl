@@ -448,18 +448,26 @@ class CudaDevice final : public Device {
                 copies, static_cast<cudaStream_t>(native));
     }
 
-    ZL_Report doDecodeBatch(
+    ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
+            uint64_t* failure_d,
             void* native) override
     {
         // Clears only an error that the batch set. An error that the caller
         // left pending before the call stays for the caller.
         cudaError_t const pending = cudaPeekAtLastError();
-        ZL_Report const result    = Device::doDecodeBatch(
-                kernel, runs, scratch_d, scratchBytes, native);
+        ZL_Report const result    = Device::doLaunchBatch(
+                kernel,
+                choices,
+                descriptors_h,
+                scratch_d,
+                scratchBytes,
+                failure_d,
+                native);
         if (cudaPeekAtLastError() != pending) {
             clearLastError();
         }
