@@ -50,23 +50,20 @@ ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
  * pool, so no memory is reused from one call to the next. To decode many
  * batches, keep one device from `ZL_GPU_Device_createCuda` and one context.
  *
- * @param frameStatuses_h Receives the outcome of each frame, as
- * `ZL_GPU_DCtx_decompress` describes it, or NULL.
- * @param failure_d The failure word of the call, in device memory of the
- * current device, as `ZL_GPU_DCtx_decompress` describes it.
+ * @param status The status outputs of the call, with device buffers of the
+ * current device, as `ZL_GPU_DCtx_decompress` describes them.
  * @param stream CUDA stream of the current device, NULL for the default
  * stream, `cudaStreamLegacy`, or `cudaStreamPerThread`.
- * @returns The decompressed size of the planned frames together, or an error,
- * as `ZL_GPU_DCtx_decompress` returns them.
+ * @returns The number of frames that planning accepted, or an error, as
+ * `ZL_GPU_DCtx_decompress` returns them.
  */
 ZL_Report ZL_CUDA_decompress(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
-        uint32_t* frameStatuses_h,
-        uint64_t* failure_d,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
+        const ZL_GPU_DecodeStatus* status,
         cudaStream_t stream);
 
 #ifdef __cplusplus
