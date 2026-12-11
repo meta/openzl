@@ -192,7 +192,17 @@ async function* measure(job, {zliPath, zstdBenchmarkPath, inputPath, readInput, 
       })) {
         yield 'error' in outcome
           ? {type: 'failure', failure: {job, candidate: outcome.candidate, message: messageOf(outcome.error)}}
-          : {type: 'result', result: {...withThroughput(outcome.measurement), job, candidate: outcome.candidate}};
+          : {
+              type: 'result',
+              result: {
+                ...withThroughput(outcome.measurement),
+                job,
+                candidate: outcome.candidate,
+                ...(outcome.serializedCompressor === undefined
+                  ? {}
+                  : {serializedCompressor: outcome.serializedCompressor}),
+              },
+            };
       }
       return;
     case 'zstd': {

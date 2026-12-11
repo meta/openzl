@@ -50,7 +50,7 @@ const KILL_GRACE_MS = 2000;
  * One measurement of an OpenZL job, or why one of its trained candidates could
  * not be measured.
  *
- * @typedef {{candidate: Candidate | null; measurement: ZliMeasurement} | {candidate: Candidate; error: unknown}} OpenZLOutcome
+ * @typedef {{candidate: Candidate | null; measurement: ZliMeasurement; serializedCompressor?: Uint8Array} | {candidate: Candidate; error: unknown}} OpenZLOutcome
  */
 
 /**
@@ -441,17 +441,17 @@ async function* measureOpenZL(
       const candidate = {index: index + 1, total: candidatePaths.length};
       const csvPath = path.join(workDirectory, `candidate-${index}.csv`);
       let measurement;
+      let serializedCompressor;
       try {
         measurement = await benchmark(zliPath, input, ['--compressor', candidatePath], job, csvPath, context);
+        serializedCompressor = new Uint8Array(await fs.readFile(candidatePath, {signal}));
       } catch (error) {
-        // A cancel is not this candidate failing: it ends the job.
-        if (signal?.aborted) {
-          throw error;
-        }
+        // An aborted read can throw its own AbortError rather than signal.reason.
+        signal?.throwIfAborted();
         yield {candidate, error};
         continue;
       }
-      yield {candidate, measurement};
+      yield {candidate, measurement, serializedCompressor};
     }
   } finally {
     await removeScratch(workDirectory);
