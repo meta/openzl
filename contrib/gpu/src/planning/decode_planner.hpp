@@ -76,7 +76,7 @@ struct PreparedGpuChunkView {
  * frame header returns @c corruption, or
  * @c integerOverflow if the chunk sizes overflow. A numeric final output with
  * a width that core rejects returns @c streamParameter_invalid, as in core. A
- * codec run that reads a final output returns @c graph_invalid.
+ * codec run that reads a final output returns @c corruption.
  */
 Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks);
 

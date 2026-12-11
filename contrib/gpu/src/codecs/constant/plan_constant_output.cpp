@@ -32,7 +32,8 @@ ZL_Report planConstantOutputs(
     ZL_ERR_IF_EQ(input.shape.eltWidth, 0, corruption);
     ZL_ERR_IF_LT(
             input.availableStorage.dataBytes, input.shape.eltWidth, corruption);
-    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, invalidTransform);
+    // The registry calls this planner only for its own transforms.
+    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, logicError);
     switch (codec.transform.trid) {
         case ZL_StandardTransformID_constant_serial:
             ZL_ERR_IF_NE(input.shape.type, ZL_Type_serial, corruption);
@@ -41,7 +42,7 @@ ZL_Report planConstantOutputs(
             ZL_ERR_IF_NE(input.shape.type, ZL_Type_struct, corruption);
             break;
         default:
-            ZL_ERR(invalidTransform);
+            ZL_ERR(logicError);
     }
 
     // The codec header encodes the output element count as a varint.
