@@ -609,37 +609,62 @@ std::string legacyFrameOf(const std::string& input)
 
 TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
 {
-    // Frame 1 has a format version below 21, and frame 3 loses the end of its
-    // chunk list. The call must reject both, decode the other frames byte for
-    // byte, and never write the buffers of the rejected frames.
+    // Three frames fail: one with a format version below 21, one that loses
+    // the end of its chunk list, and one with a codec that has no GPU kernel,
+    // which fails in the planning task of the other frames. The call must
+    // reject only those three, decode the other frames byte for byte, and
+    // never write the buffers of the rejected frames.
+    struct Case {
+        std::string frame;
+        size_t capacity;
+        uint32_t status;
+        /// The decoded bytes, or empty for a rejected frame.
+        std::string expected;
+    };
     const MixedFrames mixed = makeMixedFrames();
     std::string truncated   = storedFrameOf(patternBytes(500, 3));
     truncated.pop_back();
-    const std::vector<std::string> frames{
-        mixed.frames[0], legacyFrameOf(patternBytes(800, 5)),
-        mixed.frames[1], truncated,
-        mixed.frames[2],
-    };
-    const std::vector<size_t> capacities{
-        mixed.expected[0].size(), 800, mixed.expected[1].size(), 500,
-        mixed.expected[2].size(),
+    std::vector<float> floats(20000);
+    for (size_t i = 0; i < floats.size(); ++i) {
+        floats[i] = static_cast<float>(i) * 0.5F;
+    }
+    Compressor compressor;
+    const std::string noKernel = testkit::makeFrameNodeToStore(
+            compressor,
+            nodes::Float32Deconstruct::node,
+            Input::refNumeric<float>(floats.data(), floats.size()));
+    const std::vector<Case> cases{
+        { mixed.frames[0], mixed.expected[0].size(), 0, mixed.expected[0] },
+        { legacyFrameOf(patternBytes(800, 5)),
+          800,
+          ZL_ErrorCode_formatVersion_unsupported,
+          {} },
+        { mixed.frames[1], mixed.expected[1].size(), 0, mixed.expected[1] },
+        { truncated, 500, ZL_ErrorCode_srcSize_tooSmall, {} },
+        { noKernel,
+          floats.size() * sizeof(float),
+          ZL_ErrorCode_temporaryLibraryLimitation,
+          {} },
+        { mixed.frames[2], mixed.expected[2].size(), 0, mixed.expected[2] },
     };
     const CudaStream stream;
     std::vector<ZL_GPU_Frame> sources;
+    std::vector<size_t> capacities;
     std::vector<DevicePtr<std::byte>> dsts;
     std::vector<void*> dsts_d;
-    for (size_t f = 0; f < frames.size(); ++f) {
+    for (const Case& c : cases) {
         sources.push_back(
                 { .src_d   = nullptr,
-                  .src_h   = frames[f].data(),
-                  .srcSize = frames[f].size() });
-        dsts.push_back(deviceAlloc<std::byte>(capacities[f]));
+                  .src_h   = c.frame.data(),
+                  .srcSize = c.frame.size() });
+        capacities.push_back(c.capacity);
+        dsts.push_back(deviceAlloc<std::byte>(c.capacity));
         ZL_CUDA_CHECK(cudaMemsetAsync(
-                dsts.back().get(), 0x5a, capacities[f], stream.get()));
+                dsts.back().get(), 0x5a, c.capacity, stream.get()));
         dsts_d.push_back(dsts.back().get());
     }
-    std::vector<size_t> dstSizes(frames.size(), 7);
-    std::vector<uint32_t> statuses(frames.size(), 9);
+    std::vector<size_t> dstSizes(cases.size(), 7);
+    std::vector<uint32_t> statuses(cases.size(), 9);
     const DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
     ZL_CUDA_CHECK(cudaMemsetAsync(
             failure_d.get(), 0, sizeof(uint64_t), stream.get()));
@@ -657,27 +682,17 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(
-            statuses,
-            (std::vector<uint32_t>{ 0,
-                                    ZL_ErrorCode_formatVersion_unsupported,
-                                    0,
-                                    ZL_ErrorCode_srcSize_tooSmall,
-                                    0 }));
-    EXPECT_EQ(
-            dstSizes,
-            (std::vector<size_t>{ mixed.expected[0].size(),
-                                  0,
-                                  mixed.expected[1].size(),
-                                  0,
-                                  mixed.expected[2].size() }));
-    EXPECT_EQ(
             deviceBytes(failure_d.get(), sizeof(uint64_t)),
             std::string(sizeof(uint64_t), '\0'));
-    EXPECT_EQ(deviceBytes(dsts_d[0], capacities[0]), mixed.expected[0]);
-    EXPECT_EQ(deviceBytes(dsts_d[1], capacities[1]), std::string(800, '\x5a'));
-    EXPECT_EQ(deviceBytes(dsts_d[2], capacities[2]), mixed.expected[1]);
-    EXPECT_EQ(deviceBytes(dsts_d[3], capacities[3]), std::string(500, '\x5a'));
-    EXPECT_EQ(deviceBytes(dsts_d[4], capacities[4]), mixed.expected[2]);
+    for (size_t f = 0; f < cases.size(); ++f) {
+        const Case& c = cases[f];
+        EXPECT_EQ(statuses[f], c.status) << "frame " << f;
+        EXPECT_EQ(dstSizes[f], c.expected.size()) << "frame " << f;
+        EXPECT_EQ(
+                deviceBytes(dsts_d[f], c.capacity),
+                c.status == 0 ? c.expected : std::string(c.capacity, '\x5a'))
+                << "frame " << f;
+    }
 }
 
 TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
