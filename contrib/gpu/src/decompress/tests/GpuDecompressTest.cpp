@@ -1558,7 +1558,7 @@ TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
 TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
 {
     // 200 adjacent host frames make four planning tasks; each task needs a
-    // non-zero workspace (2-byte aligned bf16 output plus kernel scratch).
+    // non-zero workspace (2-byte aligned bf16 output) and batch scratch.
     constexpr size_t kNumFrames = 200;
     constexpr size_t kFrameSize = 100;
     const std::string values    = patternOf(kFrameSize, 3);
