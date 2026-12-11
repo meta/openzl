@@ -13,10 +13,8 @@ import type {CompressorName} from './compressors.ts';
  * - Colours belong under `semanticTokens`, not `tokens`. The latter is the
  *   primitive layer and holds one value per entry, so a palette defined there
  *   cannot express dark mode at all.
- * - Dark variants hang off `_osDark`, which Chakra maps to
- *   `@media (prefers-color-scheme: dark)`. `_dark` keys off a colour-mode class
- *   instead and needs a provider this app does not mount, so it would silently
- *   never match.
+ * - Dark mode follows the OS setting. Note the app has no dark mode toggle
+ * itself, use   `_osDark` for dark variants.
  * - The `pg` prefix keeps these clear of Chakra's own semantic colours, which
  *   already claim bare names such as `border`, `bg` and `fg`.
  *
@@ -27,6 +25,12 @@ import type {CompressorName} from './compressors.ts';
  * headings, which are too small to qualify for the large-text threshold.
  */
 const playgroundConfig = defineConfig({
+  // Point Chakra's built-in colours at the OS setting too, so dark mode settings
+  // in browsers are applied.
+  conditions: {
+    light: '@media (prefers-color-scheme: light)',
+    dark: '@media (prefers-color-scheme: dark)',
+  },
   globalCss: {
     html: {scrollbarGutter: 'stable'},
   },
@@ -61,6 +65,21 @@ const playgroundConfig = defineConfig({
     },
     semanticTokens: {
       colors: {
+        // Update Chakra's default colours to follow playground
+        bg: {
+          DEFAULT: {value: '{colors.pg.pageBg}'},
+          panel: {value: '{colors.pg.surface}'},
+          subtle: {value: '{colors.pg.canvas}'},
+          muted: {value: '{colors.pg.chip}'},
+        },
+        fg: {
+          DEFAULT: {value: '{colors.pg.ink}'},
+          muted: {value: '{colors.pg.muted}'},
+          subtle: {value: '{colors.pg.faint}'},
+        },
+        border: {
+          DEFAULT: {value: '{colors.pg.border}'},
+        },
         pg: {
           // Surfaces
           pageBg: {value: {base: '#ffffff', _osDark: '#1f2129'}},
