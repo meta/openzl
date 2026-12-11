@@ -350,9 +350,9 @@ TEST(DecodeExecutorTest, ChoosesEveryKernelWhilePlanning)
     const PlannedDecode decode =
             valueOf(planDecodeExecution(device, frame.views()));
 
-    ASSERT_EQ(decode.batches.size(), 2);
-    EXPECT_EQ(decode.batches[0].codecRuns.size(), 2);
-    EXPECT_EQ(decode.batches[1].codecRuns.size(), 2);
+    ASSERT_EQ(decode.shards.size(), 2);
+    EXPECT_EQ(decode.shards[0].codecRuns.size(), 2);
+    EXPECT_EQ(decode.shards[1].codecRuns.size(), 2);
     const std::vector<std::string> expected{ "scratch 2", "scratch 2" };
     EXPECT_EQ(device.events, expected);
 }
