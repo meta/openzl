@@ -789,6 +789,44 @@ class InvalidChunkSizeTest(unittest.TestCase):
         self.assertNotEqual(result, 0, "CLI should reject invalid suffix 'XYZ'")
 
 
+class OutputWriteFailureTest(unittest.TestCase):
+    """
+    Test that a failed write of the output file makes the CLI fail, even
+    when the output is small enough to sit in the stream buffer until close.
+    """
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.tmpdir, True))
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_small_output_to_full_device_fails(self):
+        sample_path = os.path.join(self.tmpdir, "small.txt")
+        with open(sample_path, "wb") as f:
+            f.write(b"hello world\n")
+
+        result = command_utils.execute_command(
+            f"compress {sample_path} --profile serial -o /dev/full"
+        )
+        self.assertNotEqual(
+            result, 0, "compress must fail when the output cannot be written"
+        )
+
+        compressed_path = os.path.join(self.tmpdir, "small.txt.zl")
+        self.assertEqual(
+            command_utils.execute_command(
+                f"compress {sample_path} --profile serial -o {compressed_path}"
+            ),
+            0,
+        )
+        result = command_utils.execute_command(
+            f"decompress {compressed_path} -o /dev/full"
+        )
+        self.assertNotEqual(
+            result, 0, "decompress must fail when the output cannot be written"
+        )
+
+
 class VersionTest(unittest.TestCase):
     """Test that --version and -V flags work correctly."""
 
