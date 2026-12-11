@@ -116,11 +116,11 @@ ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::chooseDecodeBatches(
+ZL_Report Device::chooseDecodeShards(
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches) const
+        std::vector<DecodeShard>& shards) const
 {
-    return openzl::gpu::chooseDecodeBatches(decodeKernels_, runs, batches);
+    return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
 }
 
 ZL_Report Device::doCheckStream(void*)
