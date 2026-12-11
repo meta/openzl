@@ -139,17 +139,17 @@ struct DecodeKernel {
 };
 
 /**
- * Runs of one wave that one kernel decodes in one call.
+ * One decode's codec runs that share a kernel in a single wave.
  *
- * The work schedule puts each run in a wave after its producers, so the runs of
- * one wave are independent. A kernel decodes one codec, so a batch never mixes
- * codecs. Runs of one codec that need different kernels, such as two element
- * types, go to different batches.
+ * A batch launch executes one or more shards together. Because the work
+ * schedule places every run after its producers, runs within a wave are
+ * independent. Each kernel handles one codec variant, so runs that select
+ * different kernels go into separate shards.
  */
-struct DecodeBatch {
+struct DecodeShard {
     const DecodeKernel* kernel = nullptr;
-    /// Indexes of the batch's runs among the runs that were batched, in
-    /// their order.
+    /// Indices into the input run span passed to @c chooseDecodeShards,
+    /// preserved in input order.
     std::vector<size_t> runs;
 };
 
