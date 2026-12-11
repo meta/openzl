@@ -44,6 +44,7 @@ const resultSchema = z.object({
   decompressMs: duration,
   compressMBps: throughput,
   decompressMBps: throughput,
+  serializedCompressor: z.instanceof(Uint8Array).optional(),
 });
 
 /** The browser worker's `RunMessage`s, and what only the desktop worker sends. */
