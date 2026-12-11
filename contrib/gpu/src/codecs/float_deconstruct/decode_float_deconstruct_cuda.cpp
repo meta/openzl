@@ -133,14 +133,14 @@ ZL_Report reportLaunch(Launch&& launch)
  * @p descriptors_h. Because each descriptor is already bounded by
  * @c kBf16DefaultMaxSliceElts, @c bf16DeconDecode keeps each descriptor as one
  * slice. Every input decodes to some output, so the kernel finds no
- * bad data and never sets the failure word.
+ * bad data and never reports a failure.
  */
 ZL_Report launchSlices(
         const BatchChoices&,
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t* /* failure_d */,
+        FailureOutputs /* failure */,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);

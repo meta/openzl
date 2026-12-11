@@ -49,6 +49,14 @@ uint64_t* failureWord()
     return &word;
 }
 
+/// Failure outputs for the tests that read neither buffer. The test device
+/// uses host memory as device memory.
+FailureOutputs failureOutputs()
+{
+    static uint32_t frameStatuses[64] = {};
+    return { .word_d = failureWord(), .frameStatuses_d = frameStatuses };
+}
+
 ZL_Report record(
         const char* kernel,
         poly::span<const std::byte> descriptors_h,
@@ -81,7 +89,7 @@ ZL_Report launchAsFast(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t*,
+        FailureOutputs,
         void* stream)
 {
     return record("fast", descriptors_h, scratch_d, scratchBytes, stream);
@@ -92,7 +100,7 @@ ZL_Report launchAsFallback(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t*,
+        FailureOutputs,
         void* stream)
 {
     return record("fallback", descriptors_h, scratch_d, scratchBytes, stream);
@@ -103,7 +111,7 @@ ZL_Report fail(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t*,
+        FailureOutputs,
         void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -115,7 +123,7 @@ ZL_Report limit(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t*,
+        FailureOutputs,
         void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -279,7 +287,7 @@ TEST_F(DecodeDispatchTest, PassesTheDescriptorsScratchAndStreamToTheKernel)
             descriptorsOf(runIds),
             &marker[0],
             64,
-            failureWord(),
+            failureOutputs(),
             &marker[1]);
 
     ASSERT_FALSE(ZL_isError(result));
@@ -300,7 +308,7 @@ TEST_F(DecodeDispatchTest, ForwardsAKernelError)
             descriptorsOf(runIds),
             nullptr,
             0,
-            failureWord(),
+            failureOutputs(),
             nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
@@ -319,7 +327,7 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
             descriptorsOf(runIds),
             nullptr,
             0,
-            failureWord(),
+            failureOutputs(),
             nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
@@ -329,7 +337,7 @@ TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
 {
     // This fails if an empty batch reaches a kernel.
     ZL_Report const result = launchBatchWith(
-            kFast, BatchChoices{}, {}, nullptr, 0, failureWord(), nullptr);
+            kFast, BatchChoices{}, {}, nullptr, 0, failureOutputs(), nullptr);
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_TRUE(launched().empty());
