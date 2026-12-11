@@ -76,14 +76,15 @@ class Stream {
      *
      * @p kernel must come from this device's @c chooseDecodeShards.
      * @p scratch_d must hold @p scratchBytes bytes laid out per
-     * @c BatchChoices, and @p failure_d is the failure word, as
-     * @c DecodeKernel::launch describes. @p descriptors_h may be reused after
-     * this call returns; all device buffers must remain valid until the stream
-     * completes.
+     * @c BatchChoices, and @p failure holds the failure word and the frame
+     * status array, as @c DecodeKernel::launch describes. @p descriptors_h may
+     * be reused after this call returns; all device buffers must remain valid
+     * until the stream completes.
      *
-     * @returns Success, @c parameter_invalid if @p failure_d is null or not
-     * aligned to 8 bytes, or a kernel error (synchronization is required before
-     * freeing device buffers). Converts @c temporaryLibraryLimitation to
+     * @returns Success, @c parameter_invalid if @p failure does not meet
+     * @c hasValidFailureOutputs, or a kernel error (synchronization is
+     * required before freeing device buffers). Converts
+     * @c temporaryLibraryLimitation to
      * @c transform_executionFailure.
      */
     ZL_Report launchBatch(
@@ -92,7 +93,7 @@ class Stream {
             poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
-            uint64_t* failure_d) const;
+            FailureOutputs failure) const;
 
     /**
      * Allocates @p size bytes of device memory in the order of this stream.
@@ -307,7 +308,7 @@ class Device {
             poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
-            uint64_t* failure_d,
+            FailureOutputs failure,
             void* native);
 
    private:

@@ -38,9 +38,10 @@ ZL_Report launchRuns(
         const Stream& stream,
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs,
-        uint64_t* failure_d)
+        FailureOutputs failure)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(!hasValidFailureOutputs(failure), parameter_invalid);
     std::vector<CodecRunInfo> info;
     info.reserve(runs.size());
     for (const BoundCodecRun& run : runs) {
@@ -93,7 +94,7 @@ ZL_Report launchRuns(
     ZL_ERR_IF_ERR(stream.allocate(scratchBytes, choices.alignment, scratch_d));
     const DeallocateOnExit freeScratch{ stream, scratch_d };
     return stream.launchBatch(
-            kernel, choices, descriptors_h, scratch_d, scratchBytes, failure_d);
+            kernel, choices, descriptors_h, scratch_d, scratchBytes, failure);
 }
 
 } // namespace openzl::gpu::testkit

@@ -234,8 +234,10 @@ typedef struct {
      * Required. The frame status array of the call: one `uint32_t` per frame
      * in device memory of the context's device, aligned to 4 bytes. The call
      * initializes the array in stream order: entry i is 0 for a planned frame,
-     * or the code that rejected frame i. Keep the array valid until the work of
-     * the call completes, and read it only after that work completes.
+     * or the code that rejected frame i. A kernel that finds bad data in a
+     * planned frame sets the frame's entry to the code, only if the entry
+     * holds 0. Keep the array valid until the work of the call completes, and
+     * read it only after that work completes.
      */
     uint32_t* frameStatuses_d;
     /**
@@ -297,8 +299,8 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *
  * Each frame has one of three outcomes:
  * - Planned: the call enqueues the decode of frame i. A kernel that finds bad
- *   data in the frame reports it in the failure word. A planned frame is not
- *   a decoded frame.
+ *   data in the frame reports it in the failure word and in the frame's entry
+ *   of `frameStatuses_d`. A planned frame is not a decoded frame.
  * - Rejected: planning cannot decode frame i on the GPU, so the caller must
  *   decode it on the CPU. The CPU decides whether the frame is corrupt.
  *   Reasons include a frame format version below 21
@@ -316,7 +318,7 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *
  * A planner or kernel of any GPU backend must find each frame that needs the
  * CPU while the call plans, and reject the frame there. After planning, a
- * failure goes only to the failure word.
+ * failure goes only to the failure word and the device statuses.
  *
  * A caller checks the result in this order:
  *
@@ -334,12 +336,13 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *     if (ZL_GPU_failureIsSet(word)) {
  *         // A kernel found bad data:
  *         // ZL_GPU_failureCode(word) and ZL_GPU_failureFrameIndex(word)
- *         // name the first report.
+ *         // name the first report, and frameStatuses_d names each failed
+ *         // frame.
  *     }
  *
  * A consumer on the GPU does not need the host wait. A kernel that the caller
  * enqueues later on the same @p stream sees the word and the statuses that
- * the call left, in stream order:
+ * the call's work left, in stream order:
  *
  *     __global__ void consume(const uint64_t* failure,
  *                             const uint32_t* frameStatuses, ...)
@@ -347,6 +350,8 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *         // A set word is nonzero (see ZL_GPU_failureIsSet). The helpers
  *         // of this header are host functions.
  *         if (*failure != 0) {
+ *             // Skip, or check frameStatuses[i] for each frame i that it
+ *             // reads.
  *             return;
  *         }
  *         ...
@@ -358,8 +363,8 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * not plan has no output, and its entry holds the planning code.
  *
  * Use an output only after the work on @p stream completes without a runtime
- * error. Then the output of a planned frame is usable if the word is 0. A
- * word of 0 does not prove that the
+ * error. Then the output of a planned frame is usable if its entry of
+ * `frameStatuses_d` is 0. A word of 0 does not prove that the
  * frames are intact: the decoder does not verify checksums on the GPU, and the
  * kernels find only some corruption. If the caller knows the decompressed size
  * of a planned frame, it must compare @p dstSizes[i] with that size, and

@@ -19,14 +19,14 @@ namespace openzl::gpu::testkit {
  * Allocates and frees batch scratch on @p stream. Intended for kernel unit
  * tests that do not construct a full @c DecodePlan.
  *
- * @param failure_d The failure word that the launch gets, as
- * @c DecodeKernel::launch describes it.
+ * @param failure The failure word and the frame status array that the launch
+ * gets, as @c DecodeKernel::launch describes them.
  * @returns Success, or the first kernel or stream error.
  */
 ZL_Report launchRuns(
         const Stream& stream,
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs,
-        uint64_t* failure_d);
+        FailureOutputs failure);
 
 } // namespace openzl::gpu::testkit
