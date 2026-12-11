@@ -31,6 +31,21 @@ std::vector<size_t> outputSizesOf(
         size_t numFinalOutputs);
 
 /**
+ * Checks @p outputs, one buffer for the data of each final output of
+ * @p layout, in final-output order, against the destination arenas of the
+ * layout.
+ *
+ * @returns Success; @c dstCapacity_tooSmall; @c parameter_invalid if
+ * @p outputs has no buffer for a final output of the layout, or if a buffer is
+ * null or not aligned as the layout requires; or
+ * @c temporaryLibraryLimitation if the layout puts the string lengths of a
+ * final output in a caller buffer, which one buffer per output cannot supply.
+ */
+ZL_Report checkOutputBuffers(
+        const AllocationLayout& layout,
+        poly::span<const poly::span<std::byte>> outputs);
+
+/**
  * Places @p size bytes at the first multiple of @p alignment, a power of two,
  * at or after @p end, and moves @p end past them.
  *
@@ -67,12 +82,10 @@ class DecodeResources {
      * arena.
      *
      * @param layout It must outlive the result.
-     * @returns The resources; @c dstCapacity_tooSmall; @c parameter_invalid
-     * if @p buffers has no buffer for a final output of the layout, if a
-     * buffer is null or not aligned as the layout requires, or if the
-     * workspace arenas do not fit in the workspace buffer; or
-     * @c temporaryLibraryLimitation if the layout puts the string lengths of a
-     * final output in a caller buffer, which @c DecodeBuffers cannot supply.
+     * @returns The resources; an error of @c checkOutputBuffers for the
+     * output buffers; @c parameter_invalid if the workspace buffer is null or
+     * the workspace arenas do not fit in it; or @c integerOverflow if the
+     * workspace size does not fit in @c size_t.
      */
     static Result<DecodeResources> create(
             const AllocationLayout& layout,
