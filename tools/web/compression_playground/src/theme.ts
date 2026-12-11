@@ -13,10 +13,8 @@ import type {CompressorName} from './compressors.ts';
  * - Colours belong under `semanticTokens`, not `tokens`. The latter is the
  *   primitive layer and holds one value per entry, so a palette defined there
  *   cannot express dark mode at all.
- * - Dark variants hang off `_osDark`, which Chakra maps to
- *   `@media (prefers-color-scheme: dark)`. `_dark` keys off a colour-mode class
- *   instead and needs a provider this app does not mount, so it would silently
- *   never match.
+ * - Dark mode follows the OS setting. Note the app has no dark mode toggle
+ * itself, use   `_osDark` for dark variants.
  * - The `pg` prefix keeps these clear of Chakra's own semantic colours, which
  *   already claim bare names such as `border`, `bg` and `fg`.
  *
@@ -27,6 +25,12 @@ import type {CompressorName} from './compressors.ts';
  * headings, which are too small to qualify for the large-text threshold.
  */
 const playgroundConfig = defineConfig({
+  // Point Chakra's built-in colours at the OS setting too, so dark mode settings
+  // in browsers are applied.
+  conditions: {
+    light: '@media (prefers-color-scheme: light)',
+    dark: '@media (prefers-color-scheme: dark)',
+  },
   globalCss: {
     html: {scrollbarGutter: 'stable'},
   },
@@ -61,6 +65,21 @@ const playgroundConfig = defineConfig({
     },
     semanticTokens: {
       colors: {
+        // Update Chakra's default colours to follow playground
+        bg: {
+          DEFAULT: {value: '{colors.pg.pageBg}'},
+          panel: {value: '{colors.pg.surface}'},
+          subtle: {value: '{colors.pg.canvas}'},
+          muted: {value: '{colors.pg.chip}'},
+        },
+        fg: {
+          DEFAULT: {value: '{colors.pg.ink}'},
+          muted: {value: '{colors.pg.muted}'},
+          subtle: {value: '{colors.pg.faint}'},
+        },
+        border: {
+          DEFAULT: {value: '{colors.pg.border}'},
+        },
         pg: {
           // Surfaces
           pageBg: {value: {base: '#ffffff', _osDark: '#1f2129'}},
@@ -116,15 +135,6 @@ const playgroundConfig = defineConfig({
           barCompress: {value: {base: '#2563eb', _osDark: '#60a5fa'}},
           barDecompress: {value: {base: '#8b5cf6', _osDark: '#a78bfa'}},
 
-          // Frontier tags. `tagRatioFg` is darker than Figma's #16a34a for the
-          // same reason `pg.muted` is: that value reaches only 3.00:1 on the
-          // wash behind it, and the tag is 11px. Dark foregrounds are lifted
-          // off Figma's too, which were picked against a light background.
-          tagRatioBg: {value: {base: '#dcfce7', _osDark: '#14432a'}},
-          tagRatioFg: {value: {base: '#15803d', _osDark: '#6ee7a8'}},
-          tagBalancedBg: {value: {base: '#fff7ed', _osDark: '#43290f'}},
-          tagBalancedFg: {value: {base: '#c2410c', _osDark: '#fdba74'}},
-          tagSpeedBg: {value: {base: '#eff6ff', _osDark: '#1e3a5f'}},
           tagSpeedFg: {value: {base: '#1d4ed8', _osDark: '#93c5fd'}},
         },
       },
