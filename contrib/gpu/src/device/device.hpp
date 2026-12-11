@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -70,25 +71,28 @@ class Stream {
             poly::span<const DeviceToHostCopy> copies) const;
 
     /**
-     * Enqueues the decode of @p runs with @p kernel, and returns without
-     * waiting for the device.
+     * Enqueues a batch decode with @p kernel on this stream and returns
+     * without waiting for the device. Empty @p descriptors_h is a no-op.
      *
-     * @p kernel comes from this device's @c chooseDecodeBatches, and @p runs
-     * are the runs of that batch with addresses. @p scratch_d holds
-     * @p scratchBytes bytes, as @c DecodeKernel::decode describes. Host memory
-     * that @p runs references may be reused when this returns. Device buffers
-     * must stay valid until the work on this stream completes.
+     * @p kernel must come from this device's @c chooseDecodeShards.
+     * @p scratch_d must hold @p scratchBytes bytes laid out per
+     * @c BatchChoices, and @p failure_d is the failure word, as
+     * @c DecodeKernel::launch describes. @p descriptors_h may be reused after
+     * this call returns; all device buffers must remain valid until the stream
+     * completes.
      *
-     * @returns Success, or a kernel's error, after which earlier work may still
-     * be running, so the caller must synchronize this stream before freeing its
-     * buffers. A kernel's @c temporaryLibraryLimitation becomes
+     * @returns Success, @c parameter_invalid if @p failure_d is null or not
+     * aligned to 8 bytes, or a kernel error (synchronization is required before
+     * freeing device buffers). Converts @c temporaryLibraryLimitation to
      * @c transform_executionFailure.
      */
-    ZL_Report decodeBatch(
+    ZL_Report launchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
-            size_t scratchBytes) const;
+            size_t scratchBytes,
+            uint64_t* failure_d) const;
 
     /**
      * Allocates @p size bytes of device memory in the order of this stream.
@@ -141,6 +145,23 @@ class Stream {
      * may still be running.
      */
     ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy> copies) const;
+
+    /**
+     * Writes the planning outcome of each frame to @p frameStatuses_d in
+     * stream order: @p numFrames entries, 0 for a planned frame or the code
+     * that rejected the frame.
+     *
+     * An empty @p frameStatuses_h means that every frame planned. Otherwise
+     * the span has one entry per frame. @p frameStatuses_d must be aligned to
+     * 4 bytes, and must stay valid until the work on this stream completes,
+     * also after an error. The host span can be reused when this call
+     * returns. With no frames, it enqueues nothing. More than @c UINT32_MAX
+     * frames return @c parameter_invalid.
+     */
+    ZL_Report initializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            size_t numFrames) const;
 
     /**
      * Sets @p branches to @p count streams of this device, whose work starts
@@ -223,22 +244,20 @@ class Device {
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
     /**
-     * Chooses the first kernel in this device's table that accepts each run,
-     * and groups the runs that choose the same kernel into one batch, as the
-     * free function @c chooseDecodeBatches does.
+     * Selects the first accepting kernel in this device's table for each run
+     * and groups runs by kernel into shards (see @c chooseDecodeShards).
      *
-     * Reads no device memory, so binding can choose every kernel before any
-     * memory is allocated. The chosen kernels live as long as this device.
+     * Reads no device memory. Returned kernel pointers remain valid for the
+     * lifetime of this @c Device.
      *
-     * @param batches Receives the batches on success, and is unchanged on
-     * error.
+     * @param shards Receives the shards on success; unchanged on error.
      * @returns Success, or @c temporaryLibraryLimitation if no kernel accepts a
-     * run, so the caller can decode on the CPU instead.
-     * @throws std::bad_alloc if an allocation fails.
+     * run so the caller can fall back to CPU decoding.
+     * @throws std::bad_alloc on host allocation failure.
      */
-    ZL_Report chooseDecodeBatches(
+    ZL_Report chooseDecodeShards(
             poly::span<const CodecRunInfo> runs,
-            std::vector<DecodeBatch>& batches) const;
+            std::vector<DecodeShard>& shards) const;
 
    protected:
     /// @p decodeKernels lists this runtime's kernels for each codec. It does
@@ -265,6 +284,11 @@ class Device {
     virtual ZL_Report doCopyHostToDevice(
             poly::span<const HostToDeviceCopy> copies,
             void* native) = 0;
+    virtual ZL_Report doInitializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            void* native,
+            size_t numFrames) = 0;
 
     // Concurrent streams. The default has none: every branch is the parent's
     // native stream, and joining does nothing. @c doJoin must not throw, and
@@ -275,12 +299,15 @@ class Device {
             void* native,
             poly::span<const Stream> branches) noexcept;
 
-    // Runs the kernel. A runtime can override it to add work around each batch.
-    virtual ZL_Report doDecodeBatch(
+    // Runs the kernel. A runtime can override it to add work around each
+    // batch.
+    virtual ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
+            uint64_t* failure_d,
             void* native);
 
    private:

@@ -88,6 +88,78 @@ TEST(CudaDeviceTest, CopiesEveryNonEmptyRegion)
     EXPECT_EQ(std::vector<std::byte>(actual.begin(), actual.end()), expected);
 }
 
+TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
+{
+    // Launch a captured initialization after its host seeds go out of scope.
+    // Calls in which every frame is planned zero the array without the reset
+    // kernel. This fails if a reset misses, a seed is lost across batches, a
+    // launch needs the original host storage, or a call with every frame
+    // planned leaves a stale entry.
+    cudaStream_t native = nullptr;
+    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+
+    // 1000 seeds fill two launches of 480 seeds and part of a third.
+    std::vector<uint32_t> expected(2001, 0);
+    for (size_t i = 1; i < expected.size(); i += 2) {
+        expected[i] = 0x12340000u + static_cast<uint32_t>(i);
+    }
+    const DevicePtr<uint32_t> statuses_d =
+            deviceAlloc<uint32_t>(expected.size());
+    const size_t statusBytes = expected.size() * sizeof(uint32_t);
+    cudaGraph_t graph        = nullptr;
+    {
+        const std::vector<uint32_t> seeds_h = expected;
+        ZL_CUDA_CHECK(
+                cudaStreamBeginCapture(native, cudaStreamCaptureModeGlobal));
+        const ZL_Report initialized = stream->initializeDecodeStatuses(
+                statuses_d.get(),
+                { seeds_h.data(), seeds_h.size() },
+                seeds_h.size());
+        ZL_CUDA_CHECK(cudaStreamEndCapture(native, &graph));
+        ASSERT_FALSE(ZL_isError(initialized));
+    }
+    cudaGraphExec_t exec = nullptr;
+    ZL_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+    ZL_CUDA_CHECK(cudaMemsetAsync(statuses_d.get(), 0xff, statusBytes, native));
+    ZL_CUDA_CHECK(cudaGraphLaunch(exec, native));
+
+    std::vector<uint32_t> actual(expected.size());
+    ZL_CUDA_CHECK(cudaMemcpyAsync(
+            actual.data(),
+            statuses_d.get(),
+            statusBytes,
+            cudaMemcpyDeviceToHost,
+            native));
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+    ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
+    EXPECT_EQ(actual, expected);
+
+    const std::vector<uint32_t> allPlanned(expected.size(), 0);
+    for (const poly::span<const uint32_t> seeds :
+         { poly::span<const uint32_t>{},
+           poly::span<const uint32_t>{ allPlanned.data(),
+                                       allPlanned.size() } }) {
+        ZL_CUDA_CHECK(
+                cudaMemsetAsync(statuses_d.get(), 0xff, statusBytes, native));
+        ASSERT_FALSE(ZL_isError(stream->initializeDecodeStatuses(
+                statuses_d.get(), seeds, expected.size())));
+        ZL_CUDA_CHECK(cudaMemcpyAsync(
+                actual.data(),
+                statuses_d.get(),
+                statusBytes,
+                cudaMemcpyDeviceToHost,
+                native));
+        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+        EXPECT_EQ(actual, allPlanned) << seeds.size() << " seeds";
+    }
+}
+
 TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
 {
     // No runtime implements custom transforms, and the CUDA device has no
@@ -102,10 +174,10 @@ TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
                                 ZL_StandardTransformID_constant_serial } }) {
         CodecRunInfo run;
         run.transform = transform;
-        std::vector<DecodeBatch> batches;
+        std::vector<DecodeShard> shards;
 
-        ZL_Report const result = device->chooseDecodeBatches(
-                poly::span<const CodecRunInfo>{ &run, 1 }, batches);
+        ZL_Report const result = device->chooseDecodeShards(
+                poly::span<const CodecRunInfo>{ &run, 1 }, shards);
 
         EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation)
                 << transform.trid;
@@ -113,8 +185,13 @@ TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
     EXPECT_EQ(currentDevice(), callerDevice);
 }
 
-ZL_Report
-failWithoutCudaCall(poly::span<const BoundCodecRun>, void*, size_t, void*)
+ZL_Report failWithoutCudaCall(
+        const BatchChoices&,
+        poly::span<const std::byte>,
+        void*,
+        size_t,
+        uint64_t*,
+        void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(transform_executionFailure, "injected failure");
@@ -126,16 +203,21 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     // error that it did not cause. A dev build links a separate CUDA runtime,
     // with its own pending error, into each library, so only a build with one
     // runtime, such as opt, can catch that.
-    const DecodeKernel failing{
-        "failing", nullptr, nullptr, failWithoutCudaCall
-    };
-    const BoundCodecRun run{};
+    const DecodeKernel failing{ .name   = "failing",
+                                .launch = failWithoutCudaCall };
+    const std::byte descriptor{};
+    uint64_t failure                     = 0;
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
-    ZL_Report const result = device->defaultStream().decodeBatch(
-            failing, poly::span<const BoundCodecRun>{ &run, 1 }, nullptr, 0);
+    ZL_Report const result = device->defaultStream().launchBatch(
+            failing,
+            BatchChoices{},
+            poly::span<const std::byte>{ &descriptor, 1 },
+            nullptr,
+            0,
+            &failure);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
