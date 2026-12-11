@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
@@ -60,6 +61,7 @@ ZL_Report launchBatchWith(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t* failure_d,
         void* stream);
 
 } // namespace openzl::gpu

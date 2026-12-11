@@ -37,6 +37,27 @@ namespace {
 using FrameInfoPtr =
         std::unique_ptr<ZL_FrameInfo, decltype(&ZL_FrameInfo_free)>;
 
+/**
+ * Checks the failure word of a call of @p numFrames frames. Kernels set the
+ * word with a 64-bit atomic, and its low 32 bits hold a frame index.
+ */
+ZL_Report checkFailureWord(const uint64_t* failure_d, size_t numFrames)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(failure_d, parameter_invalid, "The failure word is null");
+    ZL_ERR_IF_NE(
+            reinterpret_cast<uintptr_t>(failure_d) % 8,
+            0,
+            parameter_invalid,
+            "The failure word is not aligned to 8 bytes");
+    ZL_ERR_IF_GT(
+            numFrames,
+            UINT32_MAX,
+            parameter_invalid,
+            "A call takes at most UINT32_MAX frames");
+    return ZL_returnSuccess();
+}
+
 } // namespace
 
 namespace {
@@ -877,6 +898,7 @@ ZL_Report buffersOfTask(
  *
  * @param dstSizes Receives each frame's decompressed byte size (0 for empty
  * frames), or is empty if the caller does not need per-frame sizes.
+ * @param failure_d The failure word of the call, which every launch gets.
  */
 ZL_Report launchDecompress(
         const Stream& stream,
@@ -884,6 +906,7 @@ ZL_Report launchDecompress(
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        uint64_t* failure_d,
         DeviceMemoryProvider& deviceMemory,
         const Executor& executor)
 {
@@ -939,6 +962,7 @@ ZL_Report launchDecompress(
             plan.merged,
             launches,
             blockSlice(scratchOffset, scratch.bytes),
+            failure_d,
             executor);
     ZL_ERR_IF_ERR(report);
     if (!dstSizes.empty()) {
@@ -959,6 +983,7 @@ ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        uint64_t* failure_d,
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
@@ -966,6 +991,7 @@ ZL_Report decompressChunks(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const size_t numFrames = frames.frames.size();
+    ZL_ERR_IF_ERR(checkFailureWord(failure_d, numFrames));
     ZL_ERR_IF_NE(
             dsts_d.size(),
             numFrames,
@@ -986,6 +1012,7 @@ ZL_Report decompressChunks(
             plan.value(),
             dsts_d,
             dstSizes,
+            failure_d,
             deviceMemory,
             executor);
     // The launched decodes read no host state of the plan.
@@ -1244,11 +1271,13 @@ DeviceMemoryProvider& DCtx::deviceMemory()
 ZL_Report DCtx::decompress(
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        uint64_t* failure_d,
         poly::span<const ZL_GPU_Frame> frames,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
+    ZL_ERR_IF_ERR(checkFailureWord(failure_d, frames.size()));
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
     ParsedFrames parsed;
@@ -1258,6 +1287,7 @@ ZL_Report DCtx::decompress(
             *gpuStream,
             dsts_d,
             dstSizes,
+            failure_d,
             parsed,
             dctxPool_,
             deviceMemory(),
@@ -1421,6 +1451,7 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
+        uint64_t* failure_d,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
         void* stream)
@@ -1430,6 +1461,7 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
             numFrames == 0 || dsts_d == nullptr || dstCapacities == nullptr
                     || frames == nullptr,
             parameter_invalid);
+    ZL_ERR_IF_ERR(openzl::gpu::checkFailureWord(failure_d, numFrames));
     try {
         std::vector<openzl::poly::span<std::byte>> dstSpans_d(numFrames);
         for (size_t f = 0; f < numFrames; ++f) {
@@ -1441,6 +1473,7 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
                 dstSizes == nullptr
                         ? openzl::poly::span<size_t>{}
                         : openzl::poly::span<size_t>{ dstSizes, numFrames },
+                failure_d,
                 { frames, numFrames },
                 stream);
     } catch (const std::bad_alloc&) {
