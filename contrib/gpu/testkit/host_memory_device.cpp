@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/testkit/host_memory_device.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -17,6 +18,19 @@ class HostMemoryDevice final : public Device {
     HostMemoryDevice() : Device(DecodeKernelTable{}) {}
 
    protected:
+    ZL_Report doInitializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            void*,
+            size_t numFrames) override
+    {
+        for (size_t f = 0; f < numFrames; ++f) {
+            frameStatuses_d[f] =
+                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        }
+        return ZL_returnSuccess();
+    }
+
     ZL_Report doCopyToHostAndSynchronize(
             poly::span<const DeviceToHostCopy> copies,
             void*) override
