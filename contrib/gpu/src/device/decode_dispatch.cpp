@@ -32,13 +32,13 @@ const DecodeKernel* selectDecodeKernel(
     return nullptr;
 }
 
-ZL_Report chooseDecodeBatches(
+ZL_Report chooseDecodeShards(
         const DecodeKernelTable& table,
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches)
+        std::vector<DecodeShard>& shards)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    std::vector<DecodeBatch> chosen;
+    std::vector<DecodeShard> chosen;
     for (size_t i = 0; i < runs.size(); ++i) {
         const DecodeKernel* const kernel = selectDecodeKernel(
                 kernelsFor(table, runs[i].transform), runs[i]);
@@ -49,35 +49,37 @@ ZL_Report chooseDecodeBatches(
                    i,
                    static_cast<unsigned>(runs[i].transform.trid));
         }
-        DecodeBatch* batch = nullptr;
-        for (DecodeBatch& existing : chosen) {
+        DecodeShard* shard = nullptr;
+        for (DecodeShard& existing : chosen) {
             if (existing.kernel == kernel) {
-                batch = &existing;
+                shard = &existing;
                 break;
             }
         }
-        if (batch == nullptr) {
-            batch = &chosen.emplace_back(DecodeBatch{ .kernel = kernel });
+        if (shard == nullptr) {
+            shard = &chosen.emplace_back(DecodeShard{ .kernel = kernel });
         }
-        batch->runs.push_back(i);
+        shard->runs.push_back(i);
     }
-    batches = std::move(chosen);
+    shards = std::move(chosen);
     return ZL_returnSuccess();
 }
 
-ZL_Report decodeBatchWith(
+ZL_Report launchBatchWith(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        FailureOutputs failure,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (runs.empty()) {
+    if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
-    ZL_Report const result =
-            kernel.decode(runs, scratch_d, scratchBytes, stream);
+    ZL_Report const result = kernel.launch(
+            choices, descriptors_h, scratch_d, scratchBytes, failure, stream);
     // The caller reads temporaryLibraryLimitation as "nothing enqueued",
     // which stops being true once a kernel runs.
     ZL_ERR_IF(

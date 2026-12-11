@@ -23,14 +23,20 @@ inline ZL_GPU_Frame hostFrame(poly::span<const std::byte> frame_h)
 
 /// Parses the host frame @p frame_h and appends it to @p parsed, as
 /// @c parseFrames does. @c parseFrames does not use @p stream for a host
-/// frame, so any stream works.
+/// frame, so any stream works. Returns the error of the call, or else the
+/// code that rejected the frame, if any.
 inline ZL_Report appendHostFrame(
         const Stream& stream,
         poly::span<const std::byte> frame_h,
         ParsedFrames& parsed)
 {
     const ZL_GPU_Frame frame = hostFrame(frame_h);
-    return parseFrames(stream, { &frame, 1 }, parsed);
+    const ZL_Report report   = parseFrames(stream, { &frame, 1 }, parsed);
+    if (ZL_isError(report) || parsed.frames.back().status == 0) {
+        return report;
+    }
+    return ZL_returnError(
+            static_cast<ZL_ErrorCode>(parsed.frames.back().status));
 }
 
 } // namespace openzl::gpu::testkit

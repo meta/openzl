@@ -47,6 +47,7 @@ extern "C" ZL_Report ZL_CUDA_decompress(
         size_t* dstSizes,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
+        const ZL_GPU_DecodeStatus* status,
         cudaStream_t stream)
 {
     return withCurrentDeviceDCtx([&](ZL_GPU_DCtx* dctx) {
@@ -57,6 +58,7 @@ extern "C" ZL_Report ZL_CUDA_decompress(
                 dstSizes,
                 frames,
                 numFrames,
+                status,
                 stream);
     });
 }

@@ -39,34 +39,31 @@ T valueOf(Result<T> result)
  * A frame that the host memory device stages and the planner plans, with one
  * host buffer per arena of its layout.
  *
- * Binding ignores each batch's kernel. Without @p batches, one batch holds
+ * Binding ignores each shard's kernel. Without @p shards, one shard holds
  * every planned run, in plan order.
  */
 class PlannedHostFrame {
    public:
     explicit PlannedHostFrame(
             std::string frame,
-            std::optional<std::vector<PlannedDecodeBatch>> batches =
-                    std::nullopt)
+            std::optional<std::vector<PlannedShard>> shards = std::nullopt)
             : staged_(std::move(frame))
     {
         plan_ = valueOf(planDecode(staged_.views()));
         info_ = valueOf(buildDecodeInfo(plan_, staged_.views()));
-        if (batches.has_value()) {
-            batches_ = std::move(*batches);
+        if (shards.has_value()) {
+            shards_ = std::move(*shards);
         } else {
-            batches_.resize(1);
+            shards_.resize(1);
             for (PlannedCodecRunIndex r = 0; r < plan_.codecRuns.size(); ++r) {
-                batches_[0].codecRuns.push_back(r);
+                shards_[0].codecRuns.push_back(r);
             }
         }
         requirements_ = valueOf(buildDecodeStorageRequirements(plan_));
-        addScratchRequirements(batches_, requirements_);
-        layout_ = valueOf(buildMonotonicAllocationLayout(requirements_));
+        layout_       = valueOf(buildMonotonicAllocationLayout(requirements_));
         for (const AllocationArena& arena : layout_.arenas) {
             // Operator new aligns to at least 16 bytes, which covers every
-            // stream arena alignment of these frames. Scratch tests check
-            // offsets from the workspace base instead.
+            // stream arena alignment of these frames.
             arenas_.emplace_back(arena.size);
             arenaBases_d_.push_back(arenas_.back().data());
         }
@@ -80,23 +77,12 @@ class PlannedHostFrame {
                 requirements_,
                 ArenaAddresses{ layout_, arenaBases_d_ },
                 staged_.chunks_d(),
-                batches_));
+                shards_));
     }
 
     const DecodePlan& plan() const
     {
         return plan_;
-    }
-
-    /// Base address of the workspace arena, or nullptr if there is none.
-    const std::byte* workspace() const
-    {
-        for (size_t i = 0; i < layout_.arenas.size(); ++i) {
-            if (layout_.arenas.at(i).arenaClass == ArenaClass::StreamArena) {
-                return arenaBases_d_.at(i);
-            }
-        }
-        return nullptr;
     }
 
     /// Base address of the arena that holds final output 0's data.
@@ -115,7 +101,7 @@ class PlannedHostFrame {
 
    private:
     testkit::StagedHostFrame staged_;
-    std::vector<PlannedDecodeBatch> batches_;
+    std::vector<PlannedShard> shards_;
     DecodePlan plan_;
     DecodeInfo info_;
     ExecutionRequirements requirements_;
@@ -286,11 +272,11 @@ TEST(DecodeBindingTest, AddsTheOffsetOfEveryAliasInAChain)
                     + 8 + 4);
 }
 
-TEST(DecodeBindingTest, BindsEachBatchInItsOrderAndSkipsRunsOutsideBatches)
+TEST(DecodeBindingTest, BindsEachShardInItsOrderAndSkipsRunsOutsideShards)
 {
-    // The batches list the two chunks' float_deconstruct runs in reverse. This
-    // fails if a batch's span holds another batch's runs, if runs follow plan
-    // order, or if binding binds a run that no batch holds.
+    // The shards list the two chunks' float_deconstruct runs in reverse. This
+    // fails if a shard's span holds another shard's runs, if runs follow plan
+    // order, or if binding binds a run that no shard holds.
     const std::vector<uint16_t> values = test::makeBf16Values(30000, 1);
     Compressor compressor;
     compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
@@ -316,21 +302,20 @@ TEST(DecodeBindingTest, BindsEachBatchInItsOrderAndSkipsRunsOutsideBatches)
         }
     }
     ASSERT_EQ(floatRuns.size(), 2);
-    std::vector<PlannedDecodeBatch> batches(2);
-    batches[0].codecRuns = { floatRuns[1] };
-    batches[1].codecRuns = { floatRuns[0] };
-    const PlannedHostFrame frame{ bytes, batches };
+    std::vector<PlannedShard> shards(2);
+    shards[0].codecRuns = { floatRuns[1] };
+    shards[1].codecRuns = { floatRuns[0] };
+    const PlannedHostFrame frame{ bytes, shards };
 
     const BoundDecode bound = frame.bind();
 
-    ASSERT_EQ(bound.batches.size(), 2);
-    ASSERT_EQ(bound.batches[0].runs.size(), 1);
-    ASSERT_EQ(bound.batches[1].runs.size(), 1);
+    ASSERT_EQ(bound.shardRuns.size(), 2);
+    ASSERT_EQ(bound.shardRuns[0].size(), 1);
+    ASSERT_EQ(bound.shardRuns[1].size(), 1);
     EXPECT_EQ(
-            bound.batches[0].runs[0].outputs[0].data_d,
+            bound.shardRuns[0][0].outputs[0].data_d,
             frame.destination_d() + 10000 * sizeof(uint16_t));
-    EXPECT_EQ(
-            bound.batches[1].runs[0].outputs[0].data_d, frame.destination_d());
+    EXPECT_EQ(bound.shardRuns[1][0].outputs[0].data_d, frame.destination_d());
     EXPECT_EQ(bound.codecRuns.size(), 2);
 }
 
@@ -387,85 +372,6 @@ TEST(DecodeBindingTest, CopiesEachChunkAfterThePreviousOne)
     EXPECT_EQ(
             bytesAt(second.src_d, second.size),
             bytesAt(values.data() + first.size, second.size));
-}
-
-TEST(DecodeBindingTest, PlacesEachBatchScratchInTheWorkspace)
-{
-    // Each batch that needs scratch gets its own region of the workspace. This
-    // fails if a region is misaligned from the workspace base, if two regions
-    // overlap, or if a batch without scratch gets an address.
-    const std::string values(1000, '\x2a');
-    Compressor compressor;
-    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
-    std::vector<PlannedDecodeBatch> batches(3);
-    batches[0].scratch = { .bytes = 100, .alignment = 512 };
-    batches[2].scratch = { .bytes = 40, .alignment = 64 };
-    const PlannedHostFrame frame{
-        testkit::makeFrameWithGraph(
-                compressor,
-                graphs::Store{}(),
-                Input::refSerial(values.data(), values.size())),
-        batches
-    };
-
-    const BoundDecode bound = frame.bind();
-
-    ASSERT_EQ(bound.batches.size(), 3);
-    ASSERT_NE(frame.workspace(), nullptr);
-    const size_t first =
-            static_cast<size_t>(bound.batches[0].scratch_d - frame.workspace());
-    const size_t third =
-            static_cast<size_t>(bound.batches[2].scratch_d - frame.workspace());
-    EXPECT_EQ(first % 512, 0);
-    EXPECT_EQ(bound.batches[1].scratch_d, nullptr);
-    EXPECT_EQ(third % 64, 0);
-    EXPECT_GE(third, first + 100);
-}
-
-TEST(DecodeBindingTest, AddsEachScratchAsBatchScratchForTheWholeDecode)
-{
-    // A layout tells scratch from stream data by its content, and the runs of a
-    // batch have no order in the dependency graph. This fails if a scratch
-    // requirement claims to be a stream region, leaves the workspace, or lives
-    // for less than the whole decode.
-    const StorageRequirement stream{
-        .arena = ArenaClass::StreamArena,
-        .size  = 8,
-    };
-    ExecutionRequirements requirements;
-    requirements.requirements.push_back(stream);
-    std::vector<PlannedDecodeBatch> batches(3);
-    batches[0].scratch = { .bytes = 100, .alignment = 512 };
-    batches[2].scratch = { .bytes = 40, .alignment = 64 };
-
-    addScratchRequirements(batches, requirements);
-
-    const StorageLifetime wholeDecode{
-        .firstUse = DecodeExecutionStage::decodeStart(),
-        .lastUse  = DecodeExecutionStage::decodeEnd(),
-    };
-    const std::vector<StorageRequirement> expected{
-        stream,
-        {
-                .content   = StorageContent::BatchScratch,
-                .arena     = ArenaClass::StreamArena,
-                .lifetime  = wholeDecode,
-                .size      = 100,
-                .alignment = 512,
-        },
-        {
-                .content   = StorageContent::BatchScratch,
-                .arena     = ArenaClass::StreamArena,
-                .lifetime  = wholeDecode,
-                .size      = 40,
-                .alignment = 64,
-        },
-    };
-    EXPECT_EQ(requirements.requirements, expected);
-    const std::vector<std::optional<size_t>> expectedIndexes{ 1,
-                                                              std::nullopt,
-                                                              2 };
-    EXPECT_EQ(requirements.batchScratch, expectedIndexes);
 }
 
 } // namespace
