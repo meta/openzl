@@ -158,7 +158,9 @@ constexpr size_t extraScratchOffset(
  *   wave. @c measure and @c describe operate on one shard.
  * - A **batch** merges one or more shards for this kernel in one wave.
  *   @c choose and @c launch operate on the full batch. (@c launchDecode
- *   launches a single planned decode, so each batch has one shard.)
+ *   launches a single planned decode as single-shard batches;
+ *   @c mergeDecodeShards merges shards across multiple planned decodes for
+ *   @c launchDecodes.)
  *
  * A **descriptor** is a fixed-size, kernel-defined host record describing one
  * unit of device work (for example, input/output addresses and element count
