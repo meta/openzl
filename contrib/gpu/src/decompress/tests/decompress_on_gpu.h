@@ -16,6 +16,11 @@ namespace openzl::gpu::testkit {
  * Copies @p frame to device memory, decodes it with ZL_CUDA_decompress into
  * a device buffer of @p dstCapacity bytes, and returns the decoded bytes.
  * Sets @p code to the error code, and returns nothing on an error.
+ *
+ * Each function in this file passes a failure word that holds 0, and reads it
+ * after the decode, as a caller does. If the call rejects a frame, the decode
+ * fails with the frame's status. Else, if the word is not 0, the decode fails
+ * with the code in the word.
  */
 std::string decompressOnGpu(
         const std::string& frame,

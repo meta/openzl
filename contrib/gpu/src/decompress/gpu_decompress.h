@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_common_types.h" // ZL_OpaquePtr
@@ -207,8 +208,7 @@ typedef struct {
  * is enqueued on @p stream and may still run when this function returns.
  *
  * Every copy of every frame must stay valid and unchanged until the work on
- * @p stream completes, also after an error. A frame whose header or chunk list
- * is not valid fails before an upload starts.
+ * @p stream completes, also after an error.
  *
  * The decoder groups the frames into planning tasks, plans them on the
  * context's executor when one is attached, and launches each task's decode in
@@ -222,28 +222,87 @@ typedef struct {
  * no device memory between calls. The caller chooses the provider, so the
  * caller decides whether the memory outlives the call.
  *
- * It decodes only frames with one serial output. Any other frame returns
- * `temporaryLibraryLimitation`.
+ * Each frame has one of three outcomes:
+ * - Planned: the call enqueues the decode of frame i. A kernel that finds bad
+ *   data in the frame reports it in @p failure_d. A planned frame is not a
+ *   decoded frame: the caller must still check @p failure_d.
+ * - Rejected: planning cannot decode frame i on the GPU, so the caller must
+ *   decode it on the CPU. The CPU decides whether the frame is corrupt.
+ *   Reasons include a frame format version below 21
+ *   (`formatVersion_unsupported`), a frame header or chunk list that looks
+ *   corrupt, a codec without a GPU kernel, and a frame with more than one
+ *   output or with an output that is not serial
+ *   (`temporaryLibraryLimitation`). The call never reads or writes
+ *   @p dsts_d[i], and the frames that it plans still decode.
+ * - Call error: the function returns an error, as described below. Then the
+ *   entries of @p frameStatuses_h and @p dstSizes are unspecified.
+ * If the call rejects every frame, it returns 0 and leaves no work on
+ * @p stream.
  *
- * @note Only frame format version 21 and newer is supported.
+ * A planner or kernel of any GPU backend must find each frame that the CPU
+ * must decode while the call plans, and reject the frame there. After
+ * planning, a failure goes only to @p failure_d.
  *
- * @param dstSizes Receives the decompressed size of each frame on success, or
- * NULL.
+ * If the caller knows the decompressed size of a planned frame, it must
+ * compare @p dstSizes[i] with that size, and decode the frame on the CPU if
+ * the sizes differ. A corrupt header can declare a smaller size, which passes
+ * the capacity check.
+ *
+ * @param dstSizes Receives the decompressed size of each frame, or NULL. The
+ * size of a rejected frame is 0.
+ * @param frameStatuses_h An array of @p numFrames entries in host memory, or
+ * NULL. Before it returns, the call sets entry i to 0 for a planned frame, or
+ * to a `ZL_ErrorCode` that names why planning rejected frame i, for logs only.
+ * That code is never the code of a call error: `parameter_invalid`,
+ * `dstCapacity_tooSmall`, `allocation`, or `logicError`. The array exists so
+ * that the caller can decode the rejected frames on the CPU. It is
+ * transitional: a later version can remove it when the GPU decodes every
+ * frame. The decoder does not read the array.
+ * @param failure_d The failure word of the call: one `uint64_t` in device
+ * memory of the context's device, aligned to 8 bytes. A kernel that finds bad
+ * data in frame i sets the word to `((uint64_t)code << 32) | i`, where `code`
+ * is a `ZL_ErrorCode` other than 0, such as `ZL_ErrorCode_corruption`. A
+ * kernel sets the word only if the word holds 0, so the first failure stays.
+ * The decoder never reads, clears, or waits for the word, and a set word does
+ * not stop the kernels that follow. The caller must do these steps:
+ * - Set the word to 0 on @p stream before this call. If @p stream is being
+ *   captured into a graph, set the word to 0 inside the graph, or before each
+ *   launch of the graph.
+ * - Keep the word valid until the work of this call on @p stream completes,
+ *   also after an error.
+ * - Read the word only after that work completes. A reader on another stream
+ *   must first wait for an event that is recorded on @p stream after this
+ *   call.
+ * - Fail the read if the word is not 0. Then the content of every output
+ *   buffer of the call is unspecified.
+ * A word of 0 does not prove that the frames are intact. The decoder does not
+ * verify checksums on the GPU, and the kernels find only some corruption.
+ * Several calls can share one word, for example one word for each query. Then
+ * the frame index in the word is an index into @p frames of the first call
+ * that failed.
  * @param stream Native stream of the device's runtime, such as a
  * `cudaStream_t`, or NULL for the runtime's default stream.
- * @returns The decompressed size of every frame together, or the first error.
- * It returns `parameter_invalid` if the context has no device, if
- * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, if
- * a frame has no copy, or if @p stream belongs to another device. If the
- * provider cannot give the memory, the result is `allocation`. For the
- * exception of the per-call provider, see
- * `ZL_GPU_MemoryProvider_createPerCall`.
+ * @returns The decompressed size of the planned frames together, or an error
+ * of the whole call. It returns `parameter_invalid` if the context has no
+ * device, if @p numFrames is 0 or more than `UINT32_MAX`, if @p dsts_d,
+ * @p dstCapacities, @p failure_d, or @p frames is NULL, if
+ * @p failure_d is not aligned to 8 bytes, if a frame has no copy, if the
+ * buffer of a planned frame with a nonempty output is NULL or is not aligned
+ * for the frame's output, or if @p stream belongs to another device. It returns
+ * `dstCapacity_tooSmall` if the buffer of a planned frame holds less than the
+ * frame's output. The call finds these errors before it enqueues work that it
+ * does not wait for. If the provider cannot give the memory, the result is
+ * `allocation`. For the exception of the per-call provider, see
+ * `ZL_GPU_MemoryProvider_createPerCall`. An error of the device runtime, such
+ * as a failed copy or launch, is also an error of the call.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
+        uint32_t* frameStatuses_h,
+        uint64_t* failure_d,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
         void* stream);

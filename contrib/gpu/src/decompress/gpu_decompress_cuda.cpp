@@ -1,6 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <utility>
@@ -45,6 +46,8 @@ extern "C" ZL_Report ZL_CUDA_decompress(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
+        uint32_t* frameStatuses_h,
+        uint64_t* failure_d,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
         cudaStream_t stream)
@@ -55,6 +58,8 @@ extern "C" ZL_Report ZL_CUDA_decompress(
                 dsts_d,
                 dstCapacities,
                 dstSizes,
+                frameStatuses_h,
+                failure_d,
                 frames,
                 numFrames,
                 stream);
