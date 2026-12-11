@@ -29,22 +29,22 @@ const DecodeKernel* selectDecodeKernel(
         const CodecRunInfo& run);
 
 /**
- * Chooses a kernel for every run from @p table, and groups the runs that choose
- * the same kernel into one batch.
+ * Selects a kernel from @p table for each run and groups runs with the same
+ * kernel into a shard.
  *
- * Batches follow the order in which their kernels are first chosen, and keep
- * their runs in input order. Runs must be independent of each other, as within
- * one wave.
+ * Shards follow the order in which their kernels first appear, and runs within
+ * each shard keep their input order. Runs must be independent (for example,
+ * from a single wave).
  *
- * @param batches Receives the batches on success, and is unchanged on error.
+ * @param shards Receives the shards on success; unchanged on error.
  * @returns Success, or @c temporaryLibraryLimitation if no kernel accepts a
  * run.
- * @throws std::bad_alloc if an allocation fails.
+ * @throws std::bad_alloc on host allocation failure.
  */
-ZL_Report chooseDecodeBatches(
+ZL_Report chooseDecodeShards(
         const DecodeKernelTable& table,
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches);
+        std::vector<DecodeShard>& shards);
 
 /**
  * Enqueues the decode of @p runs with @p kernel on @p stream. An empty batch
