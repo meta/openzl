@@ -64,19 +64,28 @@ struct PlannedShard {
     const DecodeKernel* kernel = nullptr;
     /// Codec runs in this shard, in wave order.
     std::vector<PlannedCodecRunIndex> codecRuns;
+    /// Summary produced by @c DecodeKernel::measure.
+    ShardMeasure measure;
+    /// Launch parameters returned by @c DecodeKernel::choose for this shard.
+    BatchChoices choices;
+    /// Device scratch size and alignment for this shard, laid out per
+    /// @c choices.
     ScratchSize scratch;
 };
 
 /**
  * Selects a kernel for every scheduled codec run, groups runs into shards by
- * (wave, kernel), and sizes each shard's scratch.
+ * (wave, kernel), measures each shard, chooses its launch parameters, and
+ * sizes its scratch.
  *
  * Allocates no device memory, so unsupported runs fail before allocation.
  *
  * @param info Codec run metadata from @c buildDecodeInfo for the same plan as
  * @p schedule.
  * @returns Shards in wave order, @c temporaryLibraryLimitation if no kernel
- * accepts a run, a kernel @c scratchSize error, or @c allocation on host OOM.
+ * accepts a run, a kernel @c measure or @c choose error, @c logicError if
+ * @c choose returns a zero descriptor size or non-power-of-two alignment, or
+ * @c allocation on host OOM or scratch size overflow.
  */
 Result<std::vector<PlannedShard>> planDecodeShards(
         const Device& device,
@@ -97,7 +106,7 @@ void addScratchRequirements(
         poly::span<const PlannedShard> shards,
         ExecutionRequirements& requirements);
 
-/** One shard with resolved device addresses, ready for @c Stream::decodeBatch.
+/** One shard with resolved device addresses: kernel, bound runs, and scratch.
  */
 struct BoundShard {
     /// Kernel from the device table; lives as long as the device.
