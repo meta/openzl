@@ -45,11 +45,21 @@ TEST_F(BitsplitBF16Test, BF16_RoundTrip)
     // Sweep through a range of normal bf16 values
     std::vector<uint16_t> input(1000);
     for (size_t i = 0; i < input.size(); i++) {
-        // Range from small positive normals to larger ones
+        // Alternate signs, reversing the pattern every 16 elements.
+        uint16_t sign = static_cast<uint16_t>(((i ^ (i >> 4)) & 1) << 15);
+
+        // Range from small normals to larger ones
         // bf16 exponent field starts at bit 7, normal range [0x0080..0x7F7F]
-        input[i] = static_cast<uint16_t>(0x0080 + (i % 0x7F00));
+        input[i] = static_cast<uint16_t>(sign | (0x0080 + (i % 0x7F00)));
     }
     testBitsplitBF16RoundTrip(input);
+
+    // Exercise SIMD block boundaries and scalar tails.
+    for (size_t n = 1; n <= 50; n++) {
+        SCOPED_TRACE(n);
+        testBitsplitBF16RoundTrip(
+                std::vector<uint16_t>(input.begin(), input.begin() + n));
+    }
 }
 
 TEST_F(BitsplitBF16Test, BF16_AllZero)

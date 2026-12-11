@@ -4,6 +4,184 @@
 #include <stdbool.h> /* bool */
 
 #include "openzl/codecs/bitSplit/decode_bitSplit_kernel.h"
+#include "openzl/shared/portability.h"
+
+#if ZL_HAS_NEON
+
+#    include <arm_neon.h>
+
+/*
+ * Neon decoder for BF16, processing complete blocks of 16 elements.
+ * Returns the number of elements decoded.
+ */
+static inline size_t
+decodeBf16_neon(void* dst, size_t nbElts, const void* const srcPtrs[])
+{
+    uint16_t* const dst16         = (uint16_t*)dst;
+    const uint8_t* const mantissa = (const uint8_t*)srcPtrs[0];
+    const uint8_t* const exponent = (const uint8_t*)srcPtrs[1];
+    const uint8_t* const sign     = (const uint8_t*)srcPtrs[2];
+
+    size_t e = 0;
+    for (; e + 16 <= nbElts; e += 16) {
+        uint8x16_t const vs = vld1q_u8(sign + e);
+        uint8x16_t const ve = vld1q_u8(exponent + e);
+        uint8x16_t const vm = vld1q_u8(mantissa + e);
+
+        uint8x16x2_t const ves = vzipq_u8(ve, vs);
+        uint8x16x2_t const vmz = vzipq_u8(vm, vdupq_n_u8(0));
+        uint16x8_t ves0        = vreinterpretq_u16_u8(ves.val[0]);
+        uint16x8_t ves1        = vreinterpretq_u16_u8(ves.val[1]);
+
+        ves0 = vsliq_n_u16(vreinterpretq_u16_u8(vmz.val[0]), ves0, 7);
+        ves1 = vsliq_n_u16(vreinterpretq_u16_u8(vmz.val[1]), ves1, 7);
+        vst1q_u16(dst16 + e + 0, ves0);
+        vst1q_u16(dst16 + e + 8, ves1);
+    }
+    return e;
+}
+
+/*
+ * Neon decoder for FP16, processing complete blocks of 16 elements.
+ * Returns the number of elements decoded.
+ */
+static inline size_t
+decodeFp16_neon(void* dst, size_t nbElts, const void* const srcPtrs[])
+{
+    uint16_t* const dst16          = (uint16_t*)dst;
+    const uint16_t* const mantissa = (const uint16_t*)srcPtrs[0];
+    const uint8_t* const exponent  = (const uint8_t*)srcPtrs[1];
+    const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
+
+    size_t e = 0;
+    for (; e + 16 <= nbElts; e += 16) {
+        uint8x16_t const ve      = vld1q_u8(exponent + e);
+        uint8x16_t const vs      = vld1q_u8(sign + e);
+        uint8x16_t const ves8    = vsliq_n_u8(ve, vs, 5);
+        uint8x16x2_t const ves16 = vzipq_u8(ves8, vdupq_n_u8(0));
+        uint16x8_t vm0           = vld1q_u16(mantissa + e + 0);
+        uint16x8_t vm1           = vld1q_u16(mantissa + e + 8);
+
+        vm0 = vsliq_n_u16(vm0, vreinterpretq_u16_u8(ves16.val[0]), 10);
+        vm1 = vsliq_n_u16(vm1, vreinterpretq_u16_u8(ves16.val[1]), 10);
+        vst1q_u16(dst16 + e + 0, vm0);
+        vst1q_u16(dst16 + e + 8, vm1);
+    }
+    return e;
+}
+
+/*
+ * Neon decoder for FP32, processing complete blocks of 16 elements.
+ * Returns the number of elements decoded.
+ */
+static inline size_t
+decodeFp32_neon(void* dst, size_t nbElts, const void* const srcPtrs[])
+{
+    static const ZL_ALIGNED(16) int8_t shuffle[] = {
+        0,  16, -1, -1, 1,  17, -1, -1, 2,  18, -1, -1, 3,  19, -1, -1,
+        4,  20, -1, -1, 5,  21, -1, -1, 6,  22, -1, -1, 7,  23, -1, -1,
+        8,  24, -1, -1, 9,  25, -1, -1, 10, 26, -1, -1, 11, 27, -1, -1,
+        12, 28, -1, -1, 13, 29, -1, -1, 14, 30, -1, -1, 15, 31, -1, -1,
+    };
+
+    uint32_t* const dst32          = (uint32_t*)dst;
+    const uint32_t* const mantissa = (const uint32_t*)srcPtrs[0];
+    const uint8_t* const exponent  = (const uint8_t*)srcPtrs[1];
+    const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
+
+    size_t e = 0;
+    if (nbElts >= 16) {
+        uint8x16_t const shuf0 = vld1q_u8((const uint8_t*)shuffle + 0);
+        uint8x16_t const shuf1 = vld1q_u8((const uint8_t*)shuffle + 16);
+        uint8x16_t const shuf2 = vld1q_u8((const uint8_t*)shuffle + 32);
+        uint8x16_t const shuf3 = vld1q_u8((const uint8_t*)shuffle + 48);
+
+        for (; e + 16 <= nbElts; e += 16) {
+            uint8x16x2_t ves;
+            ves.val[0] = vld1q_u8(exponent + e);
+            ves.val[1] = vld1q_u8(sign + e);
+
+            uint32x4_t const vm0 = vld1q_u32(mantissa + e + 0);
+            uint32x4_t const vm1 = vld1q_u32(mantissa + e + 4);
+            uint32x4_t const vm2 = vld1q_u32(mantissa + e + 8);
+            uint32x4_t const vm3 = vld1q_u32(mantissa + e + 12);
+
+            uint32x4_t const ves0 =
+                    vreinterpretq_u32_u8(vqtbl2q_u8(ves, shuf0));
+            uint32x4_t const ves1 =
+                    vreinterpretq_u32_u8(vqtbl2q_u8(ves, shuf1));
+            uint32x4_t const ves2 =
+                    vreinterpretq_u32_u8(vqtbl2q_u8(ves, shuf2));
+            uint32x4_t const ves3 =
+                    vreinterpretq_u32_u8(vqtbl2q_u8(ves, shuf3));
+
+            vst1q_u32(dst32 + e + 0, vsliq_n_u32(vm0, ves0, 23));
+            vst1q_u32(dst32 + e + 4, vsliq_n_u32(vm1, ves1, 23));
+            vst1q_u32(dst32 + e + 8, vsliq_n_u32(vm2, ves2, 23));
+            vst1q_u32(dst32 + e + 12, vsliq_n_u32(vm3, ves3, 23));
+        }
+    }
+    return e;
+}
+
+/*
+ * Neon decoder for FP64, processing complete blocks of 8 elements.
+ * Returns the number of elements decoded.
+ */
+static inline size_t
+decodeFp64_neon(void* dst, size_t nbElts, const void* const srcPtrs[])
+{
+    static const ZL_ALIGNED(16) int8_t shuffle[] = {
+        0,  1,  -1, -1, -1, -1, -1, -1, 2,  3,  -1, -1, -1, -1, -1, -1,
+        4,  5,  -1, -1, -1, -1, -1, -1, 6,  7,  -1, -1, -1, -1, -1, -1,
+        8,  9,  -1, -1, -1, -1, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1,
+        12, 13, -1, -1, -1, -1, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1,
+    };
+
+    uint64_t* const dst64          = (uint64_t*)dst;
+    const uint64_t* const mantissa = (const uint64_t*)srcPtrs[0];
+    const uint16_t* const exponent = (const uint16_t*)srcPtrs[1];
+    const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
+
+    size_t e = 0;
+    if (nbElts >= 8) {
+        uint8x16_t const shuf0 = vld1q_u8((const uint8_t*)shuffle + 0);
+        uint8x16_t const shuf1 = vld1q_u8((const uint8_t*)shuffle + 16);
+        uint8x16_t const shuf2 = vld1q_u8((const uint8_t*)shuffle + 32);
+        uint8x16_t const shuf3 = vld1q_u8((const uint8_t*)shuffle + 48);
+
+        for (; e + 8 <= nbElts; e += 8) {
+            uint8x16_t const vslo =
+                    vcombine_u8(vld1_u8(sign + e), vdup_n_u8(0));
+            uint16x8_t const vs =
+                    vreinterpretq_u16_u8(vzip1q_u8(vdupq_n_u8(0), vslo));
+            uint16x8_t const ve  = vld1q_u16(exponent + e);
+            uint8x16_t const ves = vreinterpretq_u8_u16(vmlaq_n_u16(ve, vs, 8));
+
+            uint64x2_t const vm0 = vld1q_u64(mantissa + e + 0);
+            uint64x2_t const vm1 = vld1q_u64(mantissa + e + 2);
+            uint64x2_t const vm2 = vld1q_u64(mantissa + e + 4);
+            uint64x2_t const vm3 = vld1q_u64(mantissa + e + 6);
+
+            uint64x2_t const ves0 =
+                    vreinterpretq_u64_u8(vqtbl1q_u8(ves, shuf0));
+            uint64x2_t const ves1 =
+                    vreinterpretq_u64_u8(vqtbl1q_u8(ves, shuf1));
+            uint64x2_t const ves2 =
+                    vreinterpretq_u64_u8(vqtbl1q_u8(ves, shuf2));
+            uint64x2_t const ves3 =
+                    vreinterpretq_u64_u8(vqtbl1q_u8(ves, shuf3));
+
+            vst1q_u64(dst64 + e + 0, vsliq_n_u64(vm0, ves0, 52));
+            vst1q_u64(dst64 + e + 2, vsliq_n_u64(vm1, ves1, 52));
+            vst1q_u64(dst64 + e + 4, vsliq_n_u64(vm2, ves2, 52));
+            vst1q_u64(dst64 + e + 6, vsliq_n_u64(vm3, ves3, 52));
+        }
+    }
+    return e;
+}
+
+#endif // ZL_HAS_NEON
 
 /*
  * Specialized decoder for bf16 pattern:
@@ -21,7 +199,11 @@ decodeBf16(void* dst, size_t nbElts, const void* const srcPtrs[])
     const uint8_t* const exponent = (const uint8_t*)srcPtrs[1];
     const uint8_t* const sign     = (const uint8_t*)srcPtrs[2];
 
-    for (size_t e = 0; e < nbElts; e++) {
+    size_t e = 0;
+#if ZL_HAS_NEON
+    e = decodeBf16_neon(dst, nbElts, srcPtrs);
+#endif
+    for (; e < nbElts; e++) {
         uint16_t value = (uint16_t)mantissa[e]; /* bits 0-6 */
         value |= (uint16_t)exponent[e] << 7;    /* bits 7-14 */
         value |= (uint16_t)sign[e] << 15;       /* bit 15 */
@@ -45,7 +227,11 @@ decodeFp16(void* dst, size_t nbElts, const void* const srcPtrs[])
     const uint8_t* const exponent  = (const uint8_t*)srcPtrs[1];
     const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
 
-    for (size_t e = 0; e < nbElts; e++) {
+    size_t e = 0;
+#if ZL_HAS_NEON
+    e = decodeFp16_neon(dst, nbElts, srcPtrs);
+#endif
+    for (; e < nbElts; e++) {
         uint16_t value = mantissa[e];         /* bits 0-9 */
         value |= (uint16_t)exponent[e] << 10; /* bits 10-14 */
         value |= (uint16_t)sign[e] << 15;     /* bit 15 */
@@ -69,7 +255,11 @@ decodeFp32(void* dst, size_t nbElts, const void* const srcPtrs[])
     const uint8_t* const exponent  = (const uint8_t*)srcPtrs[1];
     const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
 
-    for (size_t e = 0; e < nbElts; e++) {
+    size_t e = 0;
+#if ZL_HAS_NEON
+    e = decodeFp32_neon(dst, nbElts, srcPtrs);
+#endif
+    for (; e < nbElts; e++) {
         uint32_t value = mantissa[e];         /* bits 0-22 */
         value |= (uint32_t)exponent[e] << 23; /* bits 23-30 */
         value |= (uint32_t)sign[e] << 31;     /* bit 31 */
@@ -93,7 +283,11 @@ decodeFp64(void* dst, size_t nbElts, const void* const srcPtrs[])
     const uint16_t* const exponent = (const uint16_t*)srcPtrs[1];
     const uint8_t* const sign      = (const uint8_t*)srcPtrs[2];
 
-    for (size_t e = 0; e < nbElts; e++) {
+    size_t e = 0;
+#if ZL_HAS_NEON
+    e = decodeFp64_neon(dst, nbElts, srcPtrs);
+#endif
+    for (; e < nbElts; e++) {
         uint64_t value = mantissa[e];         /* bits 0-51 */
         value |= (uint64_t)exponent[e] << 52; /* bits 52-62 */
         value |= (uint64_t)sign[e] << 63;     /* bit 63 */
