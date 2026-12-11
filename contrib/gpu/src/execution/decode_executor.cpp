@@ -3,6 +3,7 @@
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <new>
 #include <utility>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "contrib/gpu/src/execution/decode_binding.hpp"
 #include "contrib/gpu/src/scheduling/work_schedule.hpp"
 #include "openzl/common/errors_internal.h"
+#include "openzl/shared/overflow.h"
 
 namespace openzl::gpu {
 namespace {
@@ -62,8 +64,39 @@ Result<PlannedDecode> planExecution(
     return decode;
 }
 
-/// Launches @p shard on @p stream.
-ZL_Report launchBatch(const Stream& stream, const BoundShard& shard)
+/**
+ * Allocates @p size.bytes of uninitialized host memory aligned to
+ * @p size.alignment in @p storage and points @p descriptors_h at it.
+ */
+ZL_Report alignedHostBytes(
+        const ScratchSize& size,
+        std::unique_ptr<std::byte[]>& storage,
+        poly::span<std::byte>& descriptors_h)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (size.bytes == 0) {
+        descriptors_h = {};
+        return ZL_returnSuccess();
+    }
+    size_t space = 0;
+    ZL_ERR_IF(ZL_overflowAddST(size.bytes, size.alignment, &space), allocation);
+    storage.reset(new (std::nothrow) std::byte[space]);
+    ZL_ERR_IF_NULL(storage.get(), allocation);
+    void* start   = storage.get();
+    void* aligned = std::align(size.alignment, size.bytes, start, space);
+    ZL_ERR_IF_NULL(aligned, allocation);
+    descriptors_h = { static_cast<std::byte*>(aligned), size.bytes };
+    return ZL_returnSuccess();
+}
+
+/**
+ * Writes host descriptors for @p shard and launches it as a single-shard batch
+ * on @p stream. Skips shards with zero descriptors.
+ */
+ZL_Report launchBatch(
+        const Stream& stream,
+        const PlannedShard& planned,
+        const BoundShard& shard)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because that
@@ -71,21 +104,41 @@ ZL_Report launchBatch(const Stream& stream, const BoundShard& shard)
     if (shard.kernel == nullptr) {
         ZL_ERR(logicError, "A planned shard has no kernel");
     }
-    return stream.decodeBatch(
-            *shard.kernel, shard.runs, shard.scratch_d, shard.scratchBytes);
+    const DecodeKernel& kernel  = *shard.kernel;
+    const BatchChoices& choices = planned.choices;
+    // Planning checked that this product fits in size_t.
+    const ScratchSize descriptors{
+        .bytes =
+                planned.measure.scratch.numDescriptors * choices.descriptorSize,
+        .alignment = choices.alignment,
+    };
+    if (descriptors.bytes == 0) {
+        return ZL_returnSuccess();
+    }
+    std::unique_ptr<std::byte[]> storage_h;
+    poly::span<std::byte> descriptors_h;
+    ZL_ERR_IF_ERR(alignedHostBytes(descriptors, storage_h, descriptors_h));
+    ZL_ERR_IF_ERR(kernel.describe(choices, shard.runs, descriptors_h));
+    return stream.launchBatch(
+            kernel,
+            choices,
+            descriptors_h,
+            shard.scratch_d,
+            shard.scratchBytes);
 }
 
 /**
- * Launches batches @p first to @p end - 1, which belong to one wave, each on
- * its own branch of @p stream, and joins the branches. It joins even after a
- * batch fails or throws, so no branch work outlives the frees that follow on
- * @p stream.
+ * Calls @p launchOne for batches @p first to @p end - 1, which belong to
+ * one wave, each with its own branch of @p stream, and joins the branches. It
+ * joins even after a batch fails or throws, so no branch work outlives the
+ * frees that follow on @p stream.
  */
+template <typename LaunchOne>
 ZL_Report launchWave(
         const Stream& stream,
-        const BoundDecode& bound,
         size_t first,
-        size_t end)
+        size_t end,
+        const LaunchOne& launchOne)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<Stream> branches;
@@ -93,16 +146,37 @@ ZL_Report launchWave(
     ZL_Report result = ZL_returnSuccess();
     try {
         for (size_t b = first; b < end && !ZL_isError(result); ++b) {
-            result = launchBatch(branches.at(b - first), bound.shards.at(b));
+            result = launchOne(branches.at(b - first), b);
         }
     } catch (...) {
-        // The caller frees the workspace while this exception unwinds.
         (void)stream.join(branches);
         throw;
     }
     ZL_Report const joined = stream.join(branches);
     ZL_ERR_IF_ERR(result);
     ZL_ERR_IF_ERR(joined);
+    return ZL_returnSuccess();
+}
+
+/**
+ * Calls @p launchOne for each batch of @p waves, wave by wave, with branches
+ * as @c launchDecode describes.
+ */
+template <typename LaunchOne>
+ZL_Report launchWaves(
+        const Stream& stream,
+        poly::span<const IndexRange> waves,
+        const LaunchOne& launchOne)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    for (const IndexRange wave : waves) {
+        if (wave.count == 1) {
+            ZL_ERR_IF_ERR(launchOne(stream, wave.begin));
+        } else {
+            ZL_ERR_IF_ERR(launchWave(
+                    stream, wave.begin, wave.begin + wave.count, launchOne));
+        }
+    }
     return ZL_returnSuccess();
 }
 
@@ -138,16 +212,10 @@ ZL_Report launch(
     ZL_ERR_IF_ERR(boundResult.report());
     const BoundDecode bound = std::move(boundResult).value();
 
-    // The batches of one wave are independent, so each one gets its own
-    // branch of the stream when the wave has several.
-    for (const IndexRange wave : decode.waves) {
-        if (wave.count == 1) {
-            ZL_ERR_IF_ERR(launchBatch(stream, bound.shards.at(wave.begin)));
-        } else {
-            ZL_ERR_IF_ERR(launchWave(
-                    stream, bound, wave.begin, wave.begin + wave.count));
-        }
-    }
+    const auto launchOne = [&](const Stream& on, size_t b) {
+        return launchBatch(on, decode.shards.at(b), bound.shards.at(b));
+    };
+    ZL_ERR_IF_ERR(launchWaves(stream, decode.waves, launchOne));
     ZL_ERR_IF_ERR(stream.copyDeviceToDevice(bound.terminalCopies));
     return ZL_returnValue(decode.decompressedSize());
 }
