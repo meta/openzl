@@ -43,6 +43,11 @@ struct TrainParams {
     /// NOTE: This currently only prunes per-trainer, because we don't currently
     /// have a final pareto-optimal filtering step for all candidates.
     poly::optional<size_t> maxNumCandidates;
+    /// Compress, and train on, the input in independent chunks of this many
+    /// bytes, in [ZL_MIN_CHUNK_SIZE, INT_MAX]. The starting graph must support
+    /// chunking, and moves behind a serial segmenter. Requires format
+    /// version >= ZL_CHUNK_VERSION_MIN.
+    poly::optional<size_t> chunkSize;
 };
 
 } // namespace openzl::training
