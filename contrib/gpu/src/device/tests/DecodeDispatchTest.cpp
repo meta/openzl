@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,7 +16,8 @@ namespace openzl::gpu {
 namespace {
 
 // A run's frameFormatVersion is its ID in these tests, and a one-byte codec
-// header marks a run that only the "fallback" kernel accepts.
+// header marks a run that only the "fallback" kernel accepts. The descriptor of
+// a run is its ID, as a uint32_t.
 constexpr ZL_IDType kSupportedTransform = 1;
 constexpr ZL_IDType kUnknownTransform   = 3;
 
@@ -42,15 +44,17 @@ std::vector<Launched>& launched()
 
 ZL_Report record(
         const char* kernel,
-        poly::span<const BoundCodecRun> runs,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
     Launched call{ kernel, {}, scratch_d, scratchBytes, stream };
-    for (const BoundCodecRun& run : runs) {
-        call.runIds.push_back(run.info.frameFormatVersion);
-    }
+    call.runIds.resize(descriptors_h.size() / sizeof(uint32_t));
+    std::memcpy(
+            call.runIds.data(),
+            descriptors_h.data(),
+            call.runIds.size() * sizeof(uint32_t));
     launched().push_back(call);
     return ZL_returnSuccess();
 }
@@ -65,52 +69,59 @@ bool acceptsUnmarked(const CodecRunInfo& run)
     return run.codecHeader_h.empty();
 }
 
-ZL_Report noScratch(poly::span<const CodecRunInfo>, ScratchSize& size)
-{
-    size = {};
-    return ZL_returnSuccess();
-}
-
-ZL_Report decodeAsFast(
-        poly::span<const BoundCodecRun> runs,
+ZL_Report launchAsFast(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
-    return record("fast", runs, scratch_d, scratchBytes, stream);
+    return record("fast", descriptors_h, scratch_d, scratchBytes, stream);
 }
 
-ZL_Report decodeAsFallback(
-        poly::span<const BoundCodecRun> runs,
+ZL_Report launchAsFallback(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
-    return record("fallback", runs, scratch_d, scratchBytes, stream);
+    return record("fallback", descriptors_h, scratch_d, scratchBytes, stream);
 }
 
-ZL_Report fail(poly::span<const BoundCodecRun>, void*, size_t, void*)
+ZL_Report
+fail(const BatchChoices&, poly::span<const std::byte>, void*, size_t, void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(transform_executionFailure, "injected failure");
 }
 
-ZL_Report limit(poly::span<const BoundCodecRun>, void*, size_t, void*)
+ZL_Report
+limit(const BatchChoices&, poly::span<const std::byte>, void*, size_t, void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR(temporaryLibraryLimitation, "injected limitation");
 }
 
-constexpr DecodeKernel kFast{ "fast",
-                              acceptsUnmarked,
-                              noScratch,
-                              decodeAsFast };
-constexpr DecodeKernel kFallback{ "fallback",
-                                  acceptsAll,
-                                  noScratch,
-                                  decodeAsFallback };
-constexpr DecodeKernel kFailing{ "failing", acceptsAll, noScratch, fail };
-constexpr DecodeKernel kLimited{ "limited", acceptsAll, noScratch, limit };
+constexpr DecodeKernel kFast{ .name    = "fast",
+                              .accepts = acceptsUnmarked,
+                              .launch  = launchAsFast };
+constexpr DecodeKernel kFallback{ .name    = "fallback",
+                                  .accepts = acceptsAll,
+                                  .launch  = launchAsFallback };
+constexpr DecodeKernel kFailing{ .name    = "failing",
+                                 .accepts = acceptsAll,
+                                 .launch  = fail };
+constexpr DecodeKernel kLimited{ .name    = "limited",
+                                 .accepts = acceptsAll,
+                                 .launch  = limit };
+
+/// The descriptors of the runs with @p runIds.
+poly::span<const std::byte> descriptorsOf(poly::span<const uint32_t> runIds)
+{
+    return { reinterpret_cast<const std::byte*>(runIds.data()),
+             runIds.size() * sizeof(uint32_t) };
+}
 
 const DecodeKernelTable& testTable()
 {
@@ -135,14 +146,14 @@ CodecRunInfo makeRun(uint32_t id, ZL_IDType trid, bool marked)
     return run;
 }
 
-/// Each batch's kernel name and run indexes.
+/// Each shard's kernel name and run indexes.
 std::vector<std::pair<std::string, std::vector<size_t>>> describe(
-        const std::vector<DecodeBatch>& batches)
+        const std::vector<DecodeShard>& shards)
 {
     std::vector<std::pair<std::string, std::vector<size_t>>> described;
-    described.reserve(batches.size());
-    for (const DecodeBatch& batch : batches) {
-        described.emplace_back(batch.kernel->name, batch.runs);
+    described.reserve(shards.size());
+    for (const DecodeShard& shard : shards) {
+        described.emplace_back(shard.kernel->name, shard.runs);
     }
     return described;
 }
@@ -199,10 +210,10 @@ TEST_F(DecodeDispatchTest, SelectsFirstAcceptingKernel)
             nullptr);
 }
 
-TEST_F(DecodeDispatchTest, BatchesRunsByKernel)
+TEST_F(DecodeDispatchTest, GroupsRunsByKernelIntoShards)
 {
-    // This fails if runs that choose the same kernel are split across batches,
-    // if a batch reorders its runs, or if batches are not in the order their
+    // This fails if runs that choose the same kernel are split across shards,
+    // if a shard reorders its runs, or if shards are not in the order their
     // kernels are first chosen.
     const std::vector<CodecRunInfo> runs{
         makeRun(0, kSupportedTransform, true),
@@ -210,45 +221,46 @@ TEST_F(DecodeDispatchTest, BatchesRunsByKernel)
         makeRun(2, kSupportedTransform, true),
         makeRun(3, kSupportedTransform, false),
     };
-    std::vector<DecodeBatch> batches;
+    std::vector<DecodeShard> shards;
 
-    ZL_Report const result = chooseDecodeBatches(testTable(), runs, batches);
+    ZL_Report const result = chooseDecodeShards(testTable(), runs, shards);
 
     ASSERT_FALSE(ZL_isError(result));
     const std::vector<std::pair<std::string, std::vector<size_t>>> expected{
         { "fallback", { 0, 2 } },
         { "fast", { 1, 3 } },
     };
-    EXPECT_EQ(describe(batches), expected);
+    EXPECT_EQ(describe(shards), expected);
 }
 
 TEST_F(DecodeDispatchTest, RejectsARunThatNoKernelAccepts)
 {
     // A caller falls back to the CPU on this error. This fails if the error
-    // differs, or if the batches of the runs before it are returned.
+    // differs, or if the shards of the runs before it are returned.
     const std::vector<CodecRunInfo> runs{
         makeRun(0, kSupportedTransform, false),
         makeRun(1, kUnknownTransform, false),
     };
-    std::vector<DecodeBatch> batches;
+    std::vector<DecodeShard> shards;
 
-    ZL_Report const result = chooseDecodeBatches(testTable(), runs, batches);
+    ZL_Report const result = chooseDecodeShards(testTable(), runs, shards);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
-    EXPECT_TRUE(batches.empty());
+    EXPECT_TRUE(shards.empty());
 }
 
-TEST_F(DecodeDispatchTest, PassesTheScratchAndTheStreamToTheKernel)
+TEST_F(DecodeDispatchTest, PassesTheDescriptorsScratchAndStreamToTheKernel)
 {
-    // This fails if the kernel receives a scratch or a stream other than the
-    // caller's.
     int marker[2]{};
-    std::vector<BoundCodecRun> runs(2);
-    runs[0].info.frameFormatVersion = 0;
-    runs[1].info.frameFormatVersion = 1;
+    const uint32_t runIds[] = { 0, 1 };
 
-    ZL_Report const result =
-            decodeBatchWith(kFast, runs, &marker[0], 64, &marker[1]);
+    ZL_Report const result = launchBatchWith(
+            kFast,
+            BatchChoices{},
+            descriptorsOf(runIds),
+            &marker[0],
+            64,
+            &marker[1]);
 
     ASSERT_FALSE(ZL_isError(result));
     const std::vector<Launched> expected{
@@ -260,10 +272,15 @@ TEST_F(DecodeDispatchTest, PassesTheScratchAndTheStreamToTheKernel)
 TEST_F(DecodeDispatchTest, ForwardsAKernelError)
 {
     // This fails if a kernel's error is replaced.
-    const std::vector<BoundCodecRun> runs(1);
+    const uint32_t runIds[] = { 0 };
 
-    ZL_Report const result =
-            decodeBatchWith(kFailing, runs, nullptr, 0, nullptr);
+    ZL_Report const result = launchBatchWith(
+            kFailing,
+            BatchChoices{},
+            descriptorsOf(runIds),
+            nullptr,
+            0,
+            nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
 }
@@ -273,10 +290,15 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
     // A caller decodes on the CPU after temporaryLibraryLimitation. This fails
     // if a kernel can return that code after earlier batches may have enqueued
     // work.
-    const std::vector<BoundCodecRun> runs(1);
+    const uint32_t runIds[] = { 0 };
 
-    ZL_Report const result =
-            decodeBatchWith(kLimited, runs, nullptr, 0, nullptr);
+    ZL_Report const result = launchBatchWith(
+            kLimited,
+            BatchChoices{},
+            descriptorsOf(runIds),
+            nullptr,
+            0,
+            nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
 }
@@ -284,8 +306,8 @@ TEST_F(DecodeDispatchTest, ReportsALateLimitationAsAFailure)
 TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
 {
     // This fails if an empty batch reaches a kernel.
-    ZL_Report const result = decodeBatchWith(
-            kFast, poly::span<const BoundCodecRun>{}, nullptr, 0, nullptr);
+    ZL_Report const result =
+            launchBatchWith(kFast, BatchChoices{}, {}, nullptr, 0, nullptr);
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_TRUE(launched().empty());
