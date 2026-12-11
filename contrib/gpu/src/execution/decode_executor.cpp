@@ -56,7 +56,6 @@ Result<PlannedDecode> planExecution(
             buildDecodeStorageRequirements(decode.plan);
     ZL_ERR_IF_ERR(requirements.report());
     decode.requirements = std::move(requirements).value();
-    addScratchRequirements(decode.shards, decode.requirements);
 
     Result<AllocationLayout> layout =
             buildMonotonicAllocationLayout(decode.requirements);
@@ -65,69 +64,6 @@ Result<PlannedDecode> planExecution(
     decode.outputSizes =
             outputSizesOf(decode.layout, decode.plan.numFinalOutputs());
     return decode;
-}
-
-/**
- * Allocates @p size.bytes of uninitialized host memory aligned to
- * @p size.alignment in @p storage and points @p descriptors_h at it.
- */
-ZL_Report alignedHostBytes(
-        const ScratchSize& size,
-        std::unique_ptr<std::byte[]>& storage,
-        poly::span<std::byte>& descriptors_h)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (size.bytes == 0) {
-        descriptors_h = {};
-        return ZL_returnSuccess();
-    }
-    size_t space = 0;
-    ZL_ERR_IF(ZL_overflowAddST(size.bytes, size.alignment, &space), allocation);
-    storage.reset(new (std::nothrow) std::byte[space]);
-    ZL_ERR_IF_NULL(storage.get(), allocation);
-    void* start   = storage.get();
-    void* aligned = std::align(size.alignment, size.bytes, start, space);
-    ZL_ERR_IF_NULL(aligned, allocation);
-    descriptors_h = { static_cast<std::byte*>(aligned), size.bytes };
-    return ZL_returnSuccess();
-}
-
-/**
- * Writes host descriptors for @p shard and launches it as a single-shard batch
- * on @p stream. Skips shards with zero descriptors.
- */
-ZL_Report launchBatch(
-        const Stream& stream,
-        const PlannedShard& planned,
-        const BoundShard& shard)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because that
-    // macro compares copies of its operands.
-    if (shard.kernel == nullptr) {
-        ZL_ERR(logicError, "A planned shard has no kernel");
-    }
-    const DecodeKernel& kernel  = *shard.kernel;
-    const BatchChoices& choices = planned.choices;
-    // Planning checked that this product fits in size_t.
-    const ScratchSize descriptors{
-        .bytes =
-                planned.measure.scratch.numDescriptors * choices.descriptorSize,
-        .alignment = choices.alignment,
-    };
-    if (descriptors.bytes == 0) {
-        return ZL_returnSuccess();
-    }
-    std::unique_ptr<std::byte[]> storage_h;
-    poly::span<std::byte> descriptors_h;
-    ZL_ERR_IF_ERR(alignedHostBytes(descriptors, storage_h, descriptors_h));
-    ZL_ERR_IF_ERR(kernel.describe(choices, shard.runs, descriptors_h));
-    return stream.launchBatch(
-            kernel,
-            choices,
-            descriptors_h,
-            shard.scratch_d,
-            shard.scratchBytes);
 }
 
 /**
@@ -163,7 +99,7 @@ ZL_Report launchWave(
 
 /**
  * Calls @p launchOne for each batch of @p waves, wave by wave, with branches
- * as @c launchDecode describes.
+ * as @c launchDecodes describes.
  */
 template <typename LaunchOne>
 ZL_Report launchWaves(
@@ -181,46 +117,6 @@ ZL_Report launchWaves(
         }
     }
     return ZL_returnSuccess();
-}
-
-ZL_Report launch(
-        const Stream& stream,
-        const PlannedDecode& decode,
-        poly::span<const void* const> chunks_d,
-        const DecodeBuffers& buffers)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_NE(
-            chunks_d.size(),
-            decode.plan.chunks.size(),
-            parameter_invalid,
-            "launchDecode needs one address for each planned chunk");
-    ZL_ERR_IF_NE(
-            buffers.outputs.size(),
-            decode.plan.numFinalOutputs(),
-            parameter_invalid,
-            "The decode needs one buffer per final output");
-    Result<DecodeResources> created =
-            DecodeResources::create(decode.layout, buffers);
-    ZL_ERR_IF_ERR(created.report());
-    const DecodeResources resources = std::move(created).value();
-
-    Result<BoundDecode> boundResult = bindDecode(
-            decode.plan,
-            decode.info,
-            decode.requirements,
-            resources.addresses(),
-            chunks_d,
-            decode.shards);
-    ZL_ERR_IF_ERR(boundResult.report());
-    const BoundDecode bound = std::move(boundResult).value();
-
-    const auto launchOne = [&](const Stream& on, size_t b) {
-        return launchBatch(on, decode.shards.at(b), bound.shards.at(b));
-    };
-    ZL_ERR_IF_ERR(launchWaves(stream, decode.waves, launchOne));
-    ZL_ERR_IF_ERR(stream.copyDeviceToDevice(bound.terminalCopies));
-    return ZL_returnValue(decode.decompressedSize());
 }
 
 /// Bytes from @p offset to the next multiple of @p alignment, a power of two.
@@ -448,6 +344,31 @@ Result<MergedBatches> mergeShards(
 }
 
 /**
+ * Allocates @p size.bytes of uninitialized host memory aligned to
+ * @p size.alignment in @p storage and points @p descriptors_h at it.
+ */
+ZL_Report alignedHostBytes(
+        const ScratchSize& size,
+        std::unique_ptr<std::byte[]>& storage,
+        poly::span<std::byte>& descriptors_h)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (size.bytes == 0) {
+        descriptors_h = {};
+        return ZL_returnSuccess();
+    }
+    size_t space = 0;
+    ZL_ERR_IF(ZL_overflowAddST(size.bytes, size.alignment, &space), allocation);
+    storage.reset(new (std::nothrow) std::byte[space]);
+    ZL_ERR_IF_NULL(storage.get(), allocation);
+    void* start   = storage.get();
+    void* aligned = std::align(size.alignment, size.bytes, start, space);
+    ZL_ERR_IF_NULL(aligned, allocation);
+    descriptors_h = { static_cast<std::byte*>(aligned), size.bytes };
+    return ZL_returnSuccess();
+}
+
+/**
  * Binds decode @p decodeIndex to its device buffers and writes host
  * descriptors for all of its shards into @p descriptors_h.
  */
@@ -498,7 +419,7 @@ ZL_Report bindDecodeShards(
         ZL_ERR_IF_ERR(boundResult.report());
         bound = std::move(boundResult).value();
 
-        for (size_t s = 0; s < bound.shards.size(); ++s) {
+        for (size_t s = 0; s < bound.shardRuns.size(); ++s) {
             const ShardPlacement& placement = placements.at(s);
             if (placement.descriptors.size == 0) {
                 continue;
@@ -506,7 +427,7 @@ ZL_Report bindDecodeShards(
             const MergedBatch& batch = merged.batches.at(placement.batchIndex);
             ZL_ERR_IF_ERR(batch.kernel->describe(
                     batch.choices,
-                    bound.shards[s].runs,
+                    bound.shardRuns[s],
                     descriptors_h.subspan(
                             placement.descriptors.offset,
                             placement.descriptors.size)));
@@ -593,25 +514,6 @@ Result<PlannedDecode> planDecodeExecution(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
         return planExecution(device, chunks);
-    } catch (const std::bad_alloc&) {
-        ZL_ERR(allocation);
-    }
-}
-
-ZL_Report launchDecode(
-        const Stream& stream,
-        const PlannedDecode& decode,
-        poly::span<const void* const> chunks_d,
-        poly::span<const poly::span<std::byte>> outputs,
-        poly::span<std::byte> workspace_d)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    try {
-        return launch(
-                stream,
-                decode,
-                chunks_d,
-                { .outputs = outputs, .workspace_d = workspace_d });
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
