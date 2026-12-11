@@ -946,6 +946,35 @@ TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
     EXPECT_EQ(decoded, changed);
 }
 
+TEST(GPUDecompressTest, DCtxSortsANullOrEmptyBufferByItsFrame)
+{
+    // An empty buffer holds no output, whatever its address. So a frame that
+    // declares output is broken with it, as with any buffer that is too
+    // small, and a zero-byte frame plans. A nonempty buffer with a null
+    // address is a call error, also when it is too small for its frame.
+    const std::string frame = makeStoredFrame(patternOf(3000, 3));
+    const poly::span<std::byte> empty;
+    const poly::span<std::byte> null{ static_cast<std::byte*>(nullptr), 100 };
+
+    const OneFrameOutcome broken = decodeOneFrame(frame, empty);
+    const OneFrameOutcome zeroBytes =
+            decodeOneFrame(makeStoredFrame(""), empty);
+    const OneFrameOutcome callError = decodeOneFrame(frame, null);
+
+    ASSERT_FALSE(ZL_isError(broken.result));
+    EXPECT_EQ(ZL_validResult(broken.result), 0u);
+    EXPECT_EQ(broken.frameStatus, ZL_ErrorCode_dstCapacity_tooSmall);
+    EXPECT_EQ(broken.cpuFallback, 0u);
+    EXPECT_EQ(
+            ZL_GPU_failureCode(broken.failure),
+            ZL_ErrorCode_dstCapacity_tooSmall);
+    ASSERT_FALSE(ZL_isError(zeroBytes.result));
+    EXPECT_EQ(ZL_validResult(zeroBytes.result), 1u);
+    EXPECT_EQ(zeroBytes.frameStatus, 0u);
+    EXPECT_EQ(zeroBytes.cpuFallback, 0u);
+    EXPECT_EQ(ZL_errorCode(callError.result), ZL_ErrorCode_parameter_invalid);
+}
+
 TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
 {
     // Even an all-rejected batch publishes the statuses. The first frame is
@@ -1005,8 +1034,8 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
     // frames, name the rejected frames in the device array, give them size 0,
     // and never touch their buffers. The legacy frame, with a format version
     // below 21, needs the CPU. The truncated frame, which loses the end of its
-    // chunk list, is broken: the word reports it, and the host array does not
-    // name it.
+    // chunk list, and the frame whose buffer is 1 byte too small are broken:
+    // the word reports the first of them, and the host array names neither.
     const std::string first  = patternOf(3000, 3);
     const std::string second = patternOf(2000, 5);
     std::string truncated    = makeStoredFrame(patternOf(500, 7));
@@ -1014,17 +1043,18 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
     const std::string legacy      = makeLegacyFrame();
     const std::string firstFrame  = makeStoredFrame(first);
     const std::string secondFrame = makeStoredFrame(second);
+    const std::string tooLarge    = makeStoredFrame(patternOf(600, 9));
     const ZL_GPU_Frame sources[]  = {
         gpu::testkit::hostFrame(bytes(legacy)),
         gpu::testkit::hostFrame(bytes(firstFrame)),
         gpu::testkit::hostFrame(bytes(truncated)),
         gpu::testkit::hostFrame(bytes(secondFrame)),
+        gpu::testkit::hostFrame(bytes(tooLarge)),
     };
     std::vector<std::string> decoded{
-        std::string(1000, 'z'),
-        std::string(first.size(), '\0'),
-        std::string(500, 'z'),
-        std::string(second.size(), '\0'),
+        std::string(1000, 'z'), std::string(first.size(), '\0'),
+        std::string(500, 'z'),  std::string(second.size(), '\0'),
+        std::string(599, 'z'),
     };
     std::vector<poly::span<std::byte>> dsts_d;
     dsts_d.reserve(decoded.size());
@@ -1032,9 +1062,9 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
         dsts_d.emplace_back(
                 reinterpret_cast<std::byte*>(output.data()), output.size());
     }
-    std::vector<size_t> sizes(4, 7);
-    std::vector<uint32_t> statuses(4, 9);
-    std::vector<uint32_t> cpuFallback(4, 9);
+    std::vector<size_t> sizes(5, 7);
+    std::vector<uint32_t> statuses(5, 9);
+    std::vector<uint32_t> cpuFallback(5, 9);
     uint64_t failure = 0;
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
@@ -1053,21 +1083,24 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
             (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
                                     0,
                                     ZL_ErrorCode_srcSize_tooSmall,
-                                    0 }));
+                                    0,
+                                    ZL_ErrorCode_dstCapacity_tooSmall }));
     EXPECT_EQ(
             cpuFallback,
             (std::vector<uint32_t>{
-                    ZL_ErrorCode_formatVersion_unsupported, 0, 0, 0 }));
+                    ZL_ErrorCode_formatVersion_unsupported, 0, 0, 0, 0 }));
     EXPECT_EQ(ZL_GPU_failureCode(failure), ZL_ErrorCode_srcSize_tooSmall);
     EXPECT_EQ(ZL_GPU_failureFrameIndex(failure), 2u);
     EXPECT_EQ(
-            sizes, (std::vector<size_t>{ 0, first.size(), 0, second.size() }));
+            sizes,
+            (std::vector<size_t>{ 0, first.size(), 0, second.size(), 0 }));
     EXPECT_EQ(
             decoded,
             (std::vector<std::string>{ std::string(1000, 'z'),
                                        first,
                                        std::string(500, 'z'),
-                                       second }));
+                                       second,
+                                       std::string(599, 'z') }));
 }
 
 TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
@@ -1302,39 +1335,6 @@ TEST(GPUDecompressTest, PerCallProviderFreesItsBlockOnRelease)
     EXPECT_EQ(device.allocations, 1u);
     EXPECT_EQ(device.frees, 1u);
     EXPECT_EQ(device.lastFreeStream, native);
-}
-
-TEST(GPUDecompressTest,
-     DecompressChunksRejectsAnOutputThatIsTooSmallBeforeAnyWork)
-{
-    // A buffer one byte too small is an error of the call, not a rejected
-    // frame. Planning must find it before the call takes memory or uploads.
-    const std::string frame = makeStoredFrame(std::string(3000, 'a'));
-    gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(
-            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
-    std::vector<std::byte> output(2999);
-    const poly::span<std::byte> tooSmall{ output.data(), output.size() };
-    static char handle;
-    CountingDevice device;
-    std::optional<gpu::Stream> stream;
-    ASSERT_FALSE(ZL_isError(device.wrapStream(&handle, stream)));
-    gpu::DCtxPool pool;
-    RecordingProvider deviceMemory;
-
-    ZL_Report const result = gpu::decompressChunks(
-            *stream,
-            { &tooSmall, 1 },
-            {},
-            statusOutputs(),
-            parsed,
-            pool,
-            deviceMemory);
-
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_dstCapacity_tooSmall);
-    EXPECT_TRUE(deviceMemory.acquired.empty());
-    EXPECT_EQ(device.uploads, 0u);
-    EXPECT_EQ(pool.size(), 1u);
 }
 
 TEST(GPUDecompressTest, DCtxKeepsNoDeviceMemoryBetweenCalls)
@@ -2135,10 +2135,10 @@ TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
 {
     // A frame that planning calls broken never goes to the CPU, so the CPU
     // must reject it too, with the same buffer. Each fixture is a stored or a
-    // bf16 frame, whole, cut at many lengths, with bytes after its end, or
-    // with one byte changed at many places. The CPU decoder skips the
-    // checksums, so a changed payload byte decodes there, and only its parser
-    // can reject a frame.
+    // bf16 frame, whole, cut at many lengths, with bytes after its end, with
+    // one byte changed at many places, or with a buffer 1 byte too small. The
+    // CPU decoder skips the checksums, so a changed payload byte decodes
+    // there, and only its parser and its buffer checks can reject a frame.
     // A frame whose header core's parser rejects is broken, because the CPU
     // decoder runs the same parser. A format version below 21 that core
     // supports is a limit of the GPU decoder, so formatVersion_unsupported
@@ -2154,6 +2154,7 @@ TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
     for (const std::string& frame : { stored, bf16 }) {
         const size_t capacity = frame == stored ? 300 : 200;
         fixtures.emplace_back(frame, capacity);
+        fixtures.emplace_back(frame, capacity - 1);
         for (size_t size = 0; size < frame.size(); size += 3) {
             fixtures.emplace_back(frame.substr(0, size), capacity);
         }
@@ -2247,7 +2248,8 @@ TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
                                  ZL_ErrorCode_header_unknown,
                                  ZL_ErrorCode_corruption,
                                  ZL_ErrorCode_nodeRegen_countIncorrect,
-                                 ZL_ErrorCode_internalBuffer_tooSmall }) {
+                                 ZL_ErrorCode_internalBuffer_tooSmall,
+                                 ZL_ErrorCode_dstCapacity_tooSmall }) {
         EXPECT_EQ(brokenCodes.count(code), 1u)
                 << "no changed frame gets "
                 << ZL_ErrorCode_toString(static_cast<ZL_ErrorCode>(code));
