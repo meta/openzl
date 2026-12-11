@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
@@ -29,6 +30,7 @@ cpp_library(
         "../codecs/constant:plan_constant_output",
         "../codecs/conversion:plan_conversion_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
+        "../codecs/tokenize:plan_tokenize_output",
     ],
     exported_deps = ["../common:codec_decode_planning"],
 )

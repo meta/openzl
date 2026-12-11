@@ -16,8 +16,11 @@ namespace openzl::gpu {
 /**
  * Enqueues decode of @p numRuns validated runs on @p stream.
  *
- * @p runs_d points to descriptors already on the device. The descriptors
- * and their buffers must remain valid until the stream work completes.
+ * @p runs_d points to a naturally aligned array of @c TokenizeRange on the
+ * device. The descriptors and their buffers must remain valid until the
+ * stream work completes. The dictionary, indices, and destination buffers
+ * may be unaligned.
+ *
  * Each warp decodes one run at a time. A zero count launches nothing.
  * Throws on CUDA errors.
  */
