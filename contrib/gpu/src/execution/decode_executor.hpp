@@ -51,12 +51,12 @@ struct PlannedDecode {
     DecodePlan plan;
     /// Host metadata for each codec run, built by @c buildDecodeInfo.
     DecodeInfo info;
-    /// Shards in wave order, each with its kernel, measure, choices, and
-    /// scratch size.
+    /// Shards in wave order, each holding its kernel and @c ShardMeasure.
     std::vector<PlannedShard> shards;
     /// Slice of @c shards belonging to each wave, in wave order.
     std::vector<IndexRange> waves;
-    /// Stream storage requirements followed by shard scratch requirements.
+    /// Stream storage requirements (batch scratch is managed separately in
+    /// @c MergedBatches).
     ExecutionRequirements requirements;
     AllocationLayout layout;
     /// Decompressed byte size of each final output, in final-output order.
@@ -74,11 +74,11 @@ struct PlannedDecode {
 };
 
 /**
- * Plans, schedules, and lays out storage for @p chunks on @p device.
+ * Plans, schedules, and lays out stream storage for @p chunks on @p device.
  *
- * Selects a kernel for every codec run, measures each shard, chooses its
- * launch parameters, and sizes its scratch so the layout covers all workspace
- * memory. Allocates no device memory.
+ * Selects a kernel for every codec run and measures each shard without
+ * allocating device memory. Batch scratch is sized later by
+ * @c mergeDecodeShards.
  *
  * @param device Target device; must outlive the returned @c PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
@@ -223,38 +223,5 @@ ZL_Report launchDecodes(
         poly::span<const DecodeLaunch> launches,
         poly::span<std::byte> scratch_d,
         const Executor& executor = Executor{});
-
-/**
- * Binds and launches @p decode on @p stream, returning without waiting for the
- * device.
- *
- * Resolves device addresses for streams and shard scratch, writes host
- * descriptors for each shard, launches shards wave by wave, and enqueues
- * terminal copies for stored or aliased final outputs. Waves with multiple
- * shards fork @p stream (@c Stream::fork) to run concurrently and join
- * (@c Stream::join) before the next wave.
- *
- * @param stream Stream on the device @p decode was planned for.
- * @param chunks_d Device address of each chunk in plan order. Bytes must match
- * those used during planning, though addresses may differ. Must remain valid
- * until the decode completes.
- * @param outputs Device output buffers in final-output order. Must remain valid
- * until the decode completes.
- * @param workspace_d Workspace buffer aligned and sized per
- * @c workspaceAlignmentOf and @c workspaceSizeOf for @c decode.layout. Must
- * remain valid until the decode completes.
- * @returns Total decompressed bytes across all final outputs. Before any
- * launch, returns @c dstCapacity_tooSmall or @c parameter_invalid on invalid
- * counts, alignment, or workspace size. After launch begins, returns
- * @c allocation, a kernel @c describe error, or a device error; earlier work
- * may still be running, so the caller must synchronize @p stream before
- * freeing buffers.
- */
-ZL_Report launchDecode(
-        const Stream& stream,
-        const PlannedDecode& decode,
-        poly::span<const void* const> chunks_d,
-        poly::span<const poly::span<std::byte>> outputs,
-        poly::span<std::byte> workspace_d);
 
 } // namespace openzl::gpu
