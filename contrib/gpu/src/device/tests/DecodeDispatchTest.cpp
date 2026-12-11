@@ -135,14 +135,14 @@ CodecRunInfo makeRun(uint32_t id, ZL_IDType trid, bool marked)
     return run;
 }
 
-/// Each batch's kernel name and run indexes.
+/// Each shard's kernel name and run indexes.
 std::vector<std::pair<std::string, std::vector<size_t>>> describe(
-        const std::vector<DecodeBatch>& batches)
+        const std::vector<DecodeShard>& shards)
 {
     std::vector<std::pair<std::string, std::vector<size_t>>> described;
-    described.reserve(batches.size());
-    for (const DecodeBatch& batch : batches) {
-        described.emplace_back(batch.kernel->name, batch.runs);
+    described.reserve(shards.size());
+    for (const DecodeShard& shard : shards) {
+        described.emplace_back(shard.kernel->name, shard.runs);
     }
     return described;
 }
@@ -199,10 +199,10 @@ TEST_F(DecodeDispatchTest, SelectsFirstAcceptingKernel)
             nullptr);
 }
 
-TEST_F(DecodeDispatchTest, BatchesRunsByKernel)
+TEST_F(DecodeDispatchTest, GroupsRunsByKernelIntoShards)
 {
-    // This fails if runs that choose the same kernel are split across batches,
-    // if a batch reorders its runs, or if batches are not in the order their
+    // This fails if runs that choose the same kernel are split across shards,
+    // if a shard reorders its runs, or if shards are not in the order their
     // kernels are first chosen.
     const std::vector<CodecRunInfo> runs{
         makeRun(0, kSupportedTransform, true),
@@ -210,32 +210,32 @@ TEST_F(DecodeDispatchTest, BatchesRunsByKernel)
         makeRun(2, kSupportedTransform, true),
         makeRun(3, kSupportedTransform, false),
     };
-    std::vector<DecodeBatch> batches;
+    std::vector<DecodeShard> shards;
 
-    ZL_Report const result = chooseDecodeBatches(testTable(), runs, batches);
+    ZL_Report const result = chooseDecodeShards(testTable(), runs, shards);
 
     ASSERT_FALSE(ZL_isError(result));
     const std::vector<std::pair<std::string, std::vector<size_t>>> expected{
         { "fallback", { 0, 2 } },
         { "fast", { 1, 3 } },
     };
-    EXPECT_EQ(describe(batches), expected);
+    EXPECT_EQ(describe(shards), expected);
 }
 
 TEST_F(DecodeDispatchTest, RejectsARunThatNoKernelAccepts)
 {
     // A caller falls back to the CPU on this error. This fails if the error
-    // differs, or if the batches of the runs before it are returned.
+    // differs, or if the shards of the runs before it are returned.
     const std::vector<CodecRunInfo> runs{
         makeRun(0, kSupportedTransform, false),
         makeRun(1, kUnknownTransform, false),
     };
-    std::vector<DecodeBatch> batches;
+    std::vector<DecodeShard> shards;
 
-    ZL_Report const result = chooseDecodeBatches(testTable(), runs, batches);
+    ZL_Report const result = chooseDecodeShards(testTable(), runs, shards);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
-    EXPECT_TRUE(batches.empty());
+    EXPECT_TRUE(shards.empty());
 }
 
 TEST_F(DecodeDispatchTest, PassesTheScratchAndTheStreamToTheKernel)
