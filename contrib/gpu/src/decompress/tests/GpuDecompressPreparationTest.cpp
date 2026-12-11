@@ -235,17 +235,25 @@ TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
     const size_t dstCapacity = 0;
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
+    const gpu::DevicePtr<uint64_t> failure_d = gpu::deviceAlloc<uint64_t>(1);
     const gpu::CudaStream stream;
 
     ZL_Report const result = gpu::decompressChunks(
             defaultCudaStream(),
             { &output, 1 },
             { &size, 1 },
+            failure_d.get(),
             parsed,
             pool,
             deviceMemory);
     ZL_Report const cResult = ZL_CUDA_decompress(
-            &dst_d, &dstCapacity, nullptr, &source, 1, stream.get());
+            &dst_d,
+            &dstCapacity,
+            nullptr,
+            failure_d.get(),
+            &source,
+            1,
+            stream.get());
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
     EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);
