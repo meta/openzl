@@ -27,9 +27,19 @@ struct StatusSeeds {
 static_assert(
         sizeof(StatusSeeds) + sizeof(uint32_t*) + sizeof(unsigned) <= 4096);
 
-__global__ void resetStatuses(uint32_t* frameStatuses, size_t frameCount)
+__global__ void resetStatuses(
+        uint32_t* frameStatuses,
+        size_t frameCount,
+        uint64_t* failure,
+        uint64_t planningFailure)
 {
     const size_t thread = size_t{ blockIdx.x } * blockDim.x + threadIdx.x;
+    if (thread == 0 && planningFailure != 0) {
+        atomicCAS(
+                reinterpret_cast<unsigned long long*>(failure),
+                0ULL,
+                static_cast<unsigned long long>(planningFailure));
+    }
     const size_t stride = size_t{ blockDim.x } * gridDim.x;
     for (size_t i = thread; i < frameCount; i += stride) {
         frameStatuses[i] = 0;
@@ -51,6 +61,8 @@ cudaError_t initializeCudaDecodeStatuses(
         uint32_t* frameStatuses_d,
         const uint32_t* frameStatuses_h,
         size_t frameCount,
+        uint64_t* failure_d,
+        uint64_t planningFailure,
         cudaStream_t stream)
 {
     if (frameStatuses_d == nullptr || frameCount == 0) {
@@ -58,11 +70,12 @@ cudaError_t initializeCudaDecodeStatuses(
     }
     // When every frame is planned, a memset takes less time than a launch of
     // resetStatuses.
-    if (frameStatuses_h == nullptr
-        || std::all_of(
-                frameStatuses_h,
-                frameStatuses_h + frameCount,
-                [](uint32_t status) { return status == 0; })) {
+    if (planningFailure == 0
+        && (frameStatuses_h == nullptr
+            || std::all_of(
+                    frameStatuses_h,
+                    frameStatuses_h + frameCount,
+                    [](uint32_t status) { return status == 0; }))) {
         return cudaMemsetAsync(
                 frameStatuses_d, 0, frameCount * sizeof(uint32_t), stream);
     }
@@ -76,7 +89,9 @@ cudaError_t initializeCudaDecodeStatuses(
             0,
             stream,
             frameStatuses_d,
-            frameCount);
+            frameCount,
+            failure_d,
+            planningFailure);
     if (result != cudaSuccess || frameStatuses_h == nullptr) {
         return result;
     }

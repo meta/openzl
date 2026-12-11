@@ -291,8 +291,9 @@ std::string patternBytes(size_t size, size_t seed)
 
 TEST(GpuDecompressEndToEndTest, DecodeLeavesTheFailureWordAsTheCallerSetIt)
 {
-    // The bf16 frame runs a decode kernel. Only a kernel that finds bad data
-    // sets the word, the decoder never clears it, and no kernel reads it, so
+    // The bf16 frame runs a decode kernel. Only a kernel that finds bad data,
+    // or planning that finds a broken frame, sets the word, the decoder never
+    // clears it, and no kernel reads it, so
     // several calls can share one word. This fails if a decode of good data
     // sets the word, if the decoder clears a word that holds an earlier
     // failure, or if a set word stops the decode.
@@ -603,10 +604,12 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
 {
     // A mixed batch must publish every rejection reason at its original index
     // in the device array, clear stale device statuses for planned frames, and
-    // leave rejected destinations untouched. The host array names every
-    // rejected frame, and planning leaves the word clear. This fails if an
-    // array misplaces or drops a reason, if planning sets the word, or if the
-    // result counts a rejected frame.
+    // leave rejected destinations untouched. The host array names only the
+    // frames that need the CPU, and the word reports the first broken frame:
+    // the truncated frame. This fails if an array
+    // misplaces or drops a reason, if the host array names a broken frame, if
+    // the word misses the first broken frame, or if the result counts a
+    // rejected frame.
     struct Case {
         std::string frame;
         size_t capacity;
@@ -689,7 +692,9 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(ZL_validResult(result), 3u);
-    EXPECT_EQ(deviceValue(failure_d.get()), 0u);
+    const uint64_t word = deviceValue(failure_d.get());
+    EXPECT_EQ(ZL_GPU_failureCode(word), ZL_ErrorCode_srcSize_tooSmall);
+    EXPECT_EQ(ZL_GPU_failureFrameIndex(word), 3u);
     ZL_CUDA_CHECK(cudaMemcpy(
             statuses_h.data(),
             statuses_d.get(),
@@ -698,7 +703,8 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
     for (size_t f = 0; f < cases.size(); ++f) {
         const Case& c = cases[f];
         EXPECT_EQ(statuses_h[f], c.status) << "frame " << f;
-        EXPECT_EQ(cpuFallback_h[f], c.status) << "frame " << f;
+        const bool broken = c.status == ZL_ErrorCode_srcSize_tooSmall;
+        EXPECT_EQ(cpuFallback_h[f], broken ? 0 : c.status) << "frame " << f;
         EXPECT_EQ(dstSizes[f], c.expected.size()) << "frame " << f;
         EXPECT_EQ(
                 deviceBytes(dsts_d[f], c.capacity),
