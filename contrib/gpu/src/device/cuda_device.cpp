@@ -11,6 +11,7 @@
 #include <new>
 #include <vector>
 
+#include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "openzl/common/errors_internal.h"
 
@@ -448,18 +449,26 @@ class CudaDevice final : public Device {
                 copies, static_cast<cudaStream_t>(native));
     }
 
-    ZL_Report doDecodeBatch(
+    ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
+            FailureOutputs failure,
             void* native) override
     {
         // Clears only an error that the batch set. An error that the caller
         // left pending before the call stays for the caller.
         cudaError_t const pending = cudaPeekAtLastError();
-        ZL_Report const result    = Device::doDecodeBatch(
-                kernel, runs, scratch_d, scratchBytes, native);
+        ZL_Report const result    = Device::doLaunchBatch(
+                kernel,
+                choices,
+                descriptors_h,
+                scratch_d,
+                scratchBytes,
+                failure,
+                native);
         if (cudaPeekAtLastError() != pending) {
             clearLastError();
         }
@@ -505,6 +514,30 @@ class CudaDevice final : public Device {
     {
         return copyHostToDeviceOnCurrentDevice(
                 copies, static_cast<cudaStream_t>(native));
+    }
+
+    ZL_Report doInitializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            void* native,
+            size_t numFrames) override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        const cudaError_t pending = cudaPeekAtLastError();
+        const cudaError_t result  = initializeCudaDecodeStatuses(
+                frameStatuses_d,
+                frameStatuses_h.empty() ? nullptr : frameStatuses_h.data(),
+                numFrames,
+                static_cast<cudaStream_t>(native));
+        if (result != cudaSuccess) {
+            if (cudaPeekAtLastError() != pending) {
+                clearLastError();
+            }
+            ZL_ERR(GENERIC,
+                   "Initializing CUDA decode statuses failed: %s",
+                   cudaGetErrorString(result));
+        }
+        return ZL_returnSuccess();
     }
 
     ZL_Report doFork(void* native, size_t count, std::vector<void*>& branches)

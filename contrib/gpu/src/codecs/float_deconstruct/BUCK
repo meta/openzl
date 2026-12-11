@@ -73,8 +73,10 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../../testkit:launch_runs",
         "../../common:cuda_error",
         "../../common:cuda_raii",
+        "../../common:unread_frame_statuses",
         "../../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
         ":bf16_test_frames",
