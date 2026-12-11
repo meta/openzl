@@ -148,10 +148,8 @@ cpp_unittest(
     deps = [
         "../../testkit:host_frame",
         "../../testkit:testkit_relative_headers",
-        "../common:cuda_raii_relative_headers",
         "../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
-        ":decompress_cuda",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )

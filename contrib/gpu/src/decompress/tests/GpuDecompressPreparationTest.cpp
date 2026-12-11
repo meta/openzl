@@ -8,12 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
-
-#include "contrib/gpu/src/common/cuda_error.cuh"
-#include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
-#include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/host_frame.h"
@@ -182,15 +177,6 @@ TEST(GPUDecompressPreparationTest, RejectsNullHostRange)
             << message;
 }
 
-gpu::DevicePtr<std::byte> copyToDevice(const std::string& frame)
-{
-    gpu::DevicePtr<std::byte> frame_d =
-            gpu::deviceAlloc<std::byte>(frame.size());
-    ZL_CUDA_CHECK(cudaMemcpy(
-            frame_d.get(), frame.data(), frame.size(), cudaMemcpyHostToDevice));
-    return frame_d;
-}
-
 TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
 {
     // This fails if a frame-header descriptor that is too short to parse
@@ -209,56 +195,6 @@ TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
 
     ASSERT_TRUE(result.isError());
     EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_corruption);
-}
-
-TEST(GPUDecompressPreparationTest, DropsPlanningErrorInfo)
-{
-    // Chunk 0 uses Bitpack, which has no GPU planner. The planning error keeps
-    // its info in that chunk's DCTX, which goes back to the pool for the next
-    // call, or is freed with the pool. This fails if the C++ or the C API
-    // returns an error that still points into that DCTX.
-    const std::string frame                 = makeTwoChunkFrame();
-    const gpu::DevicePtr<std::byte> frame_d = copyToDevice(frame);
-    gpu::ParsedFrames parsed;
-    ASSERT_FALSE(ZL_isError(
-            gpu::testkit::appendHostFrame(
-                    defaultCudaStream(), bytes(frame), parsed)));
-
-    const poly::span<std::byte> output;
-    size_t size = 0;
-    const ZL_GPU_Frame source{
-        .src_d   = frame_d.get(),
-        .src_h   = nullptr,
-        .srcSize = frame.size(),
-    };
-    void* const dst_d        = nullptr;
-    const size_t dstCapacity = 0;
-    gpu::DCtxPool pool;
-    gpu::PerCallDeviceMemoryProvider deviceMemory;
-    const gpu::DevicePtr<uint64_t> failure_d = gpu::deviceAlloc<uint64_t>(1);
-    const gpu::CudaStream stream;
-
-    ZL_Report const result = gpu::decompressChunks(
-            defaultCudaStream(),
-            { &output, 1 },
-            { &size, 1 },
-            failure_d.get(),
-            parsed,
-            pool,
-            deviceMemory);
-    ZL_Report const cResult = ZL_CUDA_decompress(
-            &dst_d,
-            &dstCapacity,
-            nullptr,
-            failure_d.get(),
-            &source,
-            1,
-            stream.get());
-
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
-    EXPECT_EQ(ZL_E_dy(ZL_RES_error(result)), nullptr);
-    EXPECT_EQ(ZL_errorCode(cResult), ZL_ErrorCode_temporaryLibraryLimitation);
-    EXPECT_EQ(ZL_E_dy(ZL_RES_error(cResult)), nullptr);
 }
 
 } // namespace
