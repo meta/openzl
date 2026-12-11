@@ -443,6 +443,7 @@ ZL_Report launchMerged(
         const MergedBatches& merged,
         poly::span<const DecodeLaunch> launches,
         poly::span<std::byte> scratch_d,
+        uint64_t* failure_d,
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -454,6 +455,11 @@ ZL_Report launchMerged(
                             != 0,
             parameter_invalid,
             "Scratch buffer is misaligned or smaller than merged.scratch");
+    ZL_ERR_IF(
+            failure_d == nullptr
+                    || reinterpret_cast<uintptr_t>(failure_d) % 8 != 0,
+            parameter_invalid,
+            "The failure word is null or not aligned to 8 bytes");
     ZL_ERR_IF_NE(
             launches.size(),
             merged.shardPlacements.size(),
@@ -498,7 +504,8 @@ ZL_Report launchMerged(
                 batch.scratch.bytes == 0
                         ? nullptr
                         : scratch_d.data() + batch.scratchOffset,
-                batch.scratch.bytes);
+                batch.scratch.bytes,
+                failure_d);
     };
     ZL_ERR_IF_ERR(launchWaves(stream, merged.waves, launchMergedBatch));
     ZL_ERR_IF_ERR(stream.copyDeviceToDevice(copies));
@@ -535,11 +542,13 @@ ZL_Report launchDecodes(
         const MergedBatches& merged,
         poly::span<const DecodeLaunch> launches,
         poly::span<std::byte> scratch_d,
+        uint64_t* failure_d,
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return launchMerged(stream, merged, launches, scratch_d, executor);
+        return launchMerged(
+                stream, merged, launches, scratch_d, failure_d, executor);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }
