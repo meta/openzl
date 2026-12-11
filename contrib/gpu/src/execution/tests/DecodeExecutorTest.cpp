@@ -70,6 +70,13 @@ RecordingAnswers& recordingAnswers()
     return answers;
 }
 
+/// A failure word in host memory, for launches of kernels that never set it.
+uint64_t* failureWord()
+{
+    static uint64_t word = 0;
+    return &word;
+}
+
 /// The native streams that the recording device gives its branches.
 std::array<int, 8>& branchMarkers()
 {
@@ -217,6 +224,7 @@ ZL_Report launchRecorded(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t*,
         void* stream)
 {
     return record(
@@ -233,6 +241,7 @@ ZL_Report launchSmall(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t*,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -477,7 +486,12 @@ ZL_Report mergeAndLaunch(
     const AlignedBuffer scratch{ merged.value().scratch.bytes,
                                  merged.value().scratch.alignment };
     return launchDecodes(
-            stream, merged.value(), launches, scratch.span(), executor);
+            stream,
+            merged.value(),
+            launches,
+            scratch.span(),
+            failureWord(),
+            executor);
 }
 
 /// For each device address in @p addresses, the index of the decode in
@@ -609,7 +623,11 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
     device.events.clear();
 
     ZL_Report const result = launchDecodes(
-            device.defaultStream(), merged, launches, scratch.span());
+            device.defaultStream(),
+            merged,
+            launches,
+            scratch.span(),
+            failureWord());
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -781,15 +799,55 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
 
     EXPECT_EQ(
             ZL_errorCode(launchDecodes(
-                    device.defaultStream(), merged, launches, scratch.span())),
+                    device.defaultStream(),
+                    merged,
+                    launches,
+                    scratch.span(),
+                    failureWord())),
             ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(
             ZL_errorCode(launchDecodes(
                     device.defaultStream(),
                     merged,
                     launches,
-                    { nullScratch_d, merged.scratch.bytes })),
+                    { nullScratch_d, merged.scratch.bytes },
+                    failureWord())),
             ZL_ErrorCode_parameter_invalid);
+    EXPECT_TRUE(device.events.empty());
+}
+
+TEST(DecodeExecutorTest, RejectsABadFailureWord)
+{
+    // Kernels set the failure word with a 64-bit atomic. This fails if
+    // launchDecodes launches anything with a null or unaligned word.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+    RecordingDevice device;
+    const DecodeWithBuffers only{
+        frame, valueOf(planDecodeExecution(device, frame.views()))
+    };
+    const PlannedDecode* const decodes[] = { &only.decode };
+    const MergedBatches merged           = valueOf(mergeDecodeShards(decodes));
+    const AlignedBuffer scratch{ merged.scratch.bytes,
+                                 merged.scratch.alignment };
+    const DecodeLaunch launches[] = { only.launch() };
+    uint64_t words[2]             = {};
+    uint64_t* const badWords[]    = {
+        nullptr,
+        reinterpret_cast<uint64_t*>(reinterpret_cast<std::byte*>(words) + 4),
+    };
+    device.events.clear();
+
+    for (uint64_t* const failure_d : badWords) {
+        ZL_Report const result = launchDecodes(
+                device.defaultStream(),
+                merged,
+                launches,
+                scratch.span(),
+                failure_d);
+
+        EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+    }
     EXPECT_TRUE(device.events.empty());
 }
 
