@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include "contrib/gpu/src/planning/codec_decode_registry.hpp"
 
@@ -8,6 +9,7 @@
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
+#include "contrib/gpu/src/codecs/tokenize/plan_tokenize_output.hpp"
 #include "openzl/common/wire_format.h"
 
 namespace openzl::gpu {
@@ -46,6 +48,10 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
     };
+    registry[ZL_StandardTransformID_tokenize_fixed]   = { 8,
+                                                          planTokenizeOutputs };
+    registry[ZL_StandardTransformID_tokenize_numeric] = { 8,
+                                                          planTokenizeOutputs };
     return registry;
 }();
 
