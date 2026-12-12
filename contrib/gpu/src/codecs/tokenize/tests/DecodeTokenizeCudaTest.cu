@@ -345,9 +345,12 @@ void appendCpuEncodedRuns(std::vector<RunData>& runs)
             }
         }
         if constexpr (sizeof(Value) == 4 || sizeof(Value) == 8) {
-            constexpr size_t kCachedEntries = 544 / sizeof(Value);
-            ASSERT_NO_FATAL_FAILURE(append(513, kCachedEntries));
-            ASSERT_NO_FATAL_FAILURE(append(513, kCachedEntries + 1));
+            // A dictionary that fits in the 2 KiB shared prefix and one
+            // that needs a lookup beyond it.
+            constexpr size_t kCachedEntries = (2 * 1024) / sizeof(Value);
+            constexpr size_t kCount         = kCachedEntries + 1;
+            ASSERT_NO_FATAL_FAILURE(append(kCount, kCachedEntries));
+            ASSERT_NO_FATAL_FAILURE(append(kCount, kCount));
         }
         // Require decoder coverage across the batch without prescribing how
         // the encoder represents any individual fixture.
