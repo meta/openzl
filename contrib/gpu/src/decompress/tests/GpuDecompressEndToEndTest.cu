@@ -21,6 +21,7 @@
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/openzl.hpp"
+#include "openzl/zl_version.h"
 
 namespace openzl::gpu {
 namespace {
@@ -185,12 +186,14 @@ TEST(GpuDecompressEndToEndTest, FramesRejectAFrameWithoutACopy)
                               .src_h   = nullptr,
                               .srcSize = 16 };
     const DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
+    uint32_t status                     = 0;
     const CudaStream stream;
 
     const ZL_Report result = ZL_CUDA_decompress(
             dsts_d,
             &capacity,
             nullptr,
+            &status,
             failure_d.get(),
             &frame,
             1,
@@ -307,10 +310,12 @@ TEST(GpuDecompressEndToEndTest, DecodeLeavesTheFailureWordAsTheCallerSetIt)
                 sizeof(before),
                 cudaMemcpyHostToDevice,
                 stream.get()));
+        uint32_t status        = 0;
         const ZL_Report result = ZL_CUDA_decompress(
                 dsts_d,
                 &capacity,
                 nullptr,
+                &status,
                 failure_d.get(),
                 &source,
                 1,
@@ -343,9 +348,17 @@ TEST(GpuDecompressEndToEndTest, OneCallAcceptsTheNullStream)
     const size_t capacity               = input.size();
     const DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
     ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    uint32_t status = 0;
 
     const ZL_Report result = ZL_CUDA_decompress(
-            dsts_d, &capacity, nullptr, failure_d.get(), &source, 1, nullptr);
+            dsts_d,
+            &capacity,
+            nullptr,
+            &status,
+            failure_d.get(),
+            &source,
+            1,
+            nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -381,11 +394,13 @@ ZL_Report decodeHostFrameWithDCtx(
     }
     ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory);
+    uint32_t status = 0;
     return ZL_GPU_DCtx_decompress(
             dctx.get(),
             &dst_d,
             &capacity,
             nullptr,
+            &status,
             failure_d,
             &source,
             1,
@@ -580,8 +595,96 @@ TEST(GpuDecompressEndToEndTest, FramesReportACorruptFrame)
     EXPECT_NE(code, ZL_ErrorCode_no_error);
 }
 
+/// A stored frame of @p input at format version 20, which GPU decoding
+/// rejects.
+std::string legacyFrameOf(const std::string& input)
+{
+    Compressor compressor;
+    return testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(input.data(), input.size()),
+            ZL_CHUNK_VERSION_MIN - 1);
+}
+
+TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
+{
+    // Frame 1 has a format version below 21, and frame 3 loses the end of its
+    // chunk list. The call must reject both, decode the other frames byte for
+    // byte, and never write the buffers of the rejected frames.
+    const MixedFrames mixed = makeMixedFrames();
+    std::string truncated   = storedFrameOf(patternBytes(500, 3));
+    truncated.pop_back();
+    const std::vector<std::string> frames{
+        mixed.frames[0], legacyFrameOf(patternBytes(800, 5)),
+        mixed.frames[1], truncated,
+        mixed.frames[2],
+    };
+    const std::vector<size_t> capacities{
+        mixed.expected[0].size(), 800, mixed.expected[1].size(), 500,
+        mixed.expected[2].size(),
+    };
+    const CudaStream stream;
+    std::vector<ZL_GPU_Frame> sources;
+    std::vector<DevicePtr<std::byte>> dsts;
+    std::vector<void*> dsts_d;
+    for (size_t f = 0; f < frames.size(); ++f) {
+        sources.push_back(
+                { .src_d   = nullptr,
+                  .src_h   = frames[f].data(),
+                  .srcSize = frames[f].size() });
+        dsts.push_back(deviceAlloc<std::byte>(capacities[f]));
+        ZL_CUDA_CHECK(cudaMemsetAsync(
+                dsts.back().get(), 0x5a, capacities[f], stream.get()));
+        dsts_d.push_back(dsts.back().get());
+    }
+    std::vector<size_t> dstSizes(frames.size(), 7);
+    std::vector<uint32_t> statuses(frames.size(), 9);
+    const DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            failure_d.get(), 0, sizeof(uint64_t), stream.get()));
+
+    const ZL_Report result = ZL_CUDA_decompress(
+            dsts_d.data(),
+            capacities.data(),
+            dstSizes.data(),
+            statuses.data(),
+            failure_d.get(),
+            sources.data(),
+            sources.size(),
+            stream.get());
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(
+            statuses,
+            (std::vector<uint32_t>{ 0,
+                                    ZL_ErrorCode_formatVersion_unsupported,
+                                    0,
+                                    ZL_ErrorCode_srcSize_tooSmall,
+                                    0 }));
+    EXPECT_EQ(
+            dstSizes,
+            (std::vector<size_t>{ mixed.expected[0].size(),
+                                  0,
+                                  mixed.expected[1].size(),
+                                  0,
+                                  mixed.expected[2].size() }));
+    EXPECT_EQ(
+            deviceBytes(failure_d.get(), sizeof(uint64_t)),
+            std::string(sizeof(uint64_t), '\0'));
+    EXPECT_EQ(deviceBytes(dsts_d[0], capacities[0]), mixed.expected[0]);
+    EXPECT_EQ(deviceBytes(dsts_d[1], capacities[1]), std::string(800, '\x5a'));
+    EXPECT_EQ(deviceBytes(dsts_d[2], capacities[2]), mixed.expected[1]);
+    EXPECT_EQ(deviceBytes(dsts_d[3], capacities[3]), std::string(500, '\x5a'));
+    EXPECT_EQ(deviceBytes(dsts_d[4], capacities[4]), mixed.expected[2]);
+}
+
 TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
 {
+    // Each call breaks one argument rule of ZL_CUDA_decompress, so it must
+    // fail. This fails if the call accepts no frames, null buffers, or null
+    // capacities.
     const DevicePtr<std::byte> buffer_d = deviceAlloc<std::byte>(16);
     void* const dst_d                   = buffer_d.get();
     const size_t size                   = 16;
@@ -591,15 +694,40 @@ TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
         .srcSize = size,
     };
     const DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
+    uint32_t status                     = 0;
     const CudaStream stream;
 
     const ZL_Report noFrames = ZL_CUDA_decompress(
-            &dst_d, &size, nullptr, failure_d.get(), &frame, 0, stream.get());
+            &dst_d,
+            &size,
+            nullptr,
+            &status,
+            failure_d.get(),
+            &frame,
+            0,
+            stream.get());
     const ZL_Report nullDsts = ZL_CUDA_decompress(
-            nullptr, &size, nullptr, failure_d.get(), &frame, 1, stream.get());
+            nullptr,
+            &size,
+            nullptr,
+            &status,
+            failure_d.get(),
+            &frame,
+            1,
+            stream.get());
+    const ZL_Report nullCapacities = ZL_CUDA_decompress(
+            &dst_d,
+            nullptr,
+            nullptr,
+            &status,
+            failure_d.get(),
+            &frame,
+            1,
+            stream.get());
 
     EXPECT_EQ(ZL_errorCode(noFrames), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(nullDsts), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(ZL_errorCode(nullCapacities), ZL_ErrorCode_parameter_invalid);
 }
 
 TEST(GpuDecompressEndToEndTest, DecodesSeveralHostFramesInOneCall)
