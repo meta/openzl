@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/src/device/device.hpp"
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -29,13 +30,26 @@ ZL_Report Stream::launchBatch(
         const BatchChoices& choices,
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
-        size_t scratchBytes) const
+        size_t scratchBytes,
+        uint64_t* failure_d) const
 {
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            failure_d == nullptr
+                    || reinterpret_cast<uintptr_t>(failure_d) % 8 != 0,
+            parameter_invalid,
+            "The failure word is null or not aligned to 8 bytes");
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
     return device().doLaunchBatch(
-            kernel, choices, descriptors_h, scratch_d, scratchBytes, native_);
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure_d,
+            native_);
 }
 
 ZL_Report Stream::allocate(size_t size, size_t alignment, void*& ptr_d) const
@@ -150,10 +164,17 @@ ZL_Report Device::doLaunchBatch(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        uint64_t* failure_d,
         void* native)
 {
     return launchBatchWith(
-            kernel, choices, descriptors_h, scratch_d, scratchBytes, native);
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure_d,
+            native);
 }
 
 } // namespace openzl::gpu

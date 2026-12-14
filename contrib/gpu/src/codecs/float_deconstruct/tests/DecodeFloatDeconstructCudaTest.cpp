@@ -122,6 +122,27 @@ struct DeviceBf16Run {
     }
 };
 
+/// A failure word in device memory that holds 0 before any later work starts.
+DevicePtr<uint64_t> clearedFailureWord()
+{
+    DevicePtr<uint64_t> failure_d = deviceAlloc<uint64_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+    return failure_d;
+}
+
+/// The value of the failure word at @p failure_d, after the device is idle.
+uint64_t failureWordOf(const DevicePtr<uint64_t>& failure_d)
+{
+    uint64_t failure = 0;
+    ZL_CUDA_CHECK(cudaMemcpy(
+            &failure,
+            failure_d.get(),
+            sizeof(failure),
+            cudaMemcpyDeviceToHost));
+    return failure;
+}
+
 const DecodeKernel& kernelNamed(const std::string& name)
 {
     for (const DecodeKernel& kernel : floatDeconstructCudaKernels()) {
@@ -141,9 +162,11 @@ ZL_Report decodeBatch(
         poly::span<const BoundCodecRun> runs)
 {
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
-    ZL_Report const result =
-            testkit::launchRuns(device->defaultStream(), kernel, runs);
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
+    ZL_Report const result               = testkit::launchRuns(
+            device->defaultStream(), kernel, runs, failure_d.get());
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
+    EXPECT_EQ(failureWordOf(failure_d), 0u);
     return result;
 }
 
@@ -251,15 +274,17 @@ TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
     const DecodeKernel& kernel = kernelNamed("float_deconstruct.bf16.cuda");
     const RunBatch batch{ { 1000 }, { 0 }, 0 };
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
-    ZL_Report const result =
-            testkit::launchRuns(device->defaultStream(), kernel, batch.runs);
+    ZL_Report const result = testkit::launchRuns(
+            device->defaultStream(), kernel, batch.runs, failure_d.get());
 
     EXPECT_FALSE(ZL_isError(result));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     batch.expectDecoded();
+    EXPECT_EQ(failureWordOf(failure_d), 0u);
 }
 
 TEST(DecodeFloatDeconstructCudaTest, RejectsAnOddDestinationBeforeLaunching)

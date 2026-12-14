@@ -221,12 +221,22 @@ struct DecodeKernel {
      * memory.
      *
      * Must not allocate device memory; store temporary data in @p scratch_d.
+     *
+     * @p failure_d is the failure word of the call (see
+     * @c ZL_GPU_DCtx_decompress), in device memory and aligned to 8 bytes. If
+     * the decode finds bad data in a run, it sets the word to
+     * `(uint64_t(code) << 32) | frameIndex` with one atomic compare-and-swap
+     * from 0, so the first failure stays. @c code is a @c ZL_ErrorCode other
+     * than 0, and @c frameIndex is the index of the run's frame in the call.
+     * The decode does nothing else with the word: it does not clear the word,
+     * wait for it, or stop early when the word is set.
      */
     ZL_Report (*launch)(
             const BatchChoices& choices,
             poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
+            uint64_t* failure_d,
             void* stream);
 };
 

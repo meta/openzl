@@ -37,7 +37,8 @@ class DeallocateOnExit {
 ZL_Report launchRuns(
         const Stream& stream,
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs)
+        poly::span<const BoundCodecRun> runs,
+        uint64_t* failure_d)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<CodecRunInfo> info;
@@ -92,7 +93,7 @@ ZL_Report launchRuns(
     ZL_ERR_IF_ERR(stream.allocate(scratchBytes, choices.alignment, scratch_d));
     const DeallocateOnExit freeScratch{ stream, scratch_d };
     return stream.launchBatch(
-            kernel, choices, descriptors_h, scratch_d, scratchBytes);
+            kernel, choices, descriptors_h, scratch_d, scratchBytes, failure_d);
 }
 
 } // namespace openzl::gpu::testkit

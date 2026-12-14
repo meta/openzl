@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -297,6 +298,8 @@ ZL_Report parseFrames(
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, or
  * is empty.
+ * @param failure_d The failure word of the call, as @c ZL_GPU_DCtx_decompress
+ * describes it.
  * @param frames Every copy of every frame must stay valid and unchanged until
  * the enqueued work has completed on @p stream, also after an error.
  * @param executor Prepares and plans the planning tasks at the same time when
@@ -304,8 +307,10 @@ ZL_Report parseFrames(
  * the error of the first task that fails.
  * @returns The decompressed size of every frame together on success, or an
  * error. An empty batch, or @p dsts_d or a non-empty @p dstSizes of another
- * length than the number of frames, returns @c parameter_invalid. A frame with
- * more than one output, or with an output that is not serial, returns
+ * length than the number of frames, returns @c parameter_invalid. So do a
+ * null @p failure_d, a @p failure_d that is not aligned to 8 bytes, and more
+ * than @c UINT32_MAX frames, before any work is enqueued. A frame with more
+ * than one output, or with an output that is not serial, returns
  * @c temporaryLibraryLimitation.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
@@ -313,6 +318,7 @@ ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
+        uint64_t* failure_d,
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
@@ -367,11 +373,13 @@ class DCtx {
      * @param dsts_d The output buffer of each frame.
      * @param dstSizes Receives the decompressed size of each frame, or is
      * empty.
+     * @param failure_d The failure word of the call.
      * @throws std::bad_alloc or openzl::Exception if an allocation fails.
      */
     ZL_Report decompress(
             poly::span<const poly::span<std::byte>> dsts_d,
             poly::span<size_t> dstSizes,
+            uint64_t* failure_d,
             poly::span<const ZL_GPU_Frame> frames,
             void* stream);
 

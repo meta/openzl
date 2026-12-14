@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_common_types.h" // ZL_OpaquePtr
@@ -225,18 +226,46 @@ typedef struct {
  * It decodes only frames with one serial output. Any other frame returns
  * `temporaryLibraryLimitation`.
  *
+ * A kernel that finds bad data in a frame reports it in @p failure_d. The
+ * kernels can run after this function returns, so the return value does not
+ * include these failures.
+ *
  * @note Only frame format version 21 and newer is supported.
  *
  * @param dstSizes Receives the decompressed size of each frame on success, or
  * NULL.
+ * @param failure_d The failure word of the call: one `uint64_t` in device
+ * memory of the context's device, aligned to 8 bytes. A kernel that finds bad
+ * data in frame i sets the word to `((uint64_t)code << 32) | i`, where `code`
+ * is a `ZL_ErrorCode` other than 0, such as `ZL_ErrorCode_corruption`. A
+ * kernel sets the word only if the word holds 0, so the first failure stays.
+ * The decoder never reads, clears, or waits for the word, and a set word does
+ * not stop the kernels that follow. The caller must do these steps:
+ * - Set the word to 0 on @p stream before this call. If @p stream is being
+ *   captured into a graph, set the word to 0 inside the graph, or before each
+ *   launch of the graph.
+ * - Keep the word valid until the work of this call on @p stream completes,
+ *   also after an error.
+ * - Read the word only after that work completes. A reader on another stream
+ *   must first wait for an event that is recorded on @p stream after this
+ *   call.
+ * - Fail the read if the word is not 0. Then the content of every output
+ *   buffer of the call is unspecified.
+ * A word of 0 does not prove that the frames are intact. The decoder does not
+ * verify checksums on the GPU, and the kernels find only some corruption.
+ * Several calls can share one word, for example one word for each query. Then
+ * the frame index in the word is an index into @p frames of the first call
+ * that failed.
  * @param stream Native stream of the device's runtime, such as a
  * `cudaStream_t`, or NULL for the runtime's default stream.
  * @returns The decompressed size of every frame together, or the first error.
  * It returns `parameter_invalid` if the context has no device, if
- * @p numFrames is 0, if @p dsts_d, @p dstCapacities, or @p frames is NULL, if
- * a frame has no copy, or if @p stream belongs to another device. If the
- * provider cannot give the memory, the result is `allocation`. For the
- * exception of the per-call provider, see
+ * @p numFrames is 0 or more than `UINT32_MAX`, if @p dsts_d, @p dstCapacities,
+ * @p failure_d, or @p frames is NULL, if @p failure_d is not aligned to 8
+ * bytes, if a frame has no copy, or if @p stream belongs to another device.
+ * The checks of @p failure_d and @p numFrames come before the call enqueues
+ * any work. If the provider cannot give the memory, the result is
+ * `allocation`. For the exception of the per-call provider, see
  * `ZL_GPU_MemoryProvider_createPerCall`.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
@@ -244,6 +273,7 @@ ZL_Report ZL_GPU_DCtx_decompress(
         void* const* dsts_d,
         const size_t* dstCapacities,
         size_t* dstSizes,
+        uint64_t* failure_d,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
         void* stream);

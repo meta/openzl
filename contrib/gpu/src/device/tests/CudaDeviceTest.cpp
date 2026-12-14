@@ -118,6 +118,7 @@ ZL_Report failWithoutCudaCall(
         poly::span<const std::byte>,
         void*,
         size_t,
+        uint64_t*,
         void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -133,6 +134,7 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     const DecodeKernel failing{ .name   = "failing",
                                 .launch = failWithoutCudaCall };
     const std::byte descriptor{};
+    uint64_t failure                     = 0;
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
@@ -142,7 +144,8 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
             BatchChoices{},
             poly::span<const std::byte>{ &descriptor, 1 },
             nullptr,
-            0);
+            0,
+            &failure);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
