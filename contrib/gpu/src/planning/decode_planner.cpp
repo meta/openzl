@@ -145,9 +145,10 @@ class ChunkPlanner {
         ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
 
         size_t end;
+        // Core limits the streams of a chunk far below SIZE_MAX.
         ZL_ERR_IF(
                 ZL_overflowAddST(plan_.streams.size(), numStreams_, &end),
-                integerOverflow);
+                logicError);
         chunkBase_ = plan_.streams.size();
         plan_.streams.resize(end);
         return ZL_returnSuccess();
@@ -164,7 +165,8 @@ class ChunkPlanner {
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
 
-        ZL_ERR_IF_GE(streamSlot, numStreams_, corruption);
+        // Every caller checks the slot against the chunk first.
+        ZL_ERR_IF_GE(streamSlot, numStreams_, logicError);
         plan_.streams.at(streamIndexOf(streamSlot)) = stream;
         return ZL_returnSuccess();
     }
@@ -216,10 +218,11 @@ class ChunkPlanner {
                 stream.storageClass = StorageClass::Destination;
                 continue;
             }
+            // planChunk records every stream before this check.
             ZL_ERR_IF(
                     stream.storageClass != StorageClass::Stored
                             && stream.storageClass != StorageClass::StreamRef,
-                    corruption);
+                    logicError);
         }
         return ZL_returnSuccess();
     }
@@ -233,7 +236,8 @@ class ChunkPlanner {
     ZL_Report recordStreamIfNeeded(ZL_IDType streamSlot)
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
-        ZL_ERR_IF_GE(streamSlot, numStreams_, corruption);
+        // Every caller checks the slot against the chunk first.
+        ZL_ERR_IF_GE(streamSlot, numStreams_, logicError);
         // If the stream is already recorded, there is nothing to do.
         if (plan_.streams.at(streamIndexOf(streamSlot)).storageClass
             != StorageClass::Unreached) {
@@ -315,13 +319,14 @@ class ChunkPlanner {
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(&dctx_);
 
-        // Step 1: Validate the node index.
-        ZL_ERR_IF_GE(nodeIndex, VECTOR_SIZE(header.nodes), corruption);
+        // Step 1: Check the node index, which planChunk takes from the node
+        // vector.
+        ZL_ERR_IF_GE(nodeIndex, VECTOR_SIZE(header.nodes), logicError);
 
         // Step 2: Find the codec planner for the node's transform.
         const DFH_NodeInfo* const nodes = VECTOR_DATA(header.nodes);
         if (nodes == nullptr) {
-            ZL_ERR(corruption);
+            ZL_ERR(logicError);
         }
         const DFH_NodeInfo& node = *(nodes + nodeIndex);
         if (node.dictIdx != ZL_DICT_INDEX_NONE) {
@@ -383,11 +388,13 @@ class ChunkPlanner {
         const size_t numInputs = node.numInputStreams;
         ZL_ERR_IF_GT(inputBase, numStreams_, corruption);
         ZL_ERR_IF_GT(numInputs, numStreams_ - inputBase, corruption);
-        // Core rejects a graph in which a codec run reads a final output.
+        // Core rejects a graph in which a codec run reads a final output, with
+        // graph_invalid. The GPU decoder calls the frame corrupt, because
+        // graph_invalid also means a transform that core cannot find.
         ZL_ERR_IF_GT(
                 inputBase + numInputs,
                 numStreams_ - numOutputs_,
-                graph_invalid,
+                corruption,
                 "Graph inconsistency: Output stream depends on another output "
                 "stream");
         return ZL_returnValue(inputBase + numInputs);
@@ -468,9 +475,10 @@ class ChunkPlanner {
             return ZL_returnSuccess();
         }
         // Each distance is an output slot offset from inputEnd.
+        // Core's parser stores a distance for each regenerated stream.
         const uint32_t* const regenDistances = node.regenDistances;
         if (regenDistances == nullptr) {
-            ZL_ERR(corruption);
+            ZL_ERR(logicError);
         }
         for (const uint32_t regenDistance :
              poly::span<const uint32_t>{ regenDistances, node.nbRegens }) {
@@ -573,22 +581,23 @@ class ChunkPlanner {
             size_t aliasOffset = 0;
 
             // Check that an alias fits in its input, then record the backing
-            // stream and byte offset.
+            // stream and byte offset. Only a codec planner sets an alias,
+            // after it checks its inputs, so a failure here is a bug.
             if (output.alias.has_value()) {
                 const StreamInputAlias local = *output.alias;
-                ZL_ERR_IF_GE(local.inputIndex, inputs.count, corruption);
+                ZL_ERR_IF_GE(local.inputIndex, inputs.count, logicError);
                 const size_t inputCapacity =
                         planningInputs_.at(local.inputIndex)
                                 .availableStorage.dataBytes;
-                ZL_ERR_IF_GT(local.offsetBytes, inputCapacity, corruption);
+                ZL_ERR_IF_GT(local.offsetBytes, inputCapacity, logicError);
                 size_t aliasEnd;
                 ZL_ERR_IF(
                         ZL_overflowAddST(
                                 local.offsetBytes,
                                 output.storageSize.dataBytes,
                                 &aliasEnd),
-                        integerOverflow);
-                ZL_ERR_IF_GT(aliasEnd, inputCapacity, corruption);
+                        logicError);
+                ZL_ERR_IF_GT(aliasEnd, inputCapacity, logicError);
                 aliasStream =
                         plan_.streamIndices.at(inputs.begin + local.inputIndex);
                 aliasOffset = local.offsetBytes;
@@ -740,12 +749,6 @@ ZL_Report checkFinalOutputsAgainstFrame(
         const size_t eltWidth =
                 plan.streams.at(plan.finalOutputOf(first, outputIndex))
                         .shape.eltWidth;
-        // Core accepts only these widths for numeric streams.
-        ZL_ERR_IF(
-                expectedType == ZL_Type_numeric && eltWidth != 1
-                        && eltWidth != 2 && eltWidth != 4 && eltWidth != 8,
-                streamParameter_invalid,
-                "Numeric must be width 1, 2, 4, or 8");
         size_t totalSize = 0;
         for (size_t chunkIndex = first; chunkIndex < first + frame.chunks.count;
              ++chunkIndex) {
@@ -761,6 +764,14 @@ ZL_Report checkFinalOutputsAgainstFrame(
                     expectedType,
                     corruption,
                     "Final stream type mismatch");
+            // Core checks the type of a final stream before its width, and
+            // accepts only these widths for numeric streams.
+            ZL_ERR_IF(
+                    chunkIndex == first && expectedType == ZL_Type_numeric
+                            && eltWidth != 1 && eltWidth != 2 && eltWidth != 4
+                            && eltWidth != 8,
+                    streamParameter_invalid,
+                    "Numeric must be width 1, 2, 4, or 8");
             ZL_ERR_IF_NE(
                     output.shape.eltWidth,
                     eltWidth,

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -21,6 +22,7 @@
 #include "openzl/common/opaque.h"
 #include "openzl/common/operation_context.h"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/shared/overflow.h"
@@ -64,8 +66,75 @@ FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
 }
 
 /**
+ * The codes of a broken frame: the CPU decoder rejects the frame too, with the
+ * same buffer. Core's parser of the frame header, the chunk list, and the
+ * decode graph returns them for bytes that no valid frame holds, and so do
+ * the checks of the GPU planners that repeat a check of core's decoders, such
+ * as equal element counts or stream sizes that fit their frame. Every other
+ * code means that only the GPU path cannot decode the frame, so the CPU must
+ * decode it. When in doubt, a code does not belong here: a frame that the
+ * CPU can decode must never be reported as broken. @c graph_invalid is not
+ * here: core also returns it for a custom transform that the GPU decoder's
+ * core contexts do not register, and a CPU decoder with that transform
+ * decodes the frame. Parsing and preparation report any other
+ * @c graph_invalid as @c corruption (see graphInvalidError()), and give a code
+ * of this list to the other rejections of core's parsers that no decoder
+ * setting can change (see coreFrameHeaderError() and coreChunkHeaderError()).
+ * So the code alone gives the kind of a frame.
+ */
+constexpr uint32_t kBrokenFrameCodes[] = {
+    ZL_ErrorCode_srcSize_tooSmall,         ZL_ErrorCode_srcSize_tooLarge,
+    ZL_ErrorCode_header_unknown,           ZL_ErrorCode_corruption,
+    ZL_ErrorCode_nodeRegen_countIncorrect, ZL_ErrorCode_internalBuffer_tooSmall,
+};
+
+/**
+ * The status of a frame that planning rejects with @p report. GPU planning
+ * itself never returns @c GENERIC. Core's decoding helpers return it only for
+ * bytes that no valid frame holds, such as a varint that runs past its end,
+ * a bit width above 32, or an output count of 0, and the CPU decoder runs the
+ * same helpers on the same bytes. So such a frame is corrupt.
+ */
+uint32_t frameStatusOf(ZL_Report report)
+{
+    const ZL_ErrorCode code = ZL_errorCode(report);
+    return code == ZL_ErrorCode_GENERIC ? ZL_ErrorCode_corruption : code;
+}
+
+} // namespace
+
+bool isBrokenFrameCode(uint32_t code)
+{
+    // A hand-built status can be any value, so it is not converted to the
+    // enum.
+    return std::find(
+                   std::begin(kBrokenFrameCodes),
+                   std::end(kBrokenFrameCodes),
+                   code)
+            != std::end(kBrokenFrameCodes);
+}
+
+namespace {
+
+/**
+ * The failure word value of the first broken frame that planning rejected,
+ * in frame order, or 0 if there is none. The value has the layout of
+ * @c ZL_GPU_DecodeStatus::failure_d. An empty @p frameStatuses_h means that
+ * every frame planned.
+ */
+uint64_t planningFailureOf(poly::span<const uint32_t> frameStatuses_h)
+{
+    for (size_t f = 0; f < frameStatuses_h.size(); ++f) {
+        if (isBrokenFrameCode(frameStatuses_h[f])) {
+            return (uint64_t{ frameStatuses_h[f] } << 32) | f;
+        }
+    }
+    return 0;
+}
+
+/**
  * Writes to the caller's host array, if there is one, the code of each frame
- * that planning rejected, and 0 for each planned frame. An empty
+ * that the CPU must decode, and 0 for every other frame. An empty
  * @p frameStatuses_h means that every frame planned.
  */
 void writeCpuFallback(
@@ -78,8 +147,8 @@ void writeCpuFallback(
         return;
     }
     for (size_t f = 0; f < numFrames; ++f) {
-        status.cpuFallback_h[f] =
-                frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        const uint32_t code = frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        status.cpuFallback_h[f] = isBrokenFrameCode(code) ? 0 : code;
     }
 }
 
@@ -150,8 +219,12 @@ class FrameReader {
     /**
      * Reads the bytes at @p offset of frame @p frameIdx into @p dst_h.
      *
-     * @returns Success, or @c corruption if no single host range of the frame
-     * holds the bytes.
+     * @returns Success, @c corruption if the frame ends before the bytes, or
+     * @c parameter_invalid if the bytes are inside the frame but no single
+     * host range of the frame holds them. A corrupt frame can name bytes past
+     * its end. Bytes inside the frame that no host range holds are a mistake
+     * of the caller that built the batch, and the CPU can still decode the
+     * frame.
      */
     ZL_Report read(poly::span<std::byte> dst_h, size_t frameIdx, size_t offset)
             const
@@ -162,10 +235,18 @@ class FrameReader {
         }
         const poly::span<const std::byte> src_h =
                 find(frameIdx, offset, dst_h.size());
-        ZL_ERR_IF(
-                src_h.empty(),
-                corruption,
-                "No host range of the frame holds bytes that planning reads");
+        if (src_h.empty()) {
+            const size_t frameSize = frameIdx < frames_.frames.size()
+                    ? frames_.frames[frameIdx].frameSize
+                    : 0;
+            ZL_ERR_IF(
+                    offset > frameSize || dst_h.size() > frameSize - offset,
+                    corruption,
+                    "The frame ends before bytes that planning reads");
+            ZL_ERR(parameter_invalid,
+                   "No host range of the frame holds bytes that planning "
+                   "reads");
+        }
         std::memcpy(dst_h.data(), src_h.data(), dst_h.size());
         return ZL_returnSuccess();
     }
@@ -173,6 +254,66 @@ class FrameReader {
    private:
     const ParsedFrames& frames_;
 };
+
+/**
+ * The error for @p report, the result of core's parser of a frame header.
+ * Core's CPU decoder runs the same parser, and no decoder setting changes its
+ * limits: they depend only on the format version (`limits.c`). So a frame
+ * that the parser rejects is broken, and its code must be on the broken list:
+ * - `temporaryLibraryLimitation` (an output of unknown size) and
+ *   `outputs_tooNumerous` (more outputs than the format version allows) become
+ *   `corruption`.
+ * - `formatVersion_unsupported` (a magic number of no version that core
+ *   supports) becomes `header_unknown`. The GPU decoder's own minimum version
+ *   is a different check, which leaves the frame to the CPU.
+ * Other results pass through.
+ */
+ZL_Report coreFrameHeaderError(ZL_Report report)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (!ZL_isError(report)) {
+        return report;
+    }
+    const ZL_ErrorCode code = ZL_errorCode(report);
+    ZL_ERR_IF(
+            code == ZL_ErrorCode_temporaryLibraryLimitation
+                    || code == ZL_ErrorCode_outputs_tooNumerous,
+            corruption,
+            "Core's frame-header parser rejects the frame: %s",
+            ZL_ErrorCode_toString(code));
+    ZL_ERR_IF_EQ(
+            code,
+            ZL_ErrorCode_formatVersion_unsupported,
+            header_unknown,
+            "The magic number names no format version that core supports");
+    return report;
+}
+
+/**
+ * The error for a chunk header that core's parser rejects with @p code, if the
+ * code is @c temporaryLibraryLimitation (more nodes or streams than the format
+ * version allows), @c formatVersion_unsupported (a standard transform or a
+ * stream count that the frame's format version does not allow), or
+ * @c invalidTransform (a standard transform ID that this build of core does
+ * not have). These rules depend only on the frame's bytes and the build of
+ * core, and the CPU decoder parses every chunk header with the same parser,
+ * so the frame is broken (@c corruption). @returns success for every other
+ * code.
+ */
+ZL_Report coreChunkHeaderError(ZL_ErrorCode code)
+{
+    // No context is in scope: the caller keeps the error of core's parser.
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            code == ZL_ErrorCode_temporaryLibraryLimitation
+                    || code == ZL_ErrorCode_formatVersion_unsupported
+                    || code == ZL_ErrorCode_invalidTransform,
+            corruption,
+            "Core's chunk-header parser rejects a limit of the format "
+            "version or of this build of core: %s",
+            ZL_ErrorCode_toString(code));
+    return ZL_returnSuccess();
+}
 
 /**
  * Checks that a rejected frame has no header, no host ranges, and the code of
@@ -313,7 +454,8 @@ Result<StagedHeaders> readHeaders(
 }
 
 Result<std::vector<FrameInfoPtr>> readFrameInfos(
-        const StagedHeaders& stagedHeaders)
+        const StagedHeaders& stagedHeaders,
+        bool headersDecoded)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<FrameInfoPtr> frameInfos;
@@ -329,7 +471,16 @@ Result<std::vector<FrameInfoPtr>> readFrameInfos(
             ZL_FrameInfo_create(frameHeader_h.data(), frameHeader_h.size()),
             ZL_FrameInfo_free,
         };
-        ZL_ERR_IF_NULL(frameInfo.get(), corruption);
+        // Core returns null both for a failed allocation and for a header that
+        // it rejects. A header that parseFrames decoded is not rejected, and
+        // for another header ZL_getHeaderSize gives the rejection's code.
+        if (frameInfo == nullptr) {
+            if (!headersDecoded) {
+                ZL_ERR_IF_ERR(coreFrameHeaderError(ZL_getHeaderSize(
+                        frameHeader_h.data(), frameHeader_h.size())));
+            }
+            ZL_ERR(allocation);
+        }
         frameInfos.push_back(std::move(frameInfo));
     }
     return frameInfos;
@@ -386,6 +537,28 @@ ZL_Report readPlanningBytes(
 }
 
 /**
+ * The error for core's @c graph_invalid from the chunk that @p dctx last
+ * prepared. Core returns that code for a custom transform that @p dctx does
+ * not register, and also for a malformed graph of standard transforms. Only
+ * the first can decode on a CPU that registers the transform, so the error is
+ * @c temporaryLibraryLimitation if the graph names a custom transform, and
+ * @c corruption otherwise. A graph with a custom transform that is also
+ * malformed goes to the CPU as well, which rejects it.
+ */
+ZL_Report graphInvalidError(ZL_DCtx* dctx)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(dctx);
+    const DFH_Struct* const header = DCtx_getFrameHeader(dctx);
+    for (size_t i = 0; i < VECTOR_SIZE(header->nodes); ++i) {
+        ZL_ERR_IF(
+                VECTOR_AT(header->nodes, i).trpid.trt == trt_custom,
+                temporaryLibraryLimitation,
+                "The GPU decoder has no custom transforms");
+    }
+    ZL_ERR(corruption, "The decode graph of this chunk is malformed");
+}
+
+/**
  * Prepares @p prepared, whose context comes from the pool, for planning. It
  * reads @p frameInfo and writes only @p prepared, so the chunks of a batch can
  * be prepared at the same time.
@@ -409,13 +582,20 @@ ZL_Report prepareChunk(
             chunk_h.empty(),
             parameter_invalid,
             "Planning needs each chunk in one host range");
-    prepared.chunkStart = chunk_h.data();
-    ZL_ERR_IF_ERR(DCTX_prepareFrameChunkFromHeader(
+    prepared.chunkStart        = chunk_h.data();
+    const ZL_Report fromHeader = DCTX_prepareFrameChunkFromHeader(
             dctx,
             chunkHeader_h.data(),
             chunkHeader_h.size(),
             prepared.chunkStart,
-            chunk.chunkSize));
+            chunk.chunkSize);
+    if (ZL_isError(fromHeader)) {
+        if (ZL_errorCode(fromHeader) == ZL_ErrorCode_graph_invalid) {
+            ZL_ERR_IF_ERR(graphInvalidError(dctx));
+        }
+        ZL_ERR_IF_ERR(coreChunkHeaderError(ZL_errorCode(fromHeader)));
+        ZL_ERR_IF_ERR(fromHeader);
+    }
 
     const DFH_Struct* const frameHeader = DCtx_getFrameHeader(dctx);
     ZL_ERR_IF_NULL(frameHeader, logicError);
@@ -454,7 +634,7 @@ ZL_Report prepareTask(
         return stagedHeaders.report();
     }
     Result<std::vector<FrameInfoPtr>> const frameInfos =
-            readFrameInfos(stagedHeaders.value());
+            readFrameInfos(stagedHeaders.value(), frames.headersDecoded);
     if (frameInfos.isError()) {
         return frameInfos.report();
     }
@@ -826,7 +1006,7 @@ void rejectFrames(
          ++f) {
         uint32_t& status = frameStatuses_h[f];
         if (status == 0) {
-            status = static_cast<uint32_t>(ZL_errorCode(report));
+            status = frameStatusOf(report);
         }
     }
 }
@@ -1257,9 +1437,10 @@ ZL_Report launchDecompress(
                 : poly::span<std::byte>{ block_d + offset, size };
     };
     ZL_ERR_IF_ERR(stream.initializeDecodeStatuses(
-            failure.frameStatuses_d,
+            failure,
             plan.frameStatuses_h,
-            frames.frames.size()));
+            frames.frames.size(),
+            planningFailureOf(plan.frameStatuses_h)));
     std::vector<const std::byte*> frames_d;
     ZL_ERR_IF_ERR(placeFramesOnDevice(
             stream,
@@ -1333,9 +1514,10 @@ ZL_Report decompressChunks(
     if (plan.value().decodes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
         launched = stream.initializeDecodeStatuses(
-                failure.frameStatuses_d,
+                failure,
                 plan.value().frameStatuses_h,
-                numFrames);
+                numFrames,
+                planningFailureOf(plan.value().frameStatuses_h));
     } else {
         launched = launchDecompress(
                 stream,
@@ -1394,11 +1576,16 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
             break;
         }
 
-        ZL_TRY_LET_CONST(
-                DCTX_FrameChunkInfo,
-                chunkInfo,
+        const ZL_RESULT_OF(DCTX_FrameChunkInfo) prepared =
                 DCTX_prepareFrameChunk(
-                        dctx.get(), src_h.data(), src_h.size(), chunkOffset));
+                        dctx.get(), src_h.data(), src_h.size(), chunkOffset);
+        if (ZL_RES_isError(prepared)) {
+            if (ZL_RES_code(prepared) == ZL_ErrorCode_graph_invalid) {
+                ZL_ERR_IF_ERR(graphInvalidError(dctx.get()));
+            }
+            ZL_ERR_IF_ERR(coreChunkHeaderError(ZL_RES_code(prepared)));
+        }
+        ZL_TRY_LET_CONST(DCTX_FrameChunkInfo, chunkInfo, prepared);
         ZL_ERR_IF_EQ(chunkInfo.chunkSize, 0, corruption);
         ZL_ERR_IF_GT(
                 chunkInfo.chunkSize,
@@ -1451,6 +1638,31 @@ Result<std::vector<std::byte>> copyFramesToHost(
 }
 
 /**
+ * The error of a frame without chunks. The compressor writes at least one
+ * chunk, even for an empty input, but core decodes such a frame into typed
+ * buffers when every output that its header declares is empty. The GPU
+ * decoder plans no frame without chunks, so such a frame needs the CPU (@c
+ * temporaryLibraryLimitation). Core rejects a frame that declares a nonempty
+ * output, so such a frame is corrupt (@c corruption). Core's header parser
+ * already rejects an output without a size (see coreFrameHeaderError()).
+ */
+ZL_Report frameWithoutChunksError(const ZL_FrameInfo* frameInfo)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_TRY_LET_CONST(size_t, numOutputs, ZL_FrameInfo_getNumOutputs(frameInfo));
+    for (size_t i = 0; i < numOutputs; ++i) {
+        const ZL_Report size =
+                ZL_FrameInfo_getDecompressedSize(frameInfo, (int)i);
+        ZL_ERR_IF(
+                !ZL_isError(size) && ZL_validResult(size) != 0,
+                corruption,
+                "A frame without chunks declares a nonempty output");
+    }
+    ZL_ERR(temporaryLibraryLimitation,
+           "The GPU decoder plans no frame without chunks");
+}
+
+/**
  * Parses one frame from its host bytes @p src_h with @p dctx into @p frame
  * and @p chunks, with its device copy @p src_d, which can be null. The chunks
  * name the frame as frame @p frameIdx.
@@ -1467,13 +1679,15 @@ ZL_Report parseFrame(
     ZL_TRY_LET_CONST(
             size_t,
             frameHeaderSize,
-            ZL_getHeaderSize(src_h.data(), src_h.size()));
+            coreFrameHeaderError(ZL_getHeaderSize(src_h.data(), src_h.size())));
 
     FrameInfoPtr const frameInfo{
         ZL_FrameInfo_create(src_h.data(), src_h.size()),
         ZL_FrameInfo_free,
     };
-    ZL_ERR_IF_NULL(frameInfo.get(), corruption);
+    // ZL_getHeaderSize decodes the whole frame header, checksum included, so
+    // a null result here is a failed allocation and not a corrupt header.
+    ZL_ERR_IF_NULL(frameInfo.get(), allocation);
     ZL_TRY_LET_CONST(
             size_t,
             formatVersion,
@@ -1484,8 +1698,9 @@ ZL_Report parseFrame(
     Result<std::vector<GPUChunk>> parsed = parseChunkDirectory(
             dctx, frameInfo.get(), src_h, frameHeaderSize, frameIdx);
     ZL_ERR_IF_ERR(parsed.report());
-    // The compressor writes at least one chunk, even for an empty input.
-    ZL_ERR_IF(parsed.value().empty(), corruption, "Frame has no chunks");
+    if (parsed.value().empty()) {
+        ZL_ERR_IF_ERR(frameWithoutChunksError(frameInfo.get()));
+    }
 
     frame  = { .frameHeaderSize = frameHeaderSize,
                .frameSize       = src_h.size(),
@@ -1562,6 +1777,7 @@ ZL_Report parseFrames(
         dctxs.push_back(pool.take());
     }
     const size_t firstIdx = parsed.frames.size();
+    parsed.headersDecoded = firstIdx == 0 || parsed.headersDecoded;
     std::vector<ParsedFrame> newFrames(frames.size());
     std::vector<std::vector<GPUChunk>> newChunks(frames.size());
     std::vector<ZL_Report> reports(frames.size(), ZL_returnSuccess());
@@ -1598,7 +1814,7 @@ ZL_Report parseFrames(
             .frameSize       = frames[f].srcSize,
             .src_d           = static_cast<const std::byte*>(frames[f].src_d),
             .ranges_h        = {},
-            .status          = static_cast<uint32_t>(ZL_errorCode(reports[f])),
+            .status          = frameStatusOf(reports[f]),
         };
         newChunks[f].clear();
     }
@@ -1845,7 +2061,11 @@ extern "C" ZL_Report ZL_GPU_DCtx_decompress(
                 stream);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "GPU decompression allocation failed");
+    } catch (const openzl::Exception&) {
+        // The C++ layers throw openzl::Exception only for a failed allocation,
+        // such as a context that core cannot create.
+        ZL_ERR(allocation, "GPU decompression could not create a context");
     } catch (...) {
-        ZL_ERR(GENERIC, "GPU decompression failed with an exception");
+        ZL_ERR(logicError, "GPU decompression failed with an exception");
     }
 }

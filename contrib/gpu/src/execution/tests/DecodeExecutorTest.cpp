@@ -385,8 +385,9 @@ class RecordingDevice final : public Device {
     }
 
     ZL_Report doInitializeDecodeStatuses(
-            uint32_t*,
+            const FailureOutputs&,
             poly::span<const uint32_t>,
+            uint64_t,
             void*,
             size_t) override
     {

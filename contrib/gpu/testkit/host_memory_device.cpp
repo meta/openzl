@@ -19,14 +19,26 @@ class HostMemoryDevice final : public Device {
 
    protected:
     ZL_Report doInitializeDecodeStatuses(
-            uint32_t* frameStatuses_d,
+            const FailureOutputs& failure,
             poly::span<const uint32_t> frameStatuses_h,
+            uint64_t planningFailure,
             void*,
             size_t numFrames) override
     {
         for (size_t f = 0; f < numFrames; ++f) {
-            frameStatuses_d[f] =
+            failure.frameStatuses_d[f] =
                     frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        }
+        if (planningFailure != 0) {
+            // Only the first failure stays, as with the kernels' CAS.
+            uint64_t expected = 0;
+            __atomic_compare_exchange_n(
+                    failure.word_d,
+                    &expected,
+                    planningFailure,
+                    false,
+                    __ATOMIC_RELAXED,
+                    __ATOMIC_RELAXED);
         }
         return ZL_returnSuccess();
     }

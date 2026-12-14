@@ -95,15 +95,27 @@ class CountingDevice final : public gpu::Device {
 
    protected:
     ZL_Report doInitializeDecodeStatuses(
-            uint32_t* frameStatuses_d,
+            const gpu::FailureOutputs& failure,
             poly::span<const uint32_t> frameStatuses_h,
+            uint64_t planningFailure,
             void*,
             size_t numFrames) override
     {
         ++statusInitializations;
         for (size_t f = 0; f < numFrames; ++f) {
-            frameStatuses_d[f] =
+            failure.frameStatuses_d[f] =
                     frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        }
+        if (planningFailure != 0) {
+            // Only the first failure stays, as with the kernels' CAS.
+            uint64_t expected = 0;
+            __atomic_compare_exchange_n(
+                    failure.word_d,
+                    &expected,
+                    planningFailure,
+                    false,
+                    __ATOMIC_RELAXED,
+                    __ATOMIC_RELAXED);
         }
         return ZL_returnSuccess();
     }
@@ -348,6 +360,45 @@ poly::span<const std::byte> bytes(const std::string& frame)
         reinterpret_cast<const std::byte*>(frame.data()),
         frame.size(),
     };
+}
+
+/// What one call on the host device says about one host frame. Each status
+/// starts as a value that the call never writes, so a test sees an entry that
+/// the call leaves unwritten.
+struct OneFrameOutcome {
+    ZL_Report result     = ZL_returnSuccess();
+    uint64_t failure     = 0;
+    uint32_t frameStatus = UINT32_MAX;
+    uint32_t cpuFallback = UINT32_MAX;
+};
+
+/// Decodes the host frame @p frame into @p dst_d with one call.
+OneFrameOutcome decodeOneFrame(
+        const std::string& frame,
+        poly::span<std::byte> dst_d)
+{
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    OneFrameOutcome outcome;
+    gpu::DCtx dctx;
+    dctx.refDevice(hostDevice());
+    outcome.result = dctx.decompress(
+            { &dst_d, 1 },
+            {},
+            ZL_GPU_DecodeStatus{ .failure_d       = &outcome.failure,
+                                 .frameStatuses_d = &outcome.frameStatus,
+                                 .cpuFallback_h   = &outcome.cpuFallback },
+            { &source, 1 },
+            nullptr);
+    return outcome;
+}
+
+/// Decodes the host frame @p frame into a buffer of @p capacity bytes.
+OneFrameOutcome decodeOneFrame(const std::string& frame, size_t capacity)
+{
+    std::string output(capacity, 'z');
+    return decodeOneFrame(
+            frame,
+            { reinterpret_cast<std::byte*>(output.data()), output.size() });
 }
 
 TEST(GPUDecompressTest, ViewOfGivesThePlannerEveryFieldOfTheChunk)
@@ -620,8 +671,10 @@ TEST(GPUDecompressTest, PrepareChunksRejectsOverlappingHostRanges)
 TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
 {
     // The frame's only host range leaves out the first byte of the frame
-    // header. This fails if planning reads outside the frame's host ranges
-    // instead of reporting corruption.
+    // header. The byte is inside the frame, so the batch is wrong and the CPU
+    // can still decode the frame. This fails if planning reads outside the
+    // frame's host ranges, or reports the frame as broken instead of failing
+    // the call.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     const poly::span<const std::byte> frame_h = bytes(frame);
     gpu::ParsedFrames parsed;
@@ -636,7 +689,7 @@ TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
             gpu::prepareChunksForPlanning(parsed, pool);
 
     ASSERT_TRUE(prepared.isError());
-    EXPECT_EQ(ZL_errorCode(prepared.report()), ZL_ErrorCode_corruption);
+    EXPECT_EQ(ZL_errorCode(prepared.report()), ZL_ErrorCode_parameter_invalid);
 }
 
 TEST(GPUDecompressTest, PlansFrameOnHostDevice)
@@ -794,8 +847,9 @@ TEST(GPUDecompressTest, DecompressChunksKeepsAnyStatusOfARejectedFrame)
 {
     // A hand-built batch can give a rejected frame any status that is not the
     // code of a call error, also a value outside the range of ZL_ErrorCode.
-    // This fails if the call rejects the batch for such a status, if it does
-    // not give the caller the status unchanged, or if it sets the word.
+    // Such a status is not a broken code, so the frame needs the CPU. This
+    // fails if the call rejects the batch for such a status, if it does not
+    // give the caller the status unchanged, or if it sets the word.
     const std::string frame = makeStoredFrame(patternOf(100, 3));
     gpu::ParsedFrames batch;
     for (const uint32_t status : { 128u, UINT32_MAX }) {
@@ -894,10 +948,12 @@ TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
 
 TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
 {
-    // Even an all-rejected batch publishes the statuses, in both arrays. The
-    // device moves bytes, so a copy into an output or over the word shows.
-    // This fails if the call skips the statuses when it has nothing to decode,
-    // or copies to an output or the word.
+    // Even an all-rejected batch publishes the statuses. The first frame is
+    // broken, so it stays off the host array, and the legacy frame needs the
+    // CPU. The device moves bytes, so a copy into an output or over the word
+    // shows. This fails if the call skips the statuses when it has nothing to
+    // decode, sends the broken frame to the CPU, or copies to an output or the
+    // word.
     const std::string corrupt(64, '\0');
     const std::string legacy     = makeLegacyFrame();
     const ZL_GPU_Frame sources[] = {
@@ -932,7 +988,7 @@ TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
             || statuses[0] == ZL_ErrorCode_srcSize_tooSmall)
             << statuses[0];
     EXPECT_EQ(statuses[1], ZL_ErrorCode_formatVersion_unsupported);
-    EXPECT_EQ(hostStatuses[0], statuses[0]);
+    EXPECT_EQ(hostStatuses[0], 0u);
     EXPECT_EQ(hostStatuses[1], ZL_ErrorCode_formatVersion_unsupported);
     EXPECT_EQ(device.statusInitializations, 1u);
     EXPECT_EQ(sizes[0], 0u);
@@ -948,8 +1004,9 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
     // A rejected frame does not fail the call. The call must decode the other
     // frames, name the rejected frames in the device array, give them size 0,
     // and never touch their buffers. The legacy frame, with a format version
-    // below 21, and the truncated frame, which loses the end of its chunk
-    // list, go to the CPU: the host array names both, and the word stays 0.
+    // below 21, needs the CPU. The truncated frame, which loses the end of its
+    // chunk list, is broken: the word reports it, and the host array does not
+    // name it.
     const std::string first  = patternOf(3000, 3);
     const std::string second = patternOf(2000, 5);
     std::string truncated    = makeStoredFrame(patternOf(500, 7));
@@ -999,11 +1056,10 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
                                     0 }));
     EXPECT_EQ(
             cpuFallback,
-            (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
-                                    0,
-                                    ZL_ErrorCode_srcSize_tooSmall,
-                                    0 }));
-    EXPECT_EQ(failure, 0u);
+            (std::vector<uint32_t>{
+                    ZL_ErrorCode_formatVersion_unsupported, 0, 0, 0 }));
+    EXPECT_EQ(ZL_GPU_failureCode(failure), ZL_ErrorCode_srcSize_tooSmall);
+    EXPECT_EQ(ZL_GPU_failureFrameIndex(failure), 2u);
     EXPECT_EQ(
             sizes, (std::vector<size_t>{ 0, first.size(), 0, second.size() }));
     EXPECT_EQ(
@@ -2073,6 +2129,421 @@ ZL_Report launchNothing(
         void*)
 {
     return ZL_returnSuccess();
+}
+
+TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
+{
+    // A frame that planning calls broken never goes to the CPU, so the CPU
+    // must reject it too, with the same buffer. Each fixture is a stored or a
+    // bf16 frame, whole, cut at many lengths, with bytes after its end, or
+    // with one byte changed at many places. The CPU decoder skips the
+    // checksums, so a changed payload byte decodes there, and only its parser
+    // can reject a frame.
+    // A frame whose header core's parser rejects is broken, because the CPU
+    // decoder runs the same parser. A format version below 21 that core
+    // supports is a limit of the GPU decoder, so formatVersion_unsupported
+    // still sends a frame to the CPU. This fails if planning calls a frame
+    // broken that core's CPU decoder decodes, sends a frame to the CPU whose
+    // header core rejects, or if the changed frames stop reaching a broken
+    // code. The CPU context registers no custom
+    // transform, so this test cannot see a frame that only a CPU decoder with a
+    // custom transform decodes.
+    const std::string stored = makeStoredFrame(patternOf(300, 3));
+    const std::string bf16   = makeBf16DeconstructFrame(patternOf(200, 5));
+    std::vector<std::pair<std::string, size_t>> fixtures;
+    for (const std::string& frame : { stored, bf16 }) {
+        const size_t capacity = frame == stored ? 300 : 200;
+        fixtures.emplace_back(frame, capacity);
+        for (size_t size = 0; size < frame.size(); size += 3) {
+            fixtures.emplace_back(frame.substr(0, size), capacity);
+        }
+        fixtures.emplace_back(frame + '\0', capacity);
+        fixtures.emplace_back(frame + '\x7f', capacity);
+        fixtures.emplace_back(frame + frame, capacity);
+        // Every byte of the headers, which planning parses, changes in four
+        // ways, and every second byte after them in two.
+        for (size_t at = 0; at < frame.size(); ++at) {
+            const bool header = at < 96;
+            if (!header && at % 2 != 0) {
+                continue;
+            }
+            for (const unsigned char mask : { 0x01, 0x80, 0xff, 0x00 }) {
+                if (!header && (mask == 0xff || mask == 0x00)) {
+                    continue;
+                }
+                std::string changed = frame;
+                changed[at]         = mask == 0x00
+                                ? '\0'
+                                : static_cast<char>(changed[at] ^ mask);
+                fixtures.emplace_back(std::move(changed), capacity);
+            }
+        }
+    }
+    CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    ASSERT_NE(cpu, nullptr);
+    // Core resets the parameters after each decompression unless they are
+    // sticky.
+    ASSERT_FALSE(ZL_isError(
+            ZL_DCtx_setParameter(cpu.get(), ZL_DParam_stickyParameters, 1)));
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+            cpu.get(),
+            ZL_DParam_checkCompressedChecksum,
+            ZL_TernaryParam_disable)));
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+            cpu.get(),
+            ZL_DParam_checkContentChecksum,
+            ZL_TernaryParam_disable)));
+    std::set<uint32_t> brokenCodes;
+
+    for (size_t i = 0; i < fixtures.size(); ++i) {
+        const auto& [frame, capacity] = fixtures[i];
+        const ZL_GPU_Frame source     = gpu::testkit::hostFrame(bytes(frame));
+        std::string output(capacity, 'z');
+        const poly::span<std::byte> dst_d{
+            reinterpret_cast<std::byte*>(output.data()), output.size()
+        };
+        uint64_t failure     = 0;
+        uint32_t frameStatus = 0;
+        uint32_t cpuFallback = 0;
+        ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                    .frameStatuses_d = &frameStatus,
+                                    .cpuFallback_h   = &cpuFallback };
+
+        ZL_Report const result = dctx.decompress(
+                { &dst_d, 1 }, {}, status, { &source, 1 }, nullptr);
+
+        ASSERT_FALSE(ZL_isError(result))
+                << "fixture " << i << ": "
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+        const ZL_Report header = ZL_getHeaderSize(frame.data(), frame.size());
+        EXPECT_FALSE(ZL_isError(header) && cpuFallback != 0)
+                << "fixture " << i << " goes to the CPU, but core's header "
+                << "parser rejects it with "
+                << ZL_ErrorCode_toString(ZL_errorCode(header));
+        if (ZL_validResult(result) == 1 || cpuFallback != 0) {
+            continue;
+        }
+        brokenCodes.insert(frameStatus);
+        EXPECT_NE(frameStatus, 0u) << "fixture " << i;
+        EXPECT_EQ(ZL_GPU_failureCode(failure), frameStatus) << "fixture " << i;
+        std::string cpuOutput(capacity, '\0');
+        EXPECT_TRUE(ZL_isError(ZL_DCtx_decompress(
+                cpu.get(),
+                cpuOutput.data(),
+                cpuOutput.size(),
+                frame.data(),
+                frame.size())))
+                << "fixture " << i << " is broken with "
+                << ZL_ErrorCode_toString(static_cast<ZL_ErrorCode>(frameStatus))
+                << ", but the CPU decodes it";
+    }
+    for (const uint32_t code : { ZL_ErrorCode_srcSize_tooSmall,
+                                 ZL_ErrorCode_srcSize_tooLarge,
+                                 ZL_ErrorCode_header_unknown,
+                                 ZL_ErrorCode_corruption,
+                                 ZL_ErrorCode_nodeRegen_countIncorrect,
+                                 ZL_ErrorCode_internalBuffer_tooSmall }) {
+        EXPECT_EQ(brokenCodes.count(code), 1u)
+                << "no changed frame gets "
+                << ZL_ErrorCode_toString(static_cast<ZL_ErrorCode>(code));
+    }
+}
+
+/// A custom codec that copies its input, for a frame that only a decoder
+/// with the custom transform decodes.
+ZL_Report copyEncoder(ZL_Encoder* eictx, const ZL_Input* in) noexcept
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(eictx);
+    const size_t n       = ZL_Input_numElts(in);
+    ZL_Output* const out = ZL_Encoder_createTypedStream(eictx, 0, n, 1);
+    ZL_ERR_IF_NULL(out, allocation);
+    std::memcpy(ZL_Output_ptr(out), ZL_Input_ptr(in), n);
+    ZL_ERR_IF_ERR(ZL_Output_commit(out, n));
+    return ZL_returnSuccess();
+}
+
+ZL_Report copyDecoder(ZL_Decoder* dictx, const ZL_Input* src[]) noexcept
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(dictx);
+    const size_t n       = ZL_Input_numElts(src[0]);
+    ZL_Output* const out = ZL_Decoder_create1OutStream(dictx, n, 1);
+    ZL_ERR_IF_NULL(out, allocation);
+    std::memcpy(ZL_Output_ptr(out), ZL_Input_ptr(src[0]), n);
+    ZL_ERR_IF_ERR(ZL_Output_commit(out, n));
+    return ZL_returnSuccess();
+}
+
+/// @p input compressed to a stored frame, without the frame's one chunk, and
+/// with a header comment, because core needs at least 9 bytes of frame.
+std::string frameWithoutChunksOf(const std::string& input)
+{
+    Compressor compressor;
+    compressor.selectStartingGraph(graphs::Store{}());
+    CCtx cctx;
+    cctx.refCompressor(compressor);
+    cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    cctx.setParameter(CParam::CompressedChecksum, ZL_TernaryParam_disable);
+    cctx.setParameter(CParam::ContentChecksum, ZL_TernaryParam_disable);
+    EXPECT_FALSE(ZL_isError(ZL_CCtx_addHeaderComment(cctx.get(), "pad", 3)));
+    const std::vector<std::string> wholes = { cctx.compressOne(
+            Input::refSerial(input.data(), input.size())) };
+    gpu::ParsedFrames parsed;
+    EXPECT_FALSE(ZL_isError(
+            gpu::parseFrames(hostStream(), hostFramesOf(wholes), parsed)));
+    EXPECT_EQ(parsed.chunks.size(), 1u);
+    const gpu::GPUChunk& chunk = parsed.chunks.at(0);
+    return wholes[0].substr(0, chunk.chunkOffset)
+            + wholes[0].substr(chunk.chunkOffset + chunk.chunkSize);
+}
+
+TEST(GPUDecompressTest, PlanningSortsAFrameWithoutChunksByItsDeclaredOutputs)
+{
+    // The compressor never writes a frame without chunks. Core decodes such a
+    // frame into a typed buffer if each declared output is empty, and else
+    // rejects it as corrupt. The GPU decoder plans no such frame: the empty
+    // frame needs the CPU, and the other frame is broken.
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    for (const std::string& input : { std::string(), patternOf(300, 3) }) {
+        const std::string frame = frameWithoutChunksOf(input);
+        const std::unique_ptr<ZL_TypedBuffer, decltype(&ZL_TypedBuffer_free)>
+                typed{ ZL_TypedBuffer_create(), ZL_TypedBuffer_free };
+        const ZL_Report onCpu = ZL_DCtx_decompressTBuffer(
+                cpu.get(), typed.get(), frame.data(), frame.size());
+
+        const OneFrameOutcome outcome =
+                decodeOneFrame(frame, input.size() + 16);
+
+        ASSERT_FALSE(ZL_isError(outcome.result));
+        EXPECT_EQ(ZL_validResult(outcome.result), 0u);
+        if (input.empty()) {
+            ASSERT_FALSE(ZL_isError(onCpu));
+            EXPECT_EQ(
+                    outcome.frameStatus,
+                    ZL_ErrorCode_temporaryLibraryLimitation);
+            EXPECT_EQ(
+                    outcome.cpuFallback,
+                    ZL_ErrorCode_temporaryLibraryLimitation);
+            EXPECT_EQ(outcome.failure, 0u);
+        } else {
+            ASSERT_EQ(ZL_errorCode(onCpu), ZL_ErrorCode_corruption);
+            EXPECT_EQ(outcome.frameStatus, ZL_ErrorCode_corruption);
+            EXPECT_EQ(outcome.cpuFallback, 0u);
+            EXPECT_EQ(
+                    ZL_GPU_failureCode(outcome.failure),
+                    ZL_ErrorCode_corruption);
+        }
+    }
+}
+
+TEST(GPUDecompressTest, PlanningCallsAnInvalidStandardGraphBroken)
+{
+    // Byte 12 of this bf16 frame belongs to its decode graph. With its top
+    // bit flipped, a node reads more streams than the chunk has, and core's
+    // parser rejects the graph with graph_invalid. The graph names no custom
+    // transform, so no CPU decoder decodes the frame: it is broken.
+    std::string frame = makeBf16DeconstructFrame(patternOf(200, 5));
+    frame[12] ^= '\x80';
+    std::string cpuOutput(200, '\0');
+    ASSERT_EQ(
+            ZL_errorCode(ZL_decompress(
+                    cpuOutput.data(),
+                    cpuOutput.size(),
+                    frame.data(),
+                    frame.size())),
+            ZL_ErrorCode_graph_invalid);
+
+    const OneFrameOutcome outcome = decodeOneFrame(frame, 200);
+
+    ASSERT_FALSE(ZL_isError(outcome.result));
+    EXPECT_EQ(outcome.frameStatus, ZL_ErrorCode_corruption);
+    EXPECT_EQ(outcome.cpuFallback, 0u);
+    EXPECT_EQ(ZL_GPU_failureCode(outcome.failure), ZL_ErrorCode_corruption);
+}
+
+TEST(GPUDecompressTest, PlanningCallsAFrameBrokenIfCoresHeaderParserRejectsIt)
+{
+    // Core's frame-header parser rejects an output of unknown size with
+    // temporaryLibraryLimitation, more outputs than the format version allows
+    // with outputs_tooNumerous, and a magic number of no version that core
+    // supports with formatVersion_unsupported. No decoder setting changes
+    // these limits, and the CPU decoder runs the same parser, so each frame is
+    // broken, with a code of the broken list. This fails if planning sends
+    // such a frame to the CPU, or keeps a code that also means "needs the
+    // CPU".
+    const std::string input = patternOf(300, 3);
+    const std::string frame = makeStoredFrame(input);
+    struct Case {
+        ZL_ErrorCode coreCode;
+        ZL_ErrorCode status;
+    };
+    for (const Case c :
+         { Case{ ZL_ErrorCode_temporaryLibraryLimitation,
+                 ZL_ErrorCode_corruption },
+           Case{ ZL_ErrorCode_outputs_tooNumerous, ZL_ErrorCode_corruption },
+           Case{ ZL_ErrorCode_formatVersion_unsupported,
+                 ZL_ErrorCode_header_unknown } }) {
+        // A copy of the frame with one header byte changed so that core's
+        // parser rejects it with the code of the case.
+        std::string changed;
+        for (size_t at = 0; at < 16 && changed.empty(); ++at) {
+            for (int mask = 1; mask < 256 && changed.empty(); ++mask) {
+                std::string copy = frame;
+                copy[at]         = static_cast<char>(copy[at] ^ mask);
+                const ZL_Report header =
+                        ZL_getHeaderSize(copy.data(), copy.size());
+                if (ZL_isError(header) && ZL_errorCode(header) == c.coreCode) {
+                    changed = std::move(copy);
+                }
+            }
+        }
+        ASSERT_FALSE(changed.empty()) << ZL_ErrorCode_toString(c.coreCode);
+        std::string cpuOutput(input.size(), '\0');
+        ASSERT_TRUE(ZL_isError(ZL_decompress(
+                cpuOutput.data(),
+                cpuOutput.size(),
+                changed.data(),
+                changed.size())));
+
+        const OneFrameOutcome outcome = decodeOneFrame(changed, input.size());
+
+        ASSERT_FALSE(ZL_isError(outcome.result));
+        EXPECT_EQ(outcome.frameStatus, (uint32_t)c.status)
+                << ZL_ErrorCode_toString(c.coreCode);
+        EXPECT_EQ(outcome.cpuFallback, 0u) << ZL_ErrorCode_toString(c.coreCode);
+        EXPECT_EQ(ZL_GPU_failureCode(outcome.failure), (uint32_t)c.status)
+                << ZL_ErrorCode_toString(c.coreCode);
+    }
+}
+
+TEST(GPUDecompressTest, PlanningCallsAFrameBrokenIfCoresChunkParserRejectsIt)
+{
+    // Core's chunk parser rejects a second chunk that declares more nodes
+    // than the format version allows with temporaryLibraryLimitation, and a
+    // chunk-header byte that names a transform or a count that the format
+    // version does not allow with formatVersion_unsupported. These limits
+    // depend only on the format version, and the CPU decoder parses every
+    // chunk header with the same parser, so both frames are broken, with
+    // corruption. This fails if planning sends either frame to the CPU, or
+    // keeps a code that also means "needs the CPU".
+    const std::string input = patternOf(200, 5);
+    Compressor compressor;
+    compressor.selectStartingGraph(graphs::Store{}());
+    CCtx cctx;
+    cctx.refCompressor(compressor);
+    cctx.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    cctx.setParameter(CParam::CompressedChecksum, ZL_TernaryParam_disable);
+    cctx.setParameter(CParam::ContentChecksum, ZL_TernaryParam_disable);
+    const std::vector<std::string> wholes = { cctx.compressOne(
+            Input::refSerial(input.data(), input.size())) };
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::parseFrames(hostStream(), hostFramesOf(wholes), parsed)));
+    ASSERT_EQ(parsed.chunks.size(), 1u);
+    const size_t chunkEnd =
+            parsed.chunks[0].chunkOffset + parsed.chunks[0].chunkSize;
+    // The node count is a varint of 32767, more nodes than core takes.
+    const std::string tooManyNodes = wholes[0].substr(0, chunkEnd)
+            + "\xFF\xFF\x01" + wholes[0].substr(chunkEnd);
+    const auto cpuCode = [&](const std::string& frame) {
+        std::string cpuOutput(input.size(), '\0');
+        return ZL_errorCode(ZL_decompress(
+                cpuOutput.data(),
+                cpuOutput.size(),
+                frame.data(),
+                frame.size()));
+    };
+    // The chunk header of the bf16 frame names its transforms.
+    const std::string bf16 = makeBf16DeconstructFrame(input);
+    gpu::ParsedFrames parsedBf16;
+    ASSERT_FALSE(ZL_isError(
+            gpu::parseFrames(
+                    hostStream(), hostFramesOf({ bf16 }), parsedBf16)));
+    const gpu::GPUChunk& chunk = parsedBf16.chunks.at(0);
+    std::string unsupported;
+    for (size_t at = chunk.chunkOffset;
+         at < chunk.chunkOffset + chunk.chunkHeaderSize && unsupported.empty();
+         ++at) {
+        for (int mask = 1; mask < 256 && unsupported.empty(); ++mask) {
+            std::string copy = bf16;
+            copy[at]         = static_cast<char>(copy[at] ^ mask);
+            if (cpuCode(copy) == ZL_ErrorCode_formatVersion_unsupported) {
+                unsupported = std::move(copy);
+            }
+        }
+    }
+    ASSERT_EQ(cpuCode(tooManyNodes), ZL_ErrorCode_temporaryLibraryLimitation);
+    ASSERT_FALSE(unsupported.empty());
+
+    const std::string* const frames[] = { &tooManyNodes, &unsupported };
+    for (const std::string* frame : frames) {
+        const OneFrameOutcome outcome = decodeOneFrame(*frame, input.size());
+
+        ASSERT_FALSE(ZL_isError(outcome.result))
+                << ZL_ErrorCode_toString(ZL_errorCode(outcome.result));
+        EXPECT_EQ(ZL_validResult(outcome.result), 0u);
+        EXPECT_EQ(outcome.frameStatus, (uint32_t)ZL_ErrorCode_corruption);
+        EXPECT_EQ(outcome.cpuFallback, 0u);
+        EXPECT_EQ(
+                ZL_GPU_failureCode(outcome.failure),
+                (uint32_t)ZL_ErrorCode_corruption);
+    }
+}
+
+TEST(GPUDecompressTest, PlanningSendsACustomTransformFrameToTheCpu)
+{
+    // The GPU decoder's core contexts register no custom transform, so core
+    // cannot resolve the graph of this frame, but a CPU decoder that
+    // registers the transform decodes it. So the frame needs the CPU: it gets
+    // a CPU fallback entry, and the word stays clear.
+    static const ZL_Type outTypes[] = { ZL_Type_serial };
+    const ZL_TypedGraphDesc graphDesc{ .CTid           = 0x4242,
+                                       .inStreamType   = ZL_Type_serial,
+                                       .outStreamTypes = outTypes,
+                                       .nbOutStreams   = 1 };
+    Compressor compressor;
+    ZL_TypedEncoderDesc encoder{};
+    encoder.gd          = graphDesc;
+    encoder.transform_f = copyEncoder;
+    encoder.name        = "test_copy";
+    const ZL_NodeID node =
+            ZL_Compressor_registerTypedEncoder(compressor.get(), &encoder);
+    ASSERT_NE(node.nid, ZL_NODE_ILLEGAL.nid);
+    const ZL_GraphID graph = ZL_Compressor_registerStaticGraph_fromNode1o(
+            compressor.get(), node, ZL_GRAPH_STORE);
+    const std::string values = patternOf(3000, 3);
+    const std::string frame  = gpu::testkit::makeFrameWithGraph(
+            compressor, graph, Input::refSerial(values.data(), values.size()));
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    ZL_TypedDecoderDesc decoder{};
+    decoder.gd          = graphDesc;
+    decoder.transform_f = copyDecoder;
+    decoder.name        = "test_copy";
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_registerTypedDecoder(cpu.get(), &decoder)));
+    std::string cpuOutput(values.size(), '\0');
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_decompress(
+            cpu.get(),
+            cpuOutput.data(),
+            cpuOutput.size(),
+            frame.data(),
+            frame.size())));
+    ASSERT_EQ(cpuOutput, values);
+
+    const OneFrameOutcome outcome = decodeOneFrame(frame, values.size());
+
+    ASSERT_FALSE(ZL_isError(outcome.result));
+    EXPECT_EQ(ZL_validResult(outcome.result), 0u);
+    EXPECT_EQ(outcome.failure, 0u);
+    EXPECT_EQ(outcome.cpuFallback, ZL_ErrorCode_temporaryLibraryLimitation);
+    EXPECT_EQ(outcome.frameStatus, ZL_ErrorCode_temporaryLibraryLimitation);
 }
 
 /// Fails as a launch fails after the call takes its block.

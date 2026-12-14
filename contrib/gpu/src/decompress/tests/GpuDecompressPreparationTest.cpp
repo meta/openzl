@@ -10,6 +10,7 @@
 
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
@@ -179,8 +180,9 @@ TEST(GPUDecompressPreparationTest, RejectsNullHostRange)
 
 TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
 {
-    // This fails if a frame-header descriptor that is too short to parse
-    // throws instead of returning corruption.
+    // A frame-header descriptor that is too short to parse is a broken frame,
+    // with core's code for a header that ends early. This fails if it throws
+    // or returns a code that is not broken.
     const std::string frame = makeTwoChunkFrame();
     gpu::ParsedFrames frames;
     frames.frames.push_back(
@@ -192,6 +194,49 @@ TEST(GPUDecompressPreparationTest, RejectsTruncatedFrameHeader)
     gpu::DCtxPool pool;
     const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
             gpu::prepareChunksForPlanning(frames, pool);
+
+    ASSERT_TRUE(result.isError());
+    EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_srcSize_tooSmall);
+}
+
+TEST(GPUDecompressPreparationTest, CallsAnInvalidStandardGraphCorrupt)
+{
+    // Byte 12 of this bf16 frame belongs to the decode graph of its chunk.
+    // With its top bit flipped, a node reads more streams than the chunk has,
+    // and core's chunk preparation rejects the graph as invalid. The graph
+    // names no custom transform, so no CPU decoder decodes the frame. Parsing
+    // reads the frame before the change, so only preparation sees it. This
+    // fails if preparation reports the frame with a code that sends it to the
+    // CPU.
+    std::string values(400, '\0');
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<char>(i * 5);
+    }
+    Compressor compressor;
+    const GraphID bf16 = compressor.buildStaticGraph(
+            nodes::BFloat16Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    std::string frame_h = gpu::testkit::makeFrameWithGraph(
+            compressor,
+            nodes::ConvertSerialToNumLE16{}(compressor, bf16),
+            Input::refSerial(values.data(), values.size()));
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(
+                    defaultCudaStream(), bytes(frame_h), parsed)));
+    frame_h[12] ^= '\x80';
+    std::string cpuOutput(values.size(), '\0');
+    ASSERT_EQ(
+            ZL_errorCode(ZL_decompress(
+                    cpuOutput.data(),
+                    cpuOutput.size(),
+                    frame_h.data(),
+                    frame_h.size())),
+            ZL_ErrorCode_graph_invalid);
+
+    gpu::DCtxPool pool;
+    const gpu::Result<std::vector<gpu::PreparedGPUChunk>> result =
+            gpu::prepareChunksForPlanning(parsed, pool);
 
     ASSERT_TRUE(result.isError());
     EXPECT_EQ(ZL_errorCode(result.report()), ZL_ErrorCode_corruption);

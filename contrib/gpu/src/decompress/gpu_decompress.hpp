@@ -88,6 +88,11 @@ struct ParsedFrames {
     /// Host copies that parsing made, which @c ParsedFrame::ranges_h point
     /// into.
     std::vector<std::vector<std::byte>> owned_h;
+    /// Whether @c parseFrames decoded the header of every frame. Core gives no
+    /// code when it fails to decode a header. Planning then returns
+    /// @c allocation for a decoded header, and else the code of
+    /// @c ZL_getHeaderSize, or @c allocation if that call succeeds.
+    bool headersDecoded = false;
 };
 
 /** One chunk prepared for GPU decode planning. */
@@ -211,6 +216,14 @@ struct PlanningTask {
 inline constexpr size_t kChunksPerPlanningTask = 64;
 
 /**
+ * Whether a frame status of @p code says that the frame is broken: the CPU
+ * decoder rejects the frame too, with the same buffer. Every other nonzero
+ * code says that the CPU must decode the frame. The code alone gives the kind
+ * of a frame, also for a rejection by core's parsers.
+ */
+bool isBrokenFrameCode(uint32_t code);
+
+/**
  * Splits @p frames into planning tasks, in frame order. A task takes whole
  * frames while it holds at most @c kChunksPerPlanningTask chunks, so a frame
  * with more chunks is a task of its own. The tasks do not depend on the
@@ -237,8 +250,9 @@ Result<std::vector<PlanningTask>> planningTasksOf(const ParsedFrames& frames);
  * order, or the error of the first task that fails. @c parameter_invalid if a
  * frame has no host range, if a host range has no address or is out of order or
  * outside its frame, if a header or chunk is outside its frame, if no single
- * host range holds a chunk, or if chunks are not in increasing frame index
- * order. @c corruption if no host range holds bytes that planning reads.
+ * host range holds a chunk or other bytes inside the frame that planning
+ * reads, or if chunks are not in increasing frame index order. @c corruption
+ * if a frame ends before bytes that planning reads.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(

@@ -96,9 +96,10 @@ ZL_Report Stream::copyHostToDevice(
 }
 
 ZL_Report Stream::initializeDecodeStatuses(
-        uint32_t* frameStatuses_d,
+        const FailureOutputs& failure,
         poly::span<const uint32_t> frameStatuses_h,
-        size_t numFrames) const
+        size_t numFrames,
+        uint64_t planningFailure) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     if (numFrames == 0) {
@@ -110,12 +111,11 @@ ZL_Report Stream::initializeDecodeStatuses(
         ZL_ERR_IF_NE(frameStatuses_h.size(), numFrames, parameter_invalid);
     }
     ZL_ERR_IF(
-            frameStatuses_d == nullptr
-                    || reinterpret_cast<uintptr_t>(frameStatuses_d) % 4 != 0,
+            !hasValidFailureOutputs(failure),
             parameter_invalid,
-            "The frame status array is null or not aligned to 4 bytes");
+            "Invalid failure outputs for status initialization");
     return device().doInitializeDecodeStatuses(
-            frameStatuses_d, frameStatuses_h, native_, numFrames);
+            failure, frameStatuses_h, planningFailure, native_, numFrames);
 }
 
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const

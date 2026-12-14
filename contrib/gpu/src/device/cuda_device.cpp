@@ -517,17 +517,20 @@ class CudaDevice final : public Device {
     }
 
     ZL_Report doInitializeDecodeStatuses(
-            uint32_t* frameStatuses_d,
+            const FailureOutputs& failure,
             poly::span<const uint32_t> frameStatuses_h,
+            uint64_t planningFailure,
             void* native,
             size_t numFrames) override
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
         const cudaError_t pending = cudaPeekAtLastError();
         const cudaError_t result  = initializeCudaDecodeStatuses(
-                frameStatuses_d,
+                failure.frameStatuses_d,
                 frameStatuses_h.empty() ? nullptr : frameStatuses_h.data(),
                 numFrames,
+                failure.word_d,
+                planningFailure,
                 static_cast<cudaStream_t>(native));
         if (result != cudaSuccess) {
             if (cudaPeekAtLastError() != pending) {
