@@ -28,27 +28,6 @@ export const FIRST_DIRECTION: Record<SortKey, SortDirection> = {
   decompressMBps: 'desc',
 };
 
-/** Named ends of a trained frontier, which is ordered best ratio first. */
-export type FrontierTag = 'max ratio' | 'balanced' | 'max speed';
-
-/**
- * A single measurement needs no rank to read, and a frontier of two has no
- * middle. Three or more take all three names, the middle by rank rather than
- * by any property of the numbers, which matches how the frontier is ordered.
- */
-export function frontierTag(index: number, total: number): FrontierTag | null {
-  if (total < 2) {
-    return null;
-  }
-  if (index === 1) {
-    return 'max ratio';
-  }
-  if (index === total) {
-    return 'max speed';
-  }
-  return total >= 3 && index === Math.ceil(total / 2) ? 'balanced' : null;
-}
-
 /**
  * What one measurement ran at, for the `LEVEL / PROFILE` column: the profile
  * for OpenZL, marked when it was trained, and the level otherwise. Every row

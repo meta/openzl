@@ -98,6 +98,8 @@ const playgroundConfig = defineConfig({
           muted: {value: {base: '#64748b', _osDark: '#93979f'}},
           faint: {value: {base: '#667385', _osDark: '#94a3b8'}},
           accent: {value: {base: '#2563eb', _osDark: '#60a5fa'}},
+          // Text on `pg.accentBg`, darker than `pg.accent` for small labels.
+          accentFg: {value: {base: '#1d4ed8', _osDark: '#93c5fd'}},
           success: {value: {base: '#059669', _osDark: '#34d399'}},
           // `pg.success` as 13px text reaches only 3.77:1 on white, so the
           // done line takes the darker green the design already specifies.
@@ -134,17 +136,6 @@ const playgroundConfig = defineConfig({
           barTrack: {value: {base: '#f1f5f9', _osDark: '#3a3f4b'}},
           barCompress: {value: {base: '#2563eb', _osDark: '#60a5fa'}},
           barDecompress: {value: {base: '#8b5cf6', _osDark: '#a78bfa'}},
-
-          // Frontier tags. `tagRatioFg` is darker than Figma's #16a34a for the
-          // same reason `pg.muted` is: that value reaches only 3.00:1 on the
-          // wash behind it, and the tag is 11px. Dark foregrounds are lifted
-          // off Figma's too, which were picked against a light background.
-          tagRatioBg: {value: {base: '#dcfce7', _osDark: '#14432a'}},
-          tagRatioFg: {value: {base: '#15803d', _osDark: '#6ee7a8'}},
-          tagBalancedBg: {value: {base: '#fff7ed', _osDark: '#43290f'}},
-          tagBalancedFg: {value: {base: '#c2410c', _osDark: '#fdba74'}},
-          tagSpeedBg: {value: {base: '#eff6ff', _osDark: '#1e3a5f'}},
-          tagSpeedFg: {value: {base: '#1d4ed8', _osDark: '#93c5fd'}},
         },
       },
     },

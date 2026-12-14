@@ -5,7 +5,6 @@ import {
   barFraction,
   formatBytes,
   formatRatio,
-  frontierTag,
   peaksOf,
   rowDetail,
   runSummary,
@@ -39,26 +38,6 @@ function result(
     } as BenchmarkJob,
   };
 }
-
-describe('frontierTag', () => {
-  it('names only the ends and the middle of a frontier', () => {
-    expect([1, 2, 3, 4, 5].map((i) => frontierTag(i, 5))).toEqual(['max ratio', null, 'balanced', null, 'max speed']);
-    expect([1, 2, 3, 4, 5, 6].map((i) => frontierTag(i, 6))).toEqual([
-      'max ratio',
-      null,
-      'balanced',
-      null,
-      null,
-      'max speed',
-    ]);
-  });
-
-  it('leaves a single measurement unlabelled and a pair without a middle', () => {
-    // One point has nothing to be the extreme of, and two are both extremes.
-    expect(frontierTag(1, 1)).toBeNull();
-    expect([1, 2].map((i) => frontierTag(i, 2))).toEqual(['max ratio', 'max speed']);
-  });
-});
 
 describe('sortMeasurements', () => {
   const mixed = [

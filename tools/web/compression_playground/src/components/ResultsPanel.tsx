@@ -123,7 +123,7 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
           {results.length > 0 && (
             <Box display="flex" alignItems="center" flexWrap="wrap" justifyContent="flex-end" gap="8px">
               <Pill bg="pg.chip" color="pg.secondary">{`${formatBytes(results[0].srcSize)} input`}</Pill>
-              <Pill bg="pg.accentBg" color="pg.tagSpeedFg">{`${String(results.length)} measured`}</Pill>
+              <Pill bg="pg.accentBg" color="pg.accentFg">{`${String(results.length)} measured`}</Pill>
               <ResultsSettings scale={scale} onScaleChange={setScale} />
             </Box>
           )}
