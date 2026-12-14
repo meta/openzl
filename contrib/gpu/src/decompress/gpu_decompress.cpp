@@ -731,6 +731,57 @@ ZL_Report planTask(
     return ZL_returnSuccess();
 }
 
+/// One planning task for each frame of @p task that has chunks.
+std::vector<PlanningTask> framesAlone(
+        const ParsedFrames& frames,
+        const PlanningTask& task)
+{
+    std::vector<PlanningTask> alone;
+    size_t c = task.firstChunk;
+    for (size_t f = task.firstFrame; f < task.firstFrame + task.numFrames;
+         ++f) {
+        const size_t first = c;
+        while (c < task.firstChunk + task.numChunks
+               && frames.chunks.at(c).frameIdx == f) {
+            ++c;
+        }
+        if (c != first) {
+            alone.push_back(
+                    { .firstFrame = f,
+                      .numFrames  = 1,
+                      .firstChunk = first,
+                      .numChunks  = c - first });
+        }
+    }
+    return alone;
+}
+
+/// Sorts @p tasks by their first frame, and @p decodes, the decode of each
+/// task, with them.
+void sortByFirstFrame(
+        std::vector<PlanningTask>& tasks,
+        std::vector<PlannedDecode>& decodes)
+{
+    ZL_ASSERT_EQ(tasks.size(), decodes.size());
+    std::vector<size_t> order(tasks.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return tasks[a].firstFrame < tasks[b].firstFrame;
+    });
+    std::vector<PlanningTask> sortedTasks;
+    std::vector<PlannedDecode> sortedDecodes;
+    sortedTasks.reserve(order.size());
+    sortedDecodes.reserve(order.size());
+    for (const size_t i : order) {
+        sortedTasks.push_back(tasks[i]);
+        sortedDecodes.push_back(std::move(decodes[i]));
+    }
+    tasks   = std::move(sortedTasks);
+    decodes = std::move(sortedDecodes);
+}
+
 /**
  * Rejects each frame of @p task that parsing did not reject, with the code of
  * @p report.
@@ -756,9 +807,11 @@ void rejectFrames(
  * Plans the decompression of @p frames on @p device, from host memory only.
  * The planning tasks run at the same time when @p executor is parallel.
  *
- * A planning task that fails with an error that @c isFrameError accepts
- * rejects each of its frames, and the plan leaves the task out. Any other
- * error of a task, or an error of the merge, fails the call.
+ * If a planning task fails with an error that @c isFrameError accepts, each
+ * of its frames plans alone in one more round of @p executor, so the other
+ * frames of the task still decode. A frame that fails alone is rejected with
+ * its own error. Any other error of a task, or an error of the merge, fails
+ * the call. A call without a failed task pays nothing extra.
  *
  * @param dsts_d The buffer of each frame, which @c planTask checks.
  */
@@ -813,6 +866,7 @@ Result<DecompressPlan> planDecompress(
             [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
                 return planTask(device, taskChunks, dsts_d, taskDecodes[t]);
             });
+    std::vector<PlanningTask> alone;
     for (size_t t = 0; t < tasks.size(); ++t) {
         if (!ZL_isError(reports[t])) {
             plan.tasks.push_back(tasks[t]);
@@ -823,7 +877,51 @@ Result<DecompressPlan> planDecompress(
             pool.giveBack(plan.chunks);
             ZL_ERR_IF_ERR(reports[t]);
         }
-        rejectFrames(tasks[t], reports[t], plan.frameStatuses_h);
+        const std::vector<PlanningTask> ofTask = framesAlone(frames, tasks[t]);
+        if (ofTask.size() == 1) {
+            // The task's only frame with chunks failed alone already.
+            rejectFrames(tasks[t], reports[t], plan.frameStatuses_h);
+            continue;
+        }
+        alone.insert(alone.end(), ofTask.begin(), ofTask.end());
+    }
+    if (!alone.empty()) {
+        // A failed task can leave its chunks prepared in part. Each chunk of
+        // a frame that plans alone starts again with a reset context and no
+        // staged bytes.
+        for (const PlanningTask& task : alone) {
+            const poly::span<PreparedGPUChunk> taskChunks =
+                    poly::span<PreparedGPUChunk>{ plan.chunks }.subspan(
+                            task.firstChunk, task.numChunks);
+            pool.giveBack(taskChunks);
+            for (PreparedGPUChunk& chunk : taskChunks) {
+                chunk = { .chunk = chunk.chunk, .dctx = pool.take() };
+            }
+        }
+        std::vector<PlannedDecode> aloneDecodes(alone.size());
+        const std::vector<ZL_Report> aloneReports = prepareTasks(
+                FrameReader{ frames },
+                frames,
+                alone,
+                plan.chunks,
+                executor,
+                [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
+                    return planTask(
+                            device, taskChunks, dsts_d, aloneDecodes[t]);
+                });
+        for (size_t t = 0; t < alone.size(); ++t) {
+            if (!ZL_isError(aloneReports[t])) {
+                plan.tasks.push_back(alone[t]);
+                plan.decodes.push_back(std::move(aloneDecodes[t]));
+                continue;
+            }
+            if (!isFrameError(aloneReports[t])) {
+                pool.giveBack(plan.chunks);
+                ZL_ERR_IF_ERR(aloneReports[t]);
+            }
+            rejectFrames(alone[t], aloneReports[t], plan.frameStatuses_h);
+        }
+        sortByFirstFrame(plan.tasks, plan.decodes);
     }
     if (plan.decodes.empty()) {
         return plan;

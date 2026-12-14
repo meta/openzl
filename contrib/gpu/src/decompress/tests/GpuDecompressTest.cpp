@@ -1870,11 +1870,12 @@ std::vector<ZL_GPU_Frame> hostFramesOf(const std::vector<std::string>& frames)
     return sources;
 }
 
-TEST(GPUDecompressTest, DecompressChunksRejectsEachFrameOfATaskThatFailsToPlan)
+TEST(GPUDecompressTest, DecompressChunksRejectsOnlyTheFrameThatFailsToPlan)
 {
-    // A planning task that fails rejects each of its frames, and the other
-    // tasks still decode, with either executor. This fails if the failure of
-    // one task fails the call or reaches the frames of another task.
+    // The task of frame 10 fails, so each of its frames plans alone, and only
+    // frame 10 is rejected, with either executor. This fails if the failure
+    // fails the call, rejects another frame, or leaves a frame of the task
+    // undecoded.
     const std::vector<std::string> frames = framesWithOneUnplannable();
     gpu::ParsedFrames parsed;
     ASSERT_FALSE(ZL_isError(
@@ -1883,8 +1884,7 @@ TEST(GPUDecompressTest, DecompressChunksRejectsEachFrameOfATaskThatFailsToPlan)
             gpu::planningTasksOf(parsed);
     ASSERT_FALSE(tasks.isError());
     ASSERT_GT(tasks.value().size(), 1u);
-    const gpu::PlanningTask& failing = tasks.value().front();
-    ASSERT_GT(failing.numFrames, 10u);
+    ASSERT_GT(tasks.value().front().numFrames, 11u);
     gpu::testkit::ThreadPoolExecutor threads{ 4 };
 
     for (const gpu::Executor& executor :
@@ -1914,7 +1914,7 @@ TEST(GPUDecompressTest, DecompressChunksRejectsEachFrameOfATaskThatFailsToPlan)
         ASSERT_FALSE(ZL_isError(result))
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
         for (size_t f = 0; f < frames.size(); ++f) {
-            const bool rejected = f < failing.firstFrame + failing.numFrames;
+            const bool rejected = f == 10;
             EXPECT_EQ(
                     statuses[f],
                     rejected ? ZL_ErrorCode_temporaryLibraryLimitation : 0u)

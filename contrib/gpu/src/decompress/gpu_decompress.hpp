@@ -305,8 +305,9 @@ ZL_Report parseFrames(
  *
  * Each frame is planned or rejected, as @c ZL_GPU_DCtx_decompress describes.
  * A frame that parsing rejected keeps the code in its @c ParsedFrame::status.
- * If a planning task fails with an error that is not a call error, the call
- * rejects every frame of the task with that error.
+ * If a planning task fails with an error that is not a call error, each of
+ * its frames plans alone, and the call rejects only the frames that fail
+ * alone.
  *
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, 0
@@ -319,8 +320,9 @@ ZL_Report parseFrames(
  * the enqueued work has completed on @p stream, also after an error.
  * @param executor Prepares and plans the planning tasks at the same time when
  * it is parallel. When no task throws, the result, the error, and the frame
- * statuses do not depend on it: the error is the first call error in task
- * order.
+ * statuses do not depend on it: the error is the first call error of the
+ * planning tasks in task order, or else the first call error of the frames that
+ * plan alone, in frame order.
  * @returns The decompressed size of the planned frames together on success,
  * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
  * empty batch, or @p dsts_d, a non-empty @p frameStatuses_h, or a non-empty
