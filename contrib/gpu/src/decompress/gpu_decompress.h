@@ -248,11 +248,11 @@ typedef struct {
      * returns, the call sets entry i to a nonzero `ZL_ErrorCode` if the caller
      * must decode frame i on the CPU, and to 0 otherwise: for a planned frame
      * and for a broken frame. The code names the reason, for logs only. It is
-     * never `parameter_invalid`, `dstCapacity_tooSmall`, `allocation`, or
-     * `logicError`, the codes of call errors. The array exists so that the
-     * caller can find these frames without a read from the device. It is
-     * transitional: a later version can remove it when the GPU decodes every
-     * frame. The decoder does not read the array.
+     * never `parameter_invalid`, `allocation`, or `logicError`, the codes of
+     * call errors. The array exists so that the caller can find these frames
+     * without a read from the device. It is transitional: a later version can
+     * remove it when the GPU decodes every frame. The decoder does not read
+     * the array.
      */
     uint32_t* cpuFallback_h;
 } ZL_GPU_DecodeStatus;
@@ -323,10 +323,12 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *   size, more nodes than the format version allows, or a transform that the
  *   format version or the build does not have, become `corruption`; its
  *   `formatVersion_unsupported` for a magic number of no version that core
- *   supports becomes `header_unknown`). The call reports such a frame as a
- *   kernel reports bad data: entry i of `frameStatuses_d` holds the code, and
- *   the failure word gets it in stream order before the decode. Entry i of
- *   `cpuFallback_h` is 0, because the CPU cannot decode the frame either.
+ *   supports becomes `header_unknown`), or its declared output does not fit
+ *   in its buffer (`dstCapacity_tooSmall`), also an empty buffer with a NULL
+ *   address. The call reports such a frame as a kernel reports bad data:
+ *   entry i of `frameStatuses_d` holds the code, and the failure word gets it
+ *   in stream order before the decode. Entry i of `cpuFallback_h` is 0,
+ *   because the CPU cannot decode the frame either.
  *   The code alone gives the outcome of a frame that the call does not plan:
  *   a code of this list means broken, and every other code means that the
  *   frame needs the CPU.
@@ -406,17 +408,17 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * @p numFrames is 0 or more than `UINT32_MAX`, if @p dsts_d, @p dstCapacities,
  * @p frames, @p status, its failure word, or its frame status array is NULL,
  * if the failure word is not aligned to 8 bytes or the array to 4 bytes, if
- * a frame has no copy, if the buffer of a planned frame with a nonempty output
+ * a frame has no copy, if the nonempty buffer of a frame with a nonempty output
  * is NULL or is not aligned for the frame's output, or if @p stream belongs to
- * another device. It returns `dstCapacity_tooSmall` if the buffer of a planned
- * frame holds less than the frame's output. The call finds these errors before
- * it enqueues work that it does not wait for. If the provider cannot give the
- * memory, the result is `allocation`. If one kernel launch cannot index the
- * work of all planning tasks together, such as more than `UINT32_MAX` slices,
- * the result is also `allocation`; a smaller call decodes the frames. For the
- * exception of the per-call provider, see
- * `ZL_GPU_MemoryProvider_createPerCall`. An error of the device runtime, such
- * as a failed copy or launch, is also an error of the call.
+ * another device. The call finds these errors before it enqueues work that it
+ * does not wait for. If the provider cannot
+ * give the memory, the result is `allocation`. If one kernel launch cannot
+ * index the work of all planning tasks together, such as more than
+ * `UINT32_MAX` slices, the result is also `allocation`; a smaller call
+ * decodes the frames. For the exception of the
+ * per-call provider, see `ZL_GPU_MemoryProvider_createPerCall`. An error of the
+ * device runtime, such as a failed copy or launch, is also an error of the
+ * call.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,

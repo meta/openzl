@@ -588,25 +588,13 @@ TEST(GpuDecompressEndToEndTest, DecodesThePlanningTasksOfOneCallInMergedBatches)
     EXPECT_TRUE(decoded == expected);
 }
 
-TEST(GpuDecompressEndToEndTest, FramesRejectAnOutputThatIsTooSmall)
-{
-    const MixedFrames mixed      = makeMixedFrames();
-    std::vector<size_t> capacity = sizesOf(mixed.expected);
-    capacity.back() -= 1;
-    ZL_ErrorCode code = ZL_ErrorCode_no_error;
-
-    testkit::decompressFramesOnGpu(mixed.frames, capacity, code);
-
-    EXPECT_EQ(code, ZL_ErrorCode_dstCapacity_tooSmall);
-}
-
 TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
 {
     // A mixed batch must publish every rejection reason at its original index
     // in the device array, clear stale device statuses for planned frames, and
     // leave rejected destinations untouched. The host array names only the
     // frames that need the CPU, and the word reports the first broken frame:
-    // the truncated frame. This fails if an array
+    // the one whose output does not fit its buffer. This fails if an array
     // misplaces or drops a reason, if the host array names a broken frame, if
     // the word misses the first broken frame, or if the result counts a
     // rejected frame.
@@ -642,6 +630,10 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
           ZL_ErrorCode_formatVersion_unsupported,
           {} },
         { mixed.frames[1], mixed.expected[1].size(), 0, mixed.expected[1] },
+        { storedFrameOf(patternBytes(600, 7)),
+          599,
+          ZL_ErrorCode_dstCapacity_tooSmall,
+          {} },
         { truncated, 500, ZL_ErrorCode_srcSize_tooSmall, {} },
         { noKernel,
           floats.size() * sizeof(float),
@@ -693,7 +685,7 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(ZL_validResult(result), 3u);
     const uint64_t word = deviceValue(failure_d.get());
-    EXPECT_EQ(ZL_GPU_failureCode(word), ZL_ErrorCode_srcSize_tooSmall);
+    EXPECT_EQ(ZL_GPU_failureCode(word), ZL_ErrorCode_dstCapacity_tooSmall);
     EXPECT_EQ(ZL_GPU_failureFrameIndex(word), 3u);
     ZL_CUDA_CHECK(cudaMemcpy(
             statuses_h.data(),
@@ -703,7 +695,8 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
     for (size_t f = 0; f < cases.size(); ++f) {
         const Case& c = cases[f];
         EXPECT_EQ(statuses_h[f], c.status) << "frame " << f;
-        const bool broken = c.status == ZL_ErrorCode_srcSize_tooSmall;
+        const bool broken = c.status == ZL_ErrorCode_dstCapacity_tooSmall
+                || c.status == ZL_ErrorCode_srcSize_tooSmall;
         EXPECT_EQ(cpuFallback_h[f], broken ? 0 : c.status) << "frame " << f;
         EXPECT_EQ(dstSizes[f], c.expected.size()) << "frame " << f;
         EXPECT_EQ(

@@ -35,9 +35,10 @@ std::vector<size_t> outputSizesOf(
  * @p layout, in final-output order, against the destination arenas of the
  * layout.
  *
- * @returns Success; @c dstCapacity_tooSmall; @c parameter_invalid if
- * @p outputs has no buffer for a final output of the layout, or if a buffer is
- * null or not aligned as the layout requires; or
+ * @returns Success; @c dstCapacity_tooSmall for a buffer smaller than its
+ * output, also an empty buffer whatever its address; @c parameter_invalid if
+ * @p outputs has no buffer for a final output of the layout, or if a nonempty
+ * buffer is null or not aligned as the layout requires; or
  * @c temporaryLibraryLimitation if the layout puts the string lengths of a
  * final output in a caller buffer, which one buffer per output cannot supply.
  */

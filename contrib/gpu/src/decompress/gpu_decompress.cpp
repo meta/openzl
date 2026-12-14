@@ -70,9 +70,10 @@ FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
  * same buffer. Core's parser of the frame header, the chunk list, and the
  * decode graph returns them for bytes that no valid frame holds, and so do
  * the checks of the GPU planners that repeat a check of core's decoders, such
- * as equal element counts or stream sizes that fit their frame. Every other
- * code means that only the GPU path cannot decode the frame, so the CPU must
- * decode it. When in doubt, a code does not belong here: a frame that the
+ * as equal element counts or stream sizes that fit their frame. A declared
+ * output that does not fit in its buffer gives @c dstCapacity_tooSmall. Every
+ * other code means that only the GPU path cannot decode the frame, so the CPU
+ * must decode it. When in doubt, a code does not belong here: a frame that the
  * CPU can decode must never be reported as broken. @c graph_invalid is not
  * here: core also returns it for a custom transform that the GPU decoder's
  * core contexts do not register, and a CPU decoder with that transform
@@ -86,6 +87,7 @@ constexpr uint32_t kBrokenFrameCodes[] = {
     ZL_ErrorCode_srcSize_tooSmall,         ZL_ErrorCode_srcSize_tooLarge,
     ZL_ErrorCode_header_unknown,           ZL_ErrorCode_corruption,
     ZL_ErrorCode_nodeRegen_countIncorrect, ZL_ErrorCode_internalBuffer_tooSmall,
+    ZL_ErrorCode_dstCapacity_tooSmall,
 };
 
 /**
@@ -155,8 +157,9 @@ void writeCpuFallback(
 /**
  * Whether @p code is the code of an error of the frame or frames that caused
  * it, which the call rejects, and not of an error of the whole call. Bad
- * arguments, a buffer that is too small, a failed allocation, and a bug fail
- * the call.
+ * arguments, a failed allocation, and a bug fail the call. A buffer that is
+ * too small for its frame's output rejects the frame, because a corrupt header
+ * can declare a large output.
  */
 bool isFrameErrorCode(uint32_t code)
 {
@@ -164,8 +167,7 @@ bool isFrameErrorCode(uint32_t code)
     // range cannot be converted to ZL_ErrorCode, so the codes convert instead.
     return code != ZL_ErrorCode_no_error && code != ZL_ErrorCode_allocation
             && code != ZL_ErrorCode_logicError
-            && code != ZL_ErrorCode_parameter_invalid
-            && code != ZL_ErrorCode_dstCapacity_tooSmall;
+            && code != ZL_ErrorCode_parameter_invalid;
 }
 
 /// Whether @p report is an error that @c isFrameErrorCode accepts.
