@@ -594,8 +594,11 @@ namespace {
 struct DecompressPlan {
     std::vector<PreparedGPUChunk> chunks;
     std::vector<PlanningTask> tasks;
-    /// The decode of each task, in task order.
+    /// One planned decode per planning task, in task order. Batch scratch is
+    /// stored separately in @c merged rather than inside each decode's layout.
     std::vector<PlannedDecode> decodes;
+    /// Merged kernel batches across @c decodes, one per (wave, kernel).
+    MergedBatches merged;
 };
 
 /// Plans the decode of @p chunks, the prepared chunks of one planning task.
@@ -619,8 +622,7 @@ ZL_Report planTask(
 
 /**
  * Plans the decompression of @p frames on @p device, from host memory only.
- * Each planning task prepares its chunks and plans their decode, and the tasks
- * run at the same time when @p executor is parallel.
+ * The planning tasks run at the same time when @p executor is parallel.
  */
 Result<DecompressPlan> planDecompress(
         const Device& device,
@@ -650,7 +652,42 @@ Result<DecompressPlan> planDecompress(
             });
     ZL_ERR_IF_ERR(chunks.report());
     plan.chunks = std::move(chunks).value();
+    std::vector<const PlannedDecode*> decodes;
+    decodes.reserve(plan.decodes.size());
+    for (const PlannedDecode& decode : plan.decodes) {
+        decodes.push_back(&decode);
+    }
+    Result<MergedBatches> merged = mergeDecodeShards(decodes);
+    if (merged.isError()) {
+        pool.giveBack(plan.chunks);
+        ZL_ERR_IF_ERR(merged.report());
+    }
+    plan.merged = std::move(merged).value();
     return plan;
+}
+
+/**
+ * Gives the contexts of @p plan back to @p pool, then frees the host memory of
+ * each planning task in its own task of @p executor. Nothing may read the plan
+ * after this call.
+ */
+void releasePlan(DecompressPlan& plan, DCtxPool& pool, const Executor& executor)
+{
+    // The pool is not thread-safe, so the calling thread gives back every
+    // context.
+    pool.giveBack(plan.chunks);
+    auto release = [&](size_t t) {
+        (void)std::exchange(plan.decodes[t], {});
+        const PlanningTask& task = plan.tasks[t];
+        for (size_t c = task.firstChunk; c < task.firstChunk + task.numChunks;
+             ++c) {
+            PreparedGPUChunk& chunk = plan.chunks[c];
+            (void)std::exchange(chunk.transformHeaders_h, {});
+            (void)std::exchange(chunk.planningBytesStorage_h, {});
+            (void)std::exchange(chunk.streamPlanningBytes_h, {});
+        }
+    };
+    executor.parallelFor(plan.tasks.size(), release);
 }
 
 /**
@@ -787,51 +824,59 @@ ZL_Report layOutWorkspaces(
     return ZL_returnValue(end);
 }
 
+/// Per-task device chunk addresses and output spans backing a @c DecodeLaunch.
+struct TaskBuffers {
+    std::vector<const void*> chunks_d;
+    std::vector<poly::span<std::byte>> outputs;
+};
+
 /**
- * Launches the decode of task @p t of @p plan on @p stream, so that frame i
- * decodes into @c dsts_d[i].
+ * Populates @p buffers with the device chunk addresses and output buffers of
+ * task @p t so that frame @c i decodes into @c dsts_d[i].
  *
- * @param frames_d The device address of each frame of the batch.
- * @param workspace_d The task's workspace, as @c layOutWorkspaces places it.
- * @returns The decompressed size of the task's frames, or the error of
- * @c launchDecode.
+ * @param frames_d Device address of each frame in the call.
+ * @returns Success, or @c logicError if a chunk names a frame index outside
+ * @p frames_d.
  */
-ZL_Report launchTask(
-        const Stream& stream,
+ZL_Report buffersOfTask(
         const DecompressPlan& plan,
         size_t t,
         poly::span<const std::byte* const> frames_d,
         poly::span<const poly::span<std::byte>> dsts_d,
-        poly::span<std::byte> workspace_d)
+        TaskBuffers& buffers)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const PlanningTask& task    = plan.tasks.at(t);
     const PlannedDecode& decode = plan.decodes.at(t);
-    std::vector<const void*> chunks_d;
-    chunks_d.reserve(task.numChunks);
+    buffers.chunks_d.reserve(task.numChunks);
     for (size_t c = task.firstChunk; c < task.firstChunk + task.numChunks;
          ++c) {
         const GPUChunk& chunk = plan.chunks.at(c).chunk;
         // Planning rejects a chunk of a frame that does not exist.
         ZL_ERR_IF_GE(chunk.frameIdx, frames_d.size(), logicError);
-        chunks_d.push_back(frames_d[chunk.frameIdx] + chunk.chunkOffset);
+        buffers.chunks_d.push_back(
+                frames_d[chunk.frameIdx] + chunk.chunkOffset);
     }
     // Every frame has one final output, so its first final output is its only
     // one.
-    std::vector<poly::span<std::byte>> outputs(decode.plan.numFinalOutputs());
+    buffers.outputs.resize(decode.plan.numFinalOutputs());
     for (const PlannedFrame& frame : decode.plan.frames) {
-        outputs.at(frame.firstFinalOutput) = dsts_d[frame.frameIndex];
+        buffers.outputs.at(frame.firstFinalOutput) = dsts_d[frame.frameIndex];
     }
-    return launchDecode(stream, decode, chunks_d, outputs, workspace_d);
+    return ZL_returnSuccess();
 }
 
 /**
- * Places @p frames on the device, then launches the decode of each task of
- * @p plan, in task order, so that frame i decodes into @c dsts_d[i]. The
- * workspaces and then the uploads take one block from @p deviceMemory.
+ * Uploads any host-resident frames to device memory, then binds and launches
+ * all planning tasks in @p plan as merged kernel batches so frame @c i decodes
+ * into @c dsts_d[i].
  *
- * @param dstSizes Receives the decompressed size of each frame on success, and
- * 0 for a frame without chunks, or is empty.
+ * Each task binds and describes its shards in parallel on @p executor. Task
+ * workspaces, merged batch scratch, and frame uploads share a single block
+ * from @p deviceMemory, placed in that order.
+ *
+ * @param dstSizes Receives each frame's decompressed byte size (0 for empty
+ * frames), or is empty if the caller does not need per-frame sizes.
  */
 ZL_Report launchDecompress(
         const Stream& stream,
@@ -839,7 +884,8 @@ ZL_Report launchDecompress(
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
-        DeviceMemoryProvider& deviceMemory)
+        DeviceMemoryProvider& deviceMemory,
+        const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<ByteRange> workspaces;
@@ -848,11 +894,16 @@ ZL_Report launchDecompress(
             size_t,
             workspacesEnd,
             layOutWorkspaces(plan, workspaces, alignment));
+    const ScratchSize& scratch = plan.merged.scratch;
+    alignment                  = std::max(alignment, scratch.alignment);
     ZL_TRY_LET_CONST(size_t, uploadSize, uploadSizeOf(frames));
-    size_t blockSize = 0;
-    ZL_ERR_IF(
-            ZL_overflowAddST(workspacesEnd, uploadSize, &blockSize),
-            integerOverflow);
+    size_t blockSize = workspacesEnd;
+    ZL_TRY_LET_CONST(
+            size_t,
+            scratchOffset,
+            placeAligned(scratch.bytes, scratch.alignment, blockSize));
+    ZL_TRY_LET_CONST(
+            size_t, uploadOffset, placeAligned(uploadSize, 1, blockSize));
     std::byte* block_d = nullptr;
     std::optional<ReleaseOnExit> releaseBlock;
     if (blockSize != 0) {
@@ -860,26 +911,36 @@ ZL_Report launchDecompress(
                 deviceMemory.acquire(stream, blockSize, alignment, block_d));
         releaseBlock.emplace(deviceMemory, stream, block_d);
     }
+    auto blockSlice = [&](size_t offset, size_t size) -> poly::span<std::byte> {
+        return block_d == nullptr || size == 0
+                ? poly::span<std::byte>{}
+                : poly::span<std::byte>{ block_d + offset, size };
+    };
     std::vector<const std::byte*> frames_d;
     ZL_ERR_IF_ERR(placeFramesOnDevice(
-            stream, frames, block_d + workspacesEnd, frames_d));
-    size_t decompressedSize = 0;
+            stream,
+            frames,
+            block_d == nullptr ? nullptr : block_d + uploadOffset,
+            frames_d));
+    std::vector<TaskBuffers> taskBuffers(plan.tasks.size());
+    std::vector<DecodeLaunch> launches;
+    launches.reserve(plan.tasks.size());
     for (size_t t = 0; t < plan.tasks.size(); ++t) {
-        const ZL_Report report = launchTask(
-                stream,
-                plan,
-                t,
-                frames_d,
-                dsts_d,
-                { block_d + workspaces[t].offset, workspaces[t].size });
-        ZL_ERR_IF_ERR(report);
-        ZL_ERR_IF(
-                ZL_overflowAddST(
-                        decompressedSize,
-                        ZL_validResult(report),
-                        &decompressedSize),
-                integerOverflow);
+        ZL_ERR_IF_ERR(buffersOfTask(plan, t, frames_d, dsts_d, taskBuffers[t]));
+        launches.push_back(
+                { .decode      = &plan.decodes[t],
+                  .chunks_d    = taskBuffers[t].chunks_d,
+                  .outputs     = taskBuffers[t].outputs,
+                  .workspace_d = blockSlice(
+                          workspaces[t].offset, workspaces[t].size) });
     }
+    const ZL_Report report = launchDecodes(
+            stream,
+            plan.merged,
+            launches,
+            blockSlice(scratchOffset, scratch.bytes),
+            executor);
+    ZL_ERR_IF_ERR(report);
     if (!dstSizes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
         for (const PlannedDecode& decode : plan.decodes) {
@@ -889,7 +950,7 @@ ZL_Report launchDecompress(
             }
         }
     }
-    return ZL_returnValue(decompressedSize);
+    return report;
 }
 
 } // namespace
@@ -920,9 +981,15 @@ ZL_Report decompressChunks(
             planDecompress(stream.device(), frames, pool, executor);
     ZL_ERR_IF_ERR(plan.report());
     const ZL_Report launched = launchDecompress(
-            stream, frames, plan.value(), dsts_d, dstSizes, deviceMemory);
+            stream,
+            frames,
+            plan.value(),
+            dsts_d,
+            dstSizes,
+            deviceMemory,
+            executor);
     // The launched decodes read no host state of the plan.
-    pool.giveBack(plan.value().chunks);
+    releasePlan(plan.value(), pool, executor);
     return launched;
 }
 

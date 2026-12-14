@@ -154,13 +154,13 @@ constexpr size_t extraScratchOffset(
  * first kernel whose @c accepts returns true for a run.
  *
  * Execution model (shards -> batch):
- * - A **shard** holds one planned decode's codec runs for this kernel in one
- *   wave. @c measure and @c describe operate on one shard.
- * - A **batch** merges one or more shards for this kernel in one wave.
- *   @c choose and @c launch operate on the full batch. (@c launchDecode
- *   launches a single planned decode as single-shard batches;
- *   @c mergeDecodeShards merges shards across multiple planned decodes for
- *   @c launchDecodes.)
+ * - A **shard** holds one planning task's codec runs for this kernel in one
+ *   wave. Planning tasks run @c measure on their own shards in parallel; at
+ *   launch, @c launchDecodes binds each decode and runs @c describe on its
+ *   shards in parallel.
+ * - A **batch** merges all shards for this kernel in one wave across every
+ *   planning task. The calling thread runs @c choose once per batch, then
+ *   enqueues one @c launch for the merged batch.
  *
  * A **descriptor** is a fixed-size, kernel-defined host record describing one
  * unit of device work (for example, input/output addresses and element count

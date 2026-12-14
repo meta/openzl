@@ -43,7 +43,7 @@ class StagedHostFrame {
     }
 
     /// The address of each chunk, in the order of @c views, as
-    /// `launchDecode` takes them.
+    /// `DecodeLaunch::chunks_d` takes them.
     poly::span<const void* const> chunks_d() const
     {
         return chunks_d_;

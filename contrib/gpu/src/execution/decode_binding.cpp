@@ -11,8 +11,6 @@
 
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
-#include "openzl/shared/overflow.h"
-#include "openzl/shared/utils.h"
 #include "openzl/zl_data.h"
 
 namespace openzl::gpu {
@@ -105,46 +103,6 @@ Result<DecodeInfo> buildInfo(
 }
 
 /**
- * Sets the scratch of @p shard from its choices: its descriptors, then its
- * other scratch, as @c BatchChoices lays them out.
- */
-ZL_Report sizeScratch(const DecodeKernel& kernel, PlannedShard& shard)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const BatchChoices& choices = shard.choices;
-    ZL_ERR_IF(
-            choices.descriptorSize == 0 || choices.alignment == 0
-                    || !ZL_isPow2(choices.alignment),
-            logicError,
-            "%s chose a descriptor size of 0 or an alignment that is not a "
-            "power of two",
-            kernel.name);
-    const ShardScratch& part = shard.measure.scratch;
-    size_t descriptorBytes   = 0;
-    ZL_ERR_IF(
-            ZL_overflowMulST(
-                    part.numDescriptors,
-                    choices.descriptorSize,
-                    &descriptorBytes),
-            allocation,
-            "The scratch of a shard does not fit in size_t");
-    shard.scratch = { .bytes     = descriptorBytes,
-                      .alignment = choices.alignment };
-    if (part.extraBytes != 0) {
-        const size_t extraOffset = extraScratchOffset(choices, descriptorBytes);
-        ZL_ERR_IF(
-                extraOffset < descriptorBytes
-                        || ZL_overflowAddST(
-                                extraOffset,
-                                part.extraBytes,
-                                &shard.scratch.bytes),
-                allocation,
-                "The scratch of a shard does not fit in size_t");
-    }
-    return ZL_returnSuccess();
-}
-
-/**
  * For each wave, gives the info of its runs to the device in plan order,
  * and turns the shards that the device chooses into plan indexes.
  *
@@ -185,9 +143,6 @@ Result<std::vector<PlannedShard>> planShards(
                 shardInfo.push_back(waveInfo.at(i));
             }
             ZL_ERR_IF_ERR(kernel.measure(shardInfo, plannedShard.measure));
-            ZL_ERR_IF_ERR(kernel.choose(
-                    { &plannedShard.measure, 1 }, plannedShard.choices));
-            ZL_ERR_IF_ERR(sizeScratch(kernel, plannedShard));
             planned.push_back(std::move(plannedShard));
         }
     }
@@ -280,8 +235,8 @@ class Binder {
     }
 
     /**
-     * Builds one @c BoundShard per shard with stream device addresses and
-     * scratch placement, preserving each shard's run order.
+     * Binds each shard's runs to their resolved stream device addresses,
+     * preserving run order within each shard.
      */
     void bindShards()
     {
@@ -294,29 +249,15 @@ class Binder {
         bound_.inputs.reserve(info_.inputs.size());
         bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
-        bound_.shards.reserve(shards_.size());
-        for (size_t b = 0; b < shards_.size(); ++b) {
-            const PlannedShard& shard = shards_[b];
-            const size_t firstRun     = bound_.codecRuns.size();
+        bound_.shardRuns.reserve(shards_.size());
+        for (const PlannedShard& shard : shards_) {
+            const size_t firstRun = bound_.codecRuns.size();
             for (const PlannedCodecRunIndex r : shard.codecRuns) {
                 bindCodecRun(r);
             }
-            const std::optional<size_t> scratch =
-                    requirements_.batchScratch.at(b);
-            bound_.shards.push_back(
-                    {
-                            .kernel = shard.kernel,
-                            .runs =
-                                    poly::span<const BoundCodecRun>{
-                                            bound_.codecRuns }
-                                            .subspan(
-                                                    firstRun,
-                                                    shard.codecRuns.size()),
-                            .scratch_d    = scratch.has_value()
-                                       ? arenas_.addressOf(*scratch)
-                                       : nullptr,
-                            .scratchBytes = shard.scratch.bytes,
-                    });
+            bound_.shardRuns.push_back(
+                    poly::span<const BoundCodecRun>{ bound_.codecRuns }.subspan(
+                            firstRun, shard.codecRuns.size()));
         }
     }
 
@@ -413,31 +354,6 @@ Result<std::vector<PlannedShard>> planDecodeShards(
         return planShards(device, schedule, info);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
-    }
-}
-
-void addScratchRequirements(
-        poly::span<const PlannedShard> shards,
-        ExecutionRequirements& requirements)
-{
-    requirements.batchScratch.assign(shards.size(), std::nullopt);
-    for (size_t i = 0; i < shards.size(); ++i) {
-        const ScratchSize& scratch = shards[i].scratch;
-        if (scratch.bytes == 0) {
-            continue;
-        }
-        requirements.batchScratch.at(i) = requirements.requirements.size();
-        requirements.requirements.push_back(
-                {
-                        .content   = StorageContent::BatchScratch,
-                        .arena     = ArenaClass::StreamArena,
-                        .lifetime  = { .firstUse = DecodeExecutionStage::
-                                               decodeStart(),
-                                       .lastUse = DecodeExecutionStage::
-                                               decodeEnd() },
-                        .size      = scratch.bytes,
-                        .alignment = scratch.alignment,
-                });
     }
 }
 
