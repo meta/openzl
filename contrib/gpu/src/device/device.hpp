@@ -73,8 +73,8 @@ class Stream {
      * Enqueues the decode of @p runs with @p kernel, and returns without
      * waiting for the device.
      *
-     * @p kernel comes from this device's @c chooseDecodeBatches, and @p runs
-     * are the runs of that batch with addresses. @p scratch_d holds
+     * @p kernel comes from this device's @c chooseDecodeShards, and @p runs
+     * are the runs of one of its shards with addresses. @p scratch_d holds
      * @p scratchBytes bytes, as @c DecodeKernel::decode describes. Host memory
      * that @p runs references may be reused when this returns. Device buffers
      * must stay valid until the work on this stream completes.
@@ -223,22 +223,20 @@ class Device {
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
     /**
-     * Chooses the first kernel in this device's table that accepts each run,
-     * and groups the runs that choose the same kernel into one batch, as the
-     * free function @c chooseDecodeBatches does.
+     * Selects the first accepting kernel in this device's table for each run
+     * and groups runs by kernel into shards (see @c chooseDecodeShards).
      *
-     * Reads no device memory, so binding can choose every kernel before any
-     * memory is allocated. The chosen kernels live as long as this device.
+     * Reads no device memory. Returned kernel pointers remain valid for the
+     * lifetime of this @c Device.
      *
-     * @param batches Receives the batches on success, and is unchanged on
-     * error.
+     * @param shards Receives the shards on success; unchanged on error.
      * @returns Success, or @c temporaryLibraryLimitation if no kernel accepts a
-     * run, so the caller can decode on the CPU instead.
-     * @throws std::bad_alloc if an allocation fails.
+     * run so the caller can fall back to CPU decoding.
+     * @throws std::bad_alloc on host allocation failure.
      */
-    ZL_Report chooseDecodeBatches(
+    ZL_Report chooseDecodeShards(
             poly::span<const CodecRunInfo> runs,
-            std::vector<DecodeBatch>& batches) const;
+            std::vector<DecodeShard>& shards) const;
 
    protected:
     /// @p decodeKernels lists this runtime's kernels for each codec. It does

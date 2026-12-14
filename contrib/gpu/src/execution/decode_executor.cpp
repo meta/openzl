@@ -32,15 +32,15 @@ Result<PlannedDecode> planExecution(
     Result<DecodeInfo> info = buildDecodeInfo(decode.plan, chunks);
     ZL_ERR_IF_ERR(info.report());
     decode.info = std::move(info).value();
-    Result<std::vector<PlannedDecodeBatch>> batches =
-            planDecodeBatches(device, schedule.value(), decode.info);
-    ZL_ERR_IF_ERR(batches.report());
-    decode.batches = std::move(batches).value();
-    for (size_t begin = 0; begin < decode.batches.size();) {
-        const size_t wave = decode.batches.at(begin).wave;
+    Result<std::vector<PlannedShard>> shards =
+            planDecodeShards(device, schedule.value(), decode.info);
+    ZL_ERR_IF_ERR(shards.report());
+    decode.shards = std::move(shards).value();
+    for (size_t begin = 0; begin < decode.shards.size();) {
+        const size_t wave = decode.shards.at(begin).wave;
         size_t end        = begin + 1;
-        while (end < decode.batches.size()
-               && decode.batches.at(end).wave == wave) {
+        while (end < decode.shards.size()
+               && decode.shards.at(end).wave == wave) {
             ++end;
         }
         decode.waves.push_back({ .begin = begin, .count = end - begin });
@@ -51,7 +51,7 @@ Result<PlannedDecode> planExecution(
             buildDecodeStorageRequirements(decode.plan);
     ZL_ERR_IF_ERR(requirements.report());
     decode.requirements = std::move(requirements).value();
-    addScratchRequirements(decode.batches, decode.requirements);
+    addScratchRequirements(decode.shards, decode.requirements);
 
     Result<AllocationLayout> layout =
             buildMonotonicAllocationLayout(decode.requirements);
@@ -62,17 +62,17 @@ Result<PlannedDecode> planExecution(
     return decode;
 }
 
-/// Launches @p batch on @p stream.
-ZL_Report launchBatch(const Stream& stream, const BoundBatch& batch)
+/// Launches @p shard on @p stream.
+ZL_Report launchBatch(const Stream& stream, const BoundShard& shard)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because that
     // macro compares copies of its operands.
-    if (batch.kernel == nullptr) {
-        ZL_ERR(logicError, "A planned batch has no kernel");
+    if (shard.kernel == nullptr) {
+        ZL_ERR(logicError, "A planned shard has no kernel");
     }
     return stream.decodeBatch(
-            *batch.kernel, batch.runs, batch.scratch_d, batch.scratchBytes);
+            *shard.kernel, shard.runs, shard.scratch_d, shard.scratchBytes);
 }
 
 /**
@@ -93,7 +93,7 @@ ZL_Report launchWave(
     ZL_Report result = ZL_returnSuccess();
     try {
         for (size_t b = first; b < end && !ZL_isError(result); ++b) {
-            result = launchBatch(branches.at(b - first), bound.batches.at(b));
+            result = launchBatch(branches.at(b - first), bound.shards.at(b));
         }
     } catch (...) {
         // The caller frees the workspace while this exception unwinds.
@@ -134,7 +134,7 @@ ZL_Report launch(
             decode.requirements,
             resources.addresses(),
             chunks_d,
-            decode.batches);
+            decode.shards);
     ZL_ERR_IF_ERR(boundResult.report());
     const BoundDecode bound = std::move(boundResult).value();
 
@@ -142,7 +142,7 @@ ZL_Report launch(
     // branch of the stream when the wave has several.
     for (const IndexRange wave : decode.waves) {
         if (wave.count == 1) {
-            ZL_ERR_IF_ERR(launchBatch(stream, bound.batches.at(wave.begin)));
+            ZL_ERR_IF_ERR(launchBatch(stream, bound.shards.at(wave.begin)));
         } else {
             ZL_ERR_IF_ERR(launchWave(
                     stream, bound, wave.begin, wave.begin + wave.count));

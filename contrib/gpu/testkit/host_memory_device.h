@@ -18,7 +18,7 @@ namespace openzl::gpu::testkit {
  * contract.
  *
  * It decodes nothing: its kernel table is empty, so
- * @c Device::chooseDecodeBatches returns @c temporaryLibraryLimitation for
+ * @c Device::chooseDecodeShards returns @c temporaryLibraryLimitation for
  * every run. Tests that check decoded bytes run on a GPU and compare with
  * core.
  *

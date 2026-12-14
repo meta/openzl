@@ -18,30 +18,28 @@
 namespace openzl::gpu {
 
 /**
- * Everything a decode needs before it has device addresses.
+ * Host-only decode plan produced before any device memory is allocated.
  *
- * It holds no device address and reads no device memory, so a caller can keep
- * it and launch it more than once, on any copy of the chunks it was planned
- * from. The codec headers in @c info point into those chunks' staged transform
- * headers, which must stay valid, as must the device it was planned for.
+ * Contains no device addresses, so callers can reuse it across multiple
+ * launches with different device copies of the same chunks. Staged transform
+ * headers referenced by @c info and the @c Device used during planning must
+ * outlive this object.
  */
 struct PlannedDecode {
     DecodePlan plan;
-    /// The info of every codec run, from @c buildDecodeInfo. Binding, part 1,
-    /// reads it.
+    /// Host metadata for each codec run, built by @c buildDecodeInfo.
     DecodeInfo info;
-    /// The kernel and scratch of each batch, in wave order.
-    std::vector<PlannedDecodeBatch> batches;
-    /// The range of @c batches that each wave holds, in wave order.
+    /// Shards in wave order, each with its kernel and scratch size.
+    std::vector<PlannedShard> shards;
+    /// Slice of @c shards belonging to each wave, in wave order.
     std::vector<IndexRange> waves;
-    /// Stream regions, then the scratch of each batch.
+    /// Stream storage requirements followed by shard scratch requirements.
     ExecutionRequirements requirements;
     AllocationLayout layout;
-    /// Bytes that the decode writes to each final output, in final-output
-    /// order.
+    /// Decompressed byte size of each final output, in final-output order.
     std::vector<size_t> outputSizes;
 
-    /// Bytes that the decode writes to every final output together.
+    /// Total decompressed bytes across all final outputs.
     size_t decompressedSize() const
     {
         size_t total = 0;
@@ -53,18 +51,16 @@ struct PlannedDecode {
 };
 
 /**
- * Plans, schedules, and lays out the decode of @p chunks on @p device.
+ * Plans, schedules, and lays out storage for @p chunks on @p device.
  *
- * Chooses the kernel of every codec run and sizes the scratch of each batch
- * (binding, part 1), so the layout covers all the memory that the decode
- * needs. Allocates no device memory.
+ * Selects a kernel for every codec run and sizes each shard's scratch so the
+ * layout covers all workspace memory. Allocates no device memory.
  *
- * @param device The device that will decode. It must outlive the result.
- * @param chunks Prepared chunks of one or more frames, as @c planDecode takes
- * them.
- * @returns The planned decode; @c temporaryLibraryLimitation if no kernel on
- * @p device accepts a codec run; @c allocation if a host allocation fails; or
- * the first error of planning, scheduling, binding, storage, or layout.
+ * @param device Target device; must outlive the returned @c PlannedDecode.
+ * @param chunks Prepared chunks for one or more frames.
+ * @returns The planned decode, @c temporaryLibraryLimitation if no kernel
+ * accepts a run, @c allocation on host OOM, or the first planning, scheduling,
+ * binding, storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,

@@ -80,10 +80,10 @@ TEST(HostMemoryDeviceTest, DecodesNothing)
     run.transform = { trt_standard, ZL_StandardTransformID_float_deconstruct };
     const std::unique_ptr<Device> device = makeHostMemoryDevice();
     ASSERT_NE(device, nullptr);
-    std::vector<DecodeBatch> batches;
+    std::vector<DecodeShard> shards;
 
-    ZL_Report const result = device->chooseDecodeBatches(
-            poly::span<const CodecRunInfo>{ &run, 1 }, batches);
+    ZL_Report const result = device->chooseDecodeShards(
+            poly::span<const CodecRunInfo>{ &run, 1 }, shards);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation);
 }
