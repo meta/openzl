@@ -375,6 +375,16 @@ class RecordingDevice final : public Device {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
         ZL_ERR(logicError, "The executor copies no host memory");
     }
+
+    ZL_Report doInitializeDecodeStatuses(
+            uint32_t*,
+            poly::span<const uint32_t>,
+            void*,
+            size_t) override
+    {
+        events.emplace_back("initializeDecodeStatuses");
+        return ZL_returnSuccess();
+    }
 };
 
 template <typename T>

@@ -147,6 +147,23 @@ class Stream {
     ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy> copies) const;
 
     /**
+     * Writes the planning outcome of each frame to @p frameStatuses_d in
+     * stream order: @p numFrames entries, 0 for a planned frame or the code
+     * that rejected the frame.
+     *
+     * An empty @p frameStatuses_h means that every frame planned. Otherwise
+     * the span has one entry per frame. @p frameStatuses_d must be aligned to
+     * 4 bytes, and must stay valid until the work on this stream completes,
+     * also after an error. The host span can be reused when this call
+     * returns. With no frames, it enqueues nothing. More than @c UINT32_MAX
+     * frames return @c parameter_invalid.
+     */
+    ZL_Report initializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            size_t numFrames) const;
+
+    /**
      * Sets @p branches to @p count streams of this device, whose work starts
      * after the work enqueued on this stream so far.
      *
@@ -267,6 +284,11 @@ class Device {
     virtual ZL_Report doCopyHostToDevice(
             poly::span<const HostToDeviceCopy> copies,
             void* native) = 0;
+    virtual ZL_Report doInitializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            void* native,
+            size_t numFrames) = 0;
 
     // Concurrent streams. The default has none: every branch is the parent's
     // native stream, and joining does nothing. @c doJoin must not throw, and

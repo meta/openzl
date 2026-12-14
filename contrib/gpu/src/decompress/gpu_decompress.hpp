@@ -312,10 +312,8 @@ ZL_Report parseFrames(
  * @param dsts_d One device buffer per frame.
  * @param dstSizes Receives the decompressed size of each frame on success, 0
  * for a rejected frame, or is empty.
- * @param frameStatuses_h Receives the outcome of each frame on success, as
- * @c ZL_GPU_DCtx_decompress describes it, or is empty.
- * @param failure_d The failure word of the call, as @c ZL_GPU_DCtx_decompress
- * describes it.
+ * @param status The status outputs of this call, as
+ * @c ZL_GPU_DCtx_decompress describes them.
  * @param frames Every copy of every frame must stay valid and unchanged until
  * the enqueued work has completed on @p stream, also after an error.
  * @param executor Prepares and plans the planning tasks at the same time when
@@ -323,21 +321,17 @@ ZL_Report parseFrames(
  * statuses do not depend on it: the error is the first call error of the
  * planning tasks in task order, or else the first call error of the frames that
  * plan alone, in frame order.
- * @returns The decompressed size of the planned frames together on success,
+ * @returns The number of frames that planning accepted on success,
  * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
- * empty batch, or @p dsts_d, a non-empty @p frameStatuses_h, or a non-empty
- * @p dstSizes of another length than the number of frames, returns
- * @c parameter_invalid. So do a null @p failure_d, a @p failure_d that is not
- * aligned to 8 bytes, and more than @c UINT32_MAX frames, before any work is
- * enqueued.
+ * empty batch, mismatched spans, or invalid status buffers return
+ * @c parameter_invalid before any work is enqueued.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 ZL_Report decompressChunks(
         const Stream& stream,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
-        poly::span<uint32_t> frameStatuses_h,
-        uint64_t* failure_d,
+        const ZL_GPU_DecodeStatus& status,
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
@@ -387,21 +381,14 @@ class DCtx {
     }
 
     /**
-     * Same as @c ZL_GPU_DCtx_decompress.
-     *
-     * @param dsts_d The output buffer of each frame.
-     * @param dstSizes Receives the decompressed size of each frame, or is
-     * empty.
-     * @param frameStatuses_h Receives the outcome of each frame: one entry
-     * per frame, or is empty.
-     * @param failure_d The failure word of the call.
-     * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+     * Same as @c ZL_GPU_DCtx_decompress, with an empty span for no sizes,
+     * except that it throws std::bad_alloc or openzl::Exception if an
+     * allocation fails.
      */
     ZL_Report decompress(
             poly::span<const poly::span<std::byte>> dsts_d,
             poly::span<size_t> dstSizes,
-            poly::span<uint32_t> frameStatuses_h,
-            uint64_t* failure_d,
+            const ZL_GPU_DecodeStatus& status,
             poly::span<const ZL_GPU_Frame> frames,
             void* stream);
 

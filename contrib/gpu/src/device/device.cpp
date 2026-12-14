@@ -96,6 +96,29 @@ ZL_Report Stream::copyHostToDevice(
     return device().doCopyHostToDevice(copies, native_);
 }
 
+ZL_Report Stream::initializeDecodeStatuses(
+        uint32_t* frameStatuses_d,
+        poly::span<const uint32_t> frameStatuses_h,
+        size_t numFrames) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (numFrames == 0) {
+        return ZL_returnSuccess();
+    }
+    ZL_ERR_IF_GT(numFrames, UINT32_MAX, parameter_invalid);
+    if (!frameStatuses_h.empty()) {
+        ZL_ERR_IF_NULL(frameStatuses_h.data(), parameter_invalid);
+        ZL_ERR_IF_NE(frameStatuses_h.size(), numFrames, parameter_invalid);
+    }
+    ZL_ERR_IF(
+            frameStatuses_d == nullptr
+                    || reinterpret_cast<uintptr_t>(frameStatuses_d) % 4 != 0,
+            parameter_invalid,
+            "The frame status array is null or not aligned to 4 bytes");
+    return device().doInitializeDecodeStatuses(
+            frameStatuses_d, frameStatuses_h, native_, numFrames);
+}
+
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);

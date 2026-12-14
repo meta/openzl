@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <iterator>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -59,13 +59,18 @@ uint64_t* failureWord()
     return &word;
 }
 
-/// Frame statuses for a call of @p numFrames frames whose statuses the test
-/// does not read.
-poly::span<uint32_t> frameStatuses(size_t numFrames)
+/// A frame status array for the tests that do not read it. The test devices
+/// use host memory as device memory.
+uint32_t* frameStatuses()
 {
-    static std::vector<uint32_t> statuses;
-    statuses.assign(numFrames, 0);
+    static uint32_t statuses[4096] = {};
     return statuses;
+}
+
+/// Status outputs for the tests that read neither buffer.
+ZL_GPU_DecodeStatus statusOutputs()
+{
+    return { .failure_d = failureWord(), .frameStatuses_d = frameStatuses() };
 }
 
 /// A device over host memory that counts its allocations, frees, uploads, and
@@ -77,14 +82,32 @@ class CountingDevice final : public gpu::Device {
     {
     }
 
-    size_t allocations       = 0;
-    size_t frees             = 0;
-    size_t uploads           = 0;
-    size_t downloads         = 0;
-    size_t lastAllocatedSize = 0;
-    void* lastFreeStream     = nullptr;
+    size_t allocations           = 0;
+    size_t frees                 = 0;
+    size_t uploads               = 0;
+    size_t downloads             = 0;
+    size_t statusInitializations = 0;
+    size_t lastAllocatedSize     = 0;
+    void* lastFreeStream         = nullptr;
+    /// Whether uploads and device copies move bytes. The device memory of
+    /// this device is host memory, so a test can read the outputs.
+    bool movesBytes = false;
 
    protected:
+    ZL_Report doInitializeDecodeStatuses(
+            uint32_t* frameStatuses_d,
+            poly::span<const uint32_t> frameStatuses_h,
+            void*,
+            size_t numFrames) override
+    {
+        ++statusInitializations;
+        for (size_t f = 0; f < numFrames; ++f) {
+            frameStatuses_d[f] =
+                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        }
+        return ZL_returnSuccess();
+    }
+
     ZL_Report doCopyToHostAndSynchronize(
             poly::span<const gpu::DeviceToHostCopy> copies,
             void*) override
@@ -93,11 +116,23 @@ class CountingDevice final : public gpu::Device {
         return ZL_returnSuccess();
     }
 
-    ZL_Report doAllocate(size_t size, size_t, void*, void*& ptr_d) override
+    ZL_Report doAllocate(size_t size, size_t alignment, void*, void*& ptr_d)
+            override
     {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
         ++allocations;
         lastAllocatedSize = size;
-        ptr_d             = std::malloc(size);
+        if (size == 0) {
+            ptr_d = nullptr;
+            return ZL_returnSuccess();
+        }
+        // glibc malloc aligns only to 16 bytes, and the callers check the
+        // alignment that they ask for.
+        const size_t padded = (size + alignment - 1) / alignment * alignment;
+        ZL_ERR_IF_LT(padded, size, allocation);
+        void* const allocated_d = std::aligned_alloc(alignment, padded);
+        ZL_ERR_IF_NULL(allocated_d, allocation);
+        ptr_d = allocated_d;
         return ZL_returnSuccess();
     }
 
@@ -109,9 +144,14 @@ class CountingDevice final : public gpu::Device {
     }
 
     ZL_Report doCopyDeviceToDevice(
-            poly::span<const gpu::DeviceToDeviceCopy>,
+            poly::span<const gpu::DeviceToDeviceCopy> copies,
             void*) override
     {
+        for (const gpu::DeviceToDeviceCopy& copy : copies) {
+            if (movesBytes && copy.size != 0) {
+                std::memcpy(copy.dst_d, copy.src_d, copy.size);
+            }
+        }
         return ZL_returnSuccess();
     }
 
@@ -120,6 +160,11 @@ class CountingDevice final : public gpu::Device {
             void*) override
     {
         uploads += copies.size();
+        for (const gpu::HostToDeviceCopy& copy : copies) {
+            if (movesBytes && !copy.src_h.empty()) {
+                std::memcpy(copy.dst_d, copy.src_h.data(), copy.src_h.size());
+            }
+        }
         return ZL_returnSuccess();
     }
 };
@@ -491,12 +536,12 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
 
-    ZL_Report const result = gpu::decompressChunks(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = gpu::decompressChunks(
             hostStream(),
             outputs,
             sizes,
-            frameStatuses(frames.frames.size()),
-            failureWord(),
+            decodeStatus,
             frames,
             pool,
             deviceMemory);
@@ -519,13 +564,9 @@ TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
         .srcSize = std::numeric_limits<size_t>::max(),
     };
     poly::span<std::byte> dst_d;
-    ZL_Report const result = dctx.decompress(
-            { &dst_d, 1 },
-            {},
-            frameStatuses(1),
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
+            { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
 }
@@ -618,12 +659,13 @@ TEST(GPUDecompressTest, PlansFrameOnHostDevice)
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
 
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = failureWord(),
+                                      .frameStatuses_d = &status };
     ZL_Report const result = gpu::decompressChunks(
             hostStream(),
             { &output, 1 },
             { &size, 1 },
-            { &status, 1 },
-            failureWord(),
+            decodeStatus,
             parsed,
             pool,
             deviceMemory);
@@ -659,17 +701,13 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
     poly::span<std::byte> dst_d{ reinterpret_cast<std::byte*>(decoded.data()),
                                  decoded.size() };
 
-    ZL_Report const result = dctx.decompress(
-            { &dst_d, 1 },
-            {},
-            frameStatuses(1),
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
+            { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(ZL_validResult(result), values.size());
+    EXPECT_EQ(ZL_validResult(result), 1u);
     EXPECT_EQ(decoded, values);
 }
 
@@ -735,12 +773,12 @@ TEST(GPUDecompressTest, DecompressChunksChecksTheRulesOfFrameStatuses)
         gpu::DCtxPool pool;
         gpu::PerCallDeviceMemoryProvider deviceMemory;
 
-        ZL_Report const result = gpu::decompressChunks(
+        ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+        ZL_Report const result           = gpu::decompressChunks(
                 hostStream(),
                 { &output, 1 },
                 {},
-                frameStatuses(1),
-                failureWord(),
+                decodeStatus,
                 batches[b],
                 pool,
                 deviceMemory);
@@ -756,8 +794,8 @@ TEST(GPUDecompressTest, DecompressChunksKeepsAnyStatusOfARejectedFrame)
 {
     // A hand-built batch can give a rejected frame any status that is not the
     // code of a call error, also a value outside the range of ZL_ErrorCode.
-    // This fails if the call rejects the batch for such a status, or if it
-    // does not give the caller the status unchanged.
+    // This fails if the call rejects the batch for such a status, if it does
+    // not give the caller the status unchanged, or if it sets the word.
     const std::string frame = makeStoredFrame(patternOf(100, 3));
     gpu::ParsedFrames batch;
     for (const uint32_t status : { 128u, UINT32_MAX }) {
@@ -769,23 +807,25 @@ TEST(GPUDecompressTest, DecompressChunksKeepsAnyStatusOfARejectedFrame)
                   .status          = status });
     }
     const poly::span<std::byte> outputs[2];
+    uint64_t failure = 0;
     std::vector<uint32_t> statuses(2, 7);
+    std::vector<uint32_t> cpuFallback(2, 7);
+    const ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                            .frameStatuses_d = statuses.data(),
+                                            .cpuFallback_h =
+                                                    cpuFallback.data() };
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
 
     ZL_Report const result = gpu::decompressChunks(
-            hostStream(),
-            outputs,
-            {},
-            statuses,
-            failureWord(),
-            batch,
-            pool,
-            deviceMemory);
+            hostStream(), outputs, {}, decodeStatus, batch, pool, deviceMemory);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(statuses, (std::vector<uint32_t>{ 128u, UINT32_MAX }));
+    const std::vector<uint32_t> expected{ 128u, UINT32_MAX };
+    EXPECT_EQ(statuses, expected);
+    EXPECT_EQ(cpuFallback, expected);
+    EXPECT_EQ(failure, 0u);
 }
 
 TEST(GPUDecompressTest, DCtxDecodesAFrameThatHasOnlyAHostCopy)
@@ -806,11 +846,11 @@ TEST(GPUDecompressTest, DCtxDecodesAFrameThatHasOnlyAHostCopy)
     dctx.refDevice(hostDevice());
     size_t dstSize = 0;
 
-    ZL_Report const result = dctx.decompress(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
             { &dst_d, 1 },
             { &dstSize, 1 },
-            frameStatuses(1),
-            failureWord(),
+            decodeStatus,
             { &source, 1 },
             nullptr);
 
@@ -843,25 +883,21 @@ TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            { &dst_d, 1 },
-            {},
-            frameStatuses(1),
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
+            { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(decoded, changed);
 }
 
-TEST(GPUDecompressTest, DCtxRejectsEveryFrameWithoutWork)
+TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
 {
-    // An upload can still read a host copy after the call returns, so a
-    // corrupt frame must be rejected before one starts. If the call rejects
-    // every frame, it must succeed without any work, set every size to 0, and
-    // leave the failure word and the buffers as they were.
+    // Even an all-rejected batch publishes the statuses, in both arrays. The
+    // device moves bytes, so a copy into an output or over the word shows.
+    // This fails if the call skips the statuses when it has nothing to decode,
+    // or copies to an output or the word.
     const std::string corrupt(64, '\0');
     const std::string legacy     = makeLegacyFrame();
     const ZL_GPU_Frame sources[] = {
@@ -873,21 +909,32 @@ TEST(GPUDecompressTest, DCtxRejectsEveryFrameWithoutWork)
         { outputs.data(), 1000 },
         { outputs.data() + 1000, 1000 },
     };
-    size_t sizes[]      = { 7, 7 };
-    uint32_t statuses[] = { 0, 0 };
-    uint64_t failure    = 3;
+    size_t sizes[]          = { 7, 7 };
+    uint32_t statuses[]     = { 0, 0 };
+    uint32_t hostStatuses[] = { 9, 9 };
+    uint64_t failure        = 3;
     CountingDevice device;
+    device.movesBytes = true;
     gpu::DCtx dctx;
     dctx.refDevice(device);
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d, sizes, statuses, &failure, sources, nullptr);
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                      .frameStatuses_d = statuses,
+                                      .cpuFallback_h   = hostStatuses };
+    ZL_Report const result =
+            dctx.decompress(dsts_d, sizes, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(ZL_validResult(result), 0u);
-    EXPECT_NE(statuses[0], 0u);
+    EXPECT_TRUE(
+            statuses[0] == ZL_ErrorCode_header_unknown
+            || statuses[0] == ZL_ErrorCode_srcSize_tooSmall)
+            << statuses[0];
     EXPECT_EQ(statuses[1], ZL_ErrorCode_formatVersion_unsupported);
+    EXPECT_EQ(hostStatuses[0], statuses[0]);
+    EXPECT_EQ(hostStatuses[1], ZL_ErrorCode_formatVersion_unsupported);
+    EXPECT_EQ(device.statusInitializations, 1u);
     EXPECT_EQ(sizes[0], 0u);
     EXPECT_EQ(sizes[1], 0u);
     EXPECT_EQ(failure, 3u);
@@ -899,9 +946,10 @@ TEST(GPUDecompressTest, DCtxRejectsEveryFrameWithoutWork)
 TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
 {
     // A rejected frame does not fail the call. The call must decode the other
-    // frames, give the rejected frame size 0, and never touch its buffer. The
-    // legacy frame has a format version below 21, and the truncated frame
-    // loses the end of its chunk list.
+    // frames, name the rejected frames in the device array, give them size 0,
+    // and never touch their buffers. The legacy frame, with a format version
+    // below 21, and the truncated frame, which loses the end of its chunk
+    // list, go to the CPU: the host array names both, and the word stays 0.
     const std::string first  = patternOf(3000, 3);
     const std::string second = patternOf(2000, 5);
     std::string truncated    = makeStoredFrame(patternOf(500, 7));
@@ -929,21 +977,33 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
     }
     std::vector<size_t> sizes(4, 7);
     std::vector<uint32_t> statuses(4, 9);
+    std::vector<uint32_t> cpuFallback(4, 9);
+    uint64_t failure = 0;
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d, sizes, statuses, failureWord(), sources, nullptr);
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                      .frameStatuses_d = statuses.data(),
+                                      .cpuFallback_h   = cpuFallback.data() };
+    ZL_Report const result =
+            dctx.decompress(dsts_d, sizes, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(ZL_validResult(result), first.size() + second.size());
+    EXPECT_EQ(ZL_validResult(result), 2u);
     EXPECT_EQ(
             statuses,
             (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
                                     0,
                                     ZL_ErrorCode_srcSize_tooSmall,
                                     0 }));
+    EXPECT_EQ(
+            cpuFallback,
+            (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
+                                    0,
+                                    ZL_ErrorCode_srcSize_tooSmall,
+                                    0 }));
+    EXPECT_EQ(failure, 0u);
     EXPECT_EQ(
             sizes, (std::vector<size_t>{ 0, first.size(), 0, second.size() }));
     EXPECT_EQ(
@@ -952,51 +1012,6 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
                                        first,
                                        std::string(500, 'z'),
                                        second }));
-}
-
-TEST(GPUDecompressTest, CApiDecodesWithoutAHostStatusArray)
-{
-    // The host status array is optional. Without it, the call must still
-    // reject the legacy frame, decode the other frame, and give the rejected
-    // frame size 0. This fails if the decoder needs the caller's array to
-    // track the rejected frame, or writes to a NULL array.
-    const std::string data       = patternOf(3000, 3);
-    const std::string legacy     = makeLegacyFrame();
-    const std::string frame      = makeStoredFrame(data);
-    const ZL_GPU_Frame sources[] = {
-        gpu::testkit::hostFrame(bytes(legacy)),
-        gpu::testkit::hostFrame(bytes(frame)),
-    };
-    std::string rejected(1000, 'z');
-    std::string decoded(data.size(), '\0');
-    void* const dsts_d[]         = { rejected.data(), decoded.data() };
-    const size_t dstCapacities[] = { rejected.size(), decoded.size() };
-    size_t sizes[]               = { 7, 7 };
-    ZL_GPU_Device_s cDevice{ gpu::testkit::makeHostMemoryDevice() };
-    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
-        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
-    };
-    ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice);
-
-    ZL_Report const result = ZL_GPU_DCtx_decompress(
-            dctx.get(),
-            dsts_d,
-            dstCapacities,
-            sizes,
-            nullptr,
-            failureWord(),
-            sources,
-            2,
-            nullptr);
-
-    ASSERT_FALSE(ZL_isError(result))
-            << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(ZL_validResult(result), data.size());
-    EXPECT_EQ(sizes[0], 0u);
-    EXPECT_EQ(sizes[1], data.size());
-    EXPECT_EQ(rejected, std::string(1000, 'z'));
-    EXPECT_EQ(decoded, data);
 }
 
 TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
@@ -1024,18 +1039,14 @@ TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
     gpu::DCtx dctx;
     dctx.refDevice(device);
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d,
-            {},
-            frameStatuses(std::size(sources)),
-            failureWord(),
-            sources,
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result =
+            dctx.decompress(dsts_d, {}, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    // Every frame decodes, so no rejected frame can hide a missing merge.
-    EXPECT_EQ(ZL_validResult(result), outputs.size());
+    // Every frame plans, so no rejected frame can hide a missing merge.
+    EXPECT_EQ(ZL_validResult(result), 3u);
     EXPECT_EQ(device.uploads, 2u);
 }
 
@@ -1049,13 +1060,9 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameWithoutACopy)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            { &dst_d, 1 },
-            {},
-            frameStatuses(1),
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
+            { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
@@ -1086,13 +1093,9 @@ TEST(GPUDecompressTest, DCtxDecodesEachFrameIntoItsOwnOutput)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d,
-            sizes,
-            frameStatuses(std::size(sources)),
-            failureWord(),
-            sources,
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result =
+            dctx.decompress(dsts_d, sizes, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1181,12 +1184,13 @@ TEST(GPUDecompressTest, DCtxPoolTakesBackTheContextsOfARejectedFrame)
     size_t size     = 0;
     uint32_t status = 0;
 
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = failureWord(),
+                                      .frameStatuses_d = &status };
     ZL_Report const result = gpu::decompressChunks(
             hostStream(),
             { &output, 1 },
             { &size, 1 },
-            { &status, 1 },
-            failureWord(),
+            decodeStatus,
             parsed,
             pool,
             deviceMemory);
@@ -1216,13 +1220,9 @@ TEST(GPUDecompressTest, DCtxDecodesWithContextsThatAnEarlierCallUsed)
                                    .src_h   = frame.data(),
                                    .srcSize = frame.size() };
 
-        ZL_Report const result = dctx.decompress(
-                { &dst_d, 1 },
-                {},
-                frameStatuses(1),
-                failureWord(),
-                { &source, 1 },
-                nullptr);
+        ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+        ZL_Report const result           = dctx.decompress(
+                { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
         ASSERT_FALSE(ZL_isError(result))
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1259,7 +1259,6 @@ TEST(GPUDecompressTest,
             gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
     std::vector<std::byte> output(2999);
     const poly::span<std::byte> tooSmall{ output.data(), output.size() };
-    uint32_t status = 0;
     static char handle;
     CountingDevice device;
     std::optional<gpu::Stream> stream;
@@ -1271,8 +1270,7 @@ TEST(GPUDecompressTest,
             *stream,
             { &tooSmall, 1 },
             {},
-            { &status, 1 },
-            failureWord(),
+            statusOutputs(),
             parsed,
             pool,
             deviceMemory);
@@ -1299,13 +1297,9 @@ TEST(GPUDecompressTest, DCtxKeepsNoDeviceMemoryBetweenCalls)
         dctx.refDevice(device);
 
         for (size_t call = 1; call <= 2; ++call) {
-            ZL_Report const result = dctx.decompress(
-                    { &dst_d, 1 },
-                    {},
-                    frameStatuses(1),
-                    failureWord(),
-                    { &source, 1 },
-                    nullptr);
+            ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+            ZL_Report const result           = dctx.decompress(
+                    { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
             ASSERT_FALSE(ZL_isError(result))
                     << ZL_ErrorCode_toString(ZL_errorCode(result));
             EXPECT_EQ(device.allocations, call);
@@ -1330,13 +1324,9 @@ TEST(GPUDecompressTest, DCtxTakesDeviceMemoryFromTheProviderThatItReferences)
     dctx.refMemoryProvider(&deviceMemory);
 
     for (size_t call = 1; call <= 2; ++call) {
-        ZL_Report const result = dctx.decompress(
-                { &dst_d, 1 },
-                {},
-                frameStatuses(1),
-                failureWord(),
-                { &source, 1 },
-                nullptr);
+        ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+        ZL_Report const result           = dctx.decompress(
+                { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
         ASSERT_FALSE(ZL_isError(result))
                 << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1363,13 +1353,9 @@ TEST(GPUDecompressTest, DCtxCallsNoProviderWhenACallNeedsNoDeviceMemory)
     dctx.refDevice(hostDevice());
     dctx.refMemoryProvider(&deviceMemory);
 
-    ZL_Report const result = dctx.decompress(
-            { &dst_d, 1 },
-            {},
-            frameStatuses(1),
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = dctx.decompress(
+            { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
     EXPECT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1416,13 +1402,9 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d,
-            sizes,
-            frameStatuses(std::size(sources)),
-            failureWord(),
-            sources,
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result =
+            dctx.decompress(dsts_d, sizes, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1457,30 +1439,30 @@ TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
     ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
     ZL_GPU_DCtx_refDevice(dctx, &device);
 
-    ZL_Report const result = ZL_GPU_DCtx_decompress(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = ZL_GPU_DCtx_decompress(
             dctx,
             dsts_d,
             dstCapacities,
             dstSizes,
-            frameStatuses(2).data(),
-            failureWord(),
             sources,
             2,
+            &decodeStatus,
             nullptr);
-    ZL_Report const empty = ZL_GPU_DCtx_decompress(
+    ZL_GPU_DecodeStatus emptyStatus = statusOutputs();
+    ZL_Report const empty           = ZL_GPU_DCtx_decompress(
             dctx,
             dsts_d,
             dstCapacities,
             nullptr,
-            frameStatuses(0).data(),
-            failureWord(),
             sources,
             0,
+            &emptyStatus,
             nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(ZL_validResult(result), firstValues.size() + secondValues.size());
+    EXPECT_EQ(ZL_validResult(result), 2u);
     EXPECT_EQ(dstSizes[0], firstValues.size());
     EXPECT_EQ(dstSizes[1], secondValues.size());
     EXPECT_EQ(firstDecoded, firstValues);
@@ -1521,37 +1503,36 @@ ZL_Report decodeHostFrameWithCApi(ZL_GPU_DCtx* dctx)
                                .src_h   = frame.data(),
                                .srcSize = frame.size() };
     std::string decoded(3000, '\0');
-    void* const dst_d        = decoded.data();
-    const size_t dstCapacity = decoded.size();
+    void* const dst_d                = decoded.data();
+    const size_t dstCapacity         = decoded.size();
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     return ZL_GPU_DCtx_decompress(
             dctx,
             &dst_d,
             &dstCapacity,
             nullptr,
-            frameStatuses(1).data(),
-            failureWord(),
             &source,
             1,
+            &decodeStatus,
             cApiStream());
 }
 
 TEST(GPUDecompressTest, RejectsMissingOrMismatchedArraysBeforeAnyWork)
 {
-    // The C API needs the capacities, and each nonempty C++ array has one
-    // entry per frame. The frame has only a device copy, so parsing it would
-    // copy it to the host. This fails if null C capacities, or a C++ status or
-    // buffer array of another length, gets past the argument checks.
+    // A device-only frame would be copied to the host if validation ran after
+    // parsing. This fails if a null status object, or a buffer array of another
+    // length, gets past the argument checks.
     const std::string frame = makeStoredFrame(patternOf(3000, 5));
     const ZL_GPU_Frame source{ .src_d   = frame.data(),
                                .src_h   = nullptr,
                                .srcSize = frame.size() };
     std::vector<std::byte> output(3000);
     void* const dst_d                         = output.data();
+    const size_t dstCapacity                  = output.size();
     const poly::span<std::byte> dstSpans_d[2] = {
         { output.data(), output.size() },
         { output.data(), output.size() },
     };
-    uint32_t statuses[2]         = {};
     auto countingDevice          = std::make_unique<CountingDevice>();
     const CountingDevice& device = *countingDevice;
     ZL_GPU_Device_s cDevice{ std::move(countingDevice) };
@@ -1559,33 +1540,20 @@ TEST(GPUDecompressTest, RejectsMissingOrMismatchedArraysBeforeAnyWork)
     ASSERT_NE(dctx, nullptr);
     ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice);
 
-    ZL_Report const nullArray = ZL_GPU_DCtx_decompress(
+    ZL_Report const nullStatus = ZL_GPU_DCtx_decompress(
             dctx.get(),
             &dst_d,
+            &dstCapacity,
             nullptr,
-            nullptr,
-            statuses,
-            failureWord(),
             &source,
             1,
+            nullptr,
             nullptr);
-    ZL_Report const wrongStatuses = dctx->dctx.decompress(
-            { dstSpans_d, 1 },
-            {},
-            statuses,
-            failureWord(),
-            { &source, 1 },
-            nullptr);
-    ZL_Report const wrongBuffers = dctx->dctx.decompress(
-            dstSpans_d,
-            {},
-            { statuses, 1 },
-            failureWord(),
-            { &source, 1 },
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const wrongBuffers     = dctx->dctx.decompress(
+            dstSpans_d, {}, decodeStatus, { &source, 1 }, nullptr);
 
-    EXPECT_EQ(ZL_errorCode(nullArray), ZL_ErrorCode_parameter_invalid);
-    EXPECT_EQ(ZL_errorCode(wrongStatuses), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(ZL_errorCode(nullStatus), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(wrongBuffers), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(device.downloads, 0u);
     EXPECT_EQ(device.allocations, 0u);
@@ -1790,15 +1758,15 @@ TEST(GPUDecompressTest, DCtxDecodesOnTheCallersExecutor)
             dstCapacities.push_back(output.size());
         }
 
-        ZL_Report const result = ZL_GPU_DCtx_decompress(
+        ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+        ZL_Report const result           = ZL_GPU_DCtx_decompress(
                 dctx.get(),
                 dsts_d.data(),
                 dstCapacities.data(),
                 nullptr,
-                frameStatuses(sources.size()).data(),
-                failureWord(),
                 sources.data(),
                 sources.size(),
+                &decodeStatus,
                 nullptr);
 
         ASSERT_FALSE(ZL_isError(result))
@@ -1900,12 +1868,13 @@ TEST(GPUDecompressTest, DecompressChunksRejectsOnlyTheFrameThatFailsToPlan)
         gpu::DCtxPool pool;
         gpu::PerCallDeviceMemoryProvider deviceMemory;
 
+        ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = failureWord(),
+                                          .frameStatuses_d = statuses.data() };
         ZL_Report const result = gpu::decompressChunks(
                 hostStream(),
                 dsts_d,
                 {},
-                statuses,
-                failureWord(),
+                decodeStatus,
                 parsed,
                 pool,
                 deviceMemory,
@@ -1929,10 +1898,11 @@ TEST(GPUDecompressTest, DecompressChunksRejectsOnlyTheFrameThatFailsToPlan)
 
 TEST(GPUDecompressTest, DecompressChunksFailsOnACallErrorInAnyTask)
 {
-    // The first task fails with an error that rejects its frames. No host
-    // range holds all of the chunk of frame 100, in the second task, which is
-    // an error of the call. This fails if a rejected frame hides the error of
-    // the call, with either executor.
+    // The first task fails with an error of a frame, so its frames would plan
+    // alone. No host range holds all of the chunk of frame 100, in the second
+    // task, which is an error of the call, and the call returns it before any
+    // frame plans alone. This fails if a frame error hides the error of the
+    // call, with either executor.
     const std::vector<std::string> frames = framesWithOneUnplannable();
     gpu::ParsedFrames parsed;
     ASSERT_FALSE(ZL_isError(
@@ -1949,8 +1919,8 @@ TEST(GPUDecompressTest, DecompressChunksFailsOnACallErrorInAnyTask)
         { .offset = 0, .bytes_h = frame_h.subspan(0, split) },
         { .offset = split, .bytes_h = frame_h.subspan(split) },
     };
-    // Each frame has a buffer that fits, so the split chunk is the only
-    // error of the call.
+    // Each frame gets a non-null buffer: a null buffer for a nonempty output is
+    // also a call error, which would hide the error of the split chunk.
     std::vector<std::byte> outputs(frames.size() * 100);
     std::vector<poly::span<std::byte>> dsts_d;
     dsts_d.reserve(frames.size());
@@ -1965,12 +1935,12 @@ TEST(GPUDecompressTest, DecompressChunksFailsOnACallErrorInAnyTask)
         gpu::DCtxPool pool;
         gpu::PerCallDeviceMemoryProvider deviceMemory;
 
-        ZL_Report const result = gpu::decompressChunks(
+        ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+        ZL_Report const result           = gpu::decompressChunks(
                 hostStream(),
                 dsts_d,
                 {},
-                frameStatuses(frames.size()),
-                failureWord(),
+                decodeStatus,
                 parsed,
                 pool,
                 deviceMemory,
@@ -2007,11 +1977,9 @@ TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
     std::vector<size_t> expectedSizes;
     decoded.reserve(values.size());
     expectedSizes.reserve(values.size());
-    size_t totalSize = 0;
     for (const std::string& value : values) {
         decoded.emplace_back(value.size(), '\0');
         expectedSizes.push_back(value.size());
-        totalSize += value.size();
     }
     std::vector<poly::span<std::byte>> dsts_d;
     dsts_d.reserve(decoded.size());
@@ -2023,17 +1991,13 @@ TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d,
-            sizes,
-            frameStatuses(std::size(sources)),
-            failureWord(),
-            sources,
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result =
+            dctx.decompress(dsts_d, sizes, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
-    EXPECT_EQ(ZL_validResult(result), totalSize);
+    EXPECT_EQ(ZL_validResult(result), kNumFrames);
     EXPECT_EQ(decoded, values);
     EXPECT_EQ(sizes, expectedSizes);
 }
@@ -2128,7 +2092,6 @@ TEST(GPUDecompressTest, CApiReleasesTheCallersBlockAlsoAfterAnError)
     std::string decoded(values.size(), '\0');
     void* const dst_d        = decoded.data();
     const size_t dstCapacity = decoded.size();
-    uint32_t status          = 0;
     CountingCProvider counting;
     const ZL_GPU_MemoryProviderDesc desc = counting.desc();
     const MemoryProviderPtr memory =
@@ -2141,15 +2104,15 @@ TEST(GPUDecompressTest, CApiReleasesTheCallersBlockAlsoAfterAnError)
     ZL_GPU_DCtx_refDevice(dctx.get(), &device);
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory.get());
 
-    ZL_Report const result = ZL_GPU_DCtx_decompress(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = ZL_GPU_DCtx_decompress(
             dctx.get(),
             &dst_d,
             &dstCapacity,
             nullptr,
-            &status,
-            failureWord(),
             &source,
             1,
+            &decodeStatus,
             cApiStream());
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
@@ -2191,13 +2154,9 @@ TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
     gpu::DCtx dctx;
     dctx.refDevice(device);
 
-    ZL_Report const result = dctx.decompress(
-            dsts_d,
-            {},
-            frameStatuses(std::size(sources)),
-            failureWord(),
-            sources,
-            nullptr);
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result =
+            dctx.decompress(dsts_d, {}, decodeStatus, sources, nullptr);
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -2206,12 +2165,14 @@ TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
     EXPECT_GT(device.lastAllocatedSize, frames_h.size());
 }
 
-TEST(GPUDecompressTest, DCtxRejectsABadFailureWordBeforeAnyWork)
+TEST(GPUDecompressTest, DCtxRejectsBadFailureOutputsBeforeAnyWork)
 {
-    // Kernels set the failure word with a 64-bit atomic. So a call with a null
-    // or unaligned word must fail before it copies, allocates, or launches,
-    // and no enqueued work can use the word. The first frame has only a
-    // device copy, so parsing it would copy it to the host.
+    // Kernels set the failure word with a 64-bit atomic, and the device writes
+    // the frame status array in 32-bit entries. So a call with a null or
+    // unaligned word, or a null or unaligned array, must fail before it copies,
+    // allocates, initializes the statuses, or launches, and no enqueued work
+    // can use them. The first frame has only a device copy, so parsing it would
+    // copy it to the host.
     const std::string values     = patternOf(3000, 5);
     const std::string frame      = makeStoredFrame(values);
     const ZL_GPU_Frame sources[] = {
@@ -2226,25 +2187,29 @@ TEST(GPUDecompressTest, DCtxRejectsABadFailureWordBeforeAnyWork)
     uint64_t words[2]         = {};
     uint64_t* const unaligned = reinterpret_cast<uint64_t*>(
             reinterpret_cast<std::byte*>(words) + 4);
-    uint64_t* const badWords[] = { nullptr, unaligned };
+    uint32_t entries[3]               = {};
+    uint32_t* const unalignedStatuses = reinterpret_cast<uint32_t*>(
+            reinterpret_cast<std::byte*>(entries) + 2);
+    const ZL_GPU_DecodeStatus badOutputs[] = {
+        { .failure_d = nullptr, .frameStatuses_d = entries },
+        { .failure_d = unaligned, .frameStatuses_d = entries },
+        { .failure_d = words, .frameStatuses_d = nullptr },
+        { .failure_d = words, .frameStatuses_d = unalignedStatuses },
+    };
     CountingDevice device;
     gpu::DCtx dctx;
     dctx.refDevice(device);
 
-    for (uint64_t* const failure_d : badWords) {
-        ZL_Report const result = dctx.decompress(
-                dsts_d,
-                {},
-                frameStatuses(std::size(sources)),
-                failure_d,
-                sources,
-                nullptr);
+    for (const ZL_GPU_DecodeStatus& decodeStatus : badOutputs) {
+        ZL_Report const result =
+                dctx.decompress(dsts_d, {}, decodeStatus, sources, nullptr);
 
         EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     }
     EXPECT_EQ(device.downloads, 0u);
     EXPECT_EQ(device.allocations, 0u);
     EXPECT_EQ(device.uploads, 0u);
+    EXPECT_EQ(device.statusInitializations, 0u);
 }
 
 /// The failure word that @c launchAndReportFrame7 sets: corruption in frame 7.
@@ -2290,15 +2255,16 @@ TEST(GPUDecompressTest, CApiGivesTheKernelsTheCallersFailureWord)
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory.get());
     uint64_t failure = 0;
 
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                      .frameStatuses_d = frameStatuses() };
     ZL_Report const result = ZL_GPU_DCtx_decompress(
             dctx.get(),
             &dst_d,
             &dstCapacity,
             nullptr,
-            frameStatuses(1).data(),
-            &failure,
             &source,
             1,
+            &decodeStatus,
             cApiStream());
 
     ASSERT_FALSE(ZL_isError(result))
@@ -2321,15 +2287,15 @@ TEST(GPUDecompressTest, DCtxWithoutADeviceFailsTheCall)
     void* const dst_d        = nullptr;
     const size_t dstCapacity = 0;
 
-    ZL_Report const result = ZL_GPU_DCtx_decompress(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    ZL_Report const result           = ZL_GPU_DCtx_decompress(
             dctx,
             &dst_d,
             &dstCapacity,
             nullptr,
-            frameStatuses(1).data(),
-            failureWord(),
             &source,
             1,
+            &decodeStatus,
             nullptr);
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
@@ -2378,12 +2344,12 @@ TEST(GPUDecompressTest, DecompressChunksNeedsOneOutputPerFrame)
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
 
-    const ZL_Report result = gpu::decompressChunks(
+    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    const ZL_Report result           = gpu::decompressChunks(
             hostStream(),
             outputs,
             sizes,
-            frameStatuses(parsed.frames.size()),
-            failureWord(),
+            decodeStatus,
             parsed,
             pool,
             deviceMemory);

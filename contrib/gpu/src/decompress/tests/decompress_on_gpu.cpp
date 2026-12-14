@@ -59,11 +59,11 @@ bool finishDecode(
             failure_d.get(),
             sizeof(failure),
             cudaMemcpyDeviceToHost));
-    if (failure == 0) {
+    if (!ZL_GPU_failureIsSet(failure)) {
         return true;
     }
     // A kernel never writes code 0, but a set word must still fail the decode.
-    const auto failureCode = static_cast<ZL_ErrorCode>(failure >> 32);
+    const ZL_ErrorCode failureCode = ZL_GPU_failureCode(failure);
     code = failureCode == ZL_ErrorCode_no_error ? ZL_ErrorCode_GENERIC
                                                 : failureCode;
     return false;
@@ -71,19 +71,20 @@ bool finishDecode(
 
 /**
  * Waits for the decode, sets @p code as @c finishDecode does, and copies the
- * output to the host.
+ * @p dstSize bytes of the output to the host.
  */
 std::string finishDecode(
         ZL_Report result,
         uint32_t status,
         const DevicePtr<std::byte>& dst_d,
+        size_t dstSize,
         const DevicePtr<uint64_t>& failure_d,
         ZL_ErrorCode& code)
 {
     if (!finishDecode(result, { status }, failure_d, code)) {
         return {};
     }
-    std::string dst_h(ZL_validResult(result), '\0');
+    std::string dst_h(dstSize, '\0');
     ZL_CUDA_CHECK(cudaMemcpy(
             dst_h.data(), dst_d.get(), dst_h.size(), cudaMemcpyDeviceToHost));
     return dst_h;
@@ -107,16 +108,21 @@ std::string decompressDeviceFrame(
     // An empty output still gets a valid address.
     const DevicePtr<std::byte> dst_d =
             deviceAlloc<std::byte>(std::max<size_t>(dstCapacity, 1));
-    const DevicePtr<uint64_t> failure_d = clearedFailureWord();
-    uint32_t status                     = 0;
-    const ZL_Report result              = decompress(
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    uint32_t frameStatus                 = 0;
+    size_t dstSize                       = 0;
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get(),
+                                .cpuFallback_h   = &frameStatus };
+    const ZL_Report result = decompress(
             dst_d.get(),
             dstCapacity,
+            &dstSize,
             src_d.get(),
             src.size(),
-            &status,
-            failure_d.get());
-    return finishDecode(result, status, dst_d, failure_d, code);
+            &status);
+    return finishDecode(result, frameStatus, dst_d, dstSize, failure_d, code);
 }
 
 } // namespace
@@ -134,21 +140,20 @@ std::string decompressOnGpu(
             [&stream](
                     void* dst_d,
                     size_t capacity,
+                    size_t* dstSize,
                     const void* src_d,
                     size_t size,
-                    uint32_t* status,
-                    uint64_t* failure_d) {
+                    ZL_GPU_DecodeStatus* status) {
                 const ZL_GPU_Frame source{ .src_d   = src_d,
                                            .src_h   = nullptr,
                                            .srcSize = size };
                 return ZL_CUDA_decompress(
                         &dst_d,
                         &capacity,
-                        nullptr,
-                        status,
-                        failure_d,
+                        dstSize,
                         &source,
                         1,
+                        status,
                         stream.get());
             });
 }
@@ -167,10 +172,10 @@ std::string decompressOnGpuWithDCtx(
             [dctx, stream](
                     void* dst_d,
                     size_t capacity,
+                    size_t* dstSize,
                     const void* src_d,
                     size_t size,
-                    uint32_t* status,
-                    uint64_t* failure_d) {
+                    ZL_GPU_DecodeStatus* status) {
                 const ZL_GPU_Frame source{ .src_d   = src_d,
                                            .src_h   = nullptr,
                                            .srcSize = size };
@@ -178,11 +183,10 @@ std::string decompressOnGpuWithDCtx(
                         dctx,
                         &dst_d,
                         &capacity,
-                        nullptr,
-                        status,
-                        failure_d,
+                        dstSize,
                         &source,
                         1,
+                        status,
                         stream);
             });
 }
@@ -200,19 +204,17 @@ std::string decompressHostFrameOnGpu(
         .src_h   = frame.data(),
         .srcSize = frame.size(),
     };
-    const DevicePtr<uint64_t> failure_d = clearedFailureWord();
-    uint32_t status                     = 0;
+    const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    uint32_t frameStatus                 = 0;
+    size_t dstSize                       = 0;
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get(),
+                                .cpuFallback_h   = &frameStatus };
     const CudaStream stream;
     const ZL_Report result = ZL_CUDA_decompress(
-            dsts_d,
-            &dstCapacity,
-            nullptr,
-            &status,
-            failure_d.get(),
-            &source,
-            1,
-            stream.get());
-    return finishDecode(result, status, dst_d, failure_d, code);
+            dsts_d, &dstCapacity, &dstSize, &source, 1, &status, stream.get());
+    return finishDecode(result, frameStatus, dst_d, dstSize, failure_d, code);
 }
 
 namespace {
@@ -237,15 +239,19 @@ std::vector<std::string> decodeFrames(
     std::vector<size_t> dstSizes(sources.size());
     std::vector<uint32_t> statuses(sources.size());
     const DevicePtr<uint64_t> failure_d = clearedFailureWord();
+    const DevicePtr<uint32_t> statuses_d =
+            deviceAlloc<uint32_t>(sources.size());
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get(),
+                                .cpuFallback_h   = statuses.data() };
     const CudaStream stream;
     const ZL_Report result = ZL_CUDA_decompress(
             dsts_d.data(),
             dstCapacities.data(),
             dstSizes.data(),
-            statuses.data(),
-            failure_d.get(),
             sources.data(),
             sources.size(),
+            &status,
             stream.get());
     if (!finishDecode(result, statuses, failure_d, code)) {
         return {};
