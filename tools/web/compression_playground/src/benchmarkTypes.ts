@@ -102,6 +102,8 @@ export interface Candidate {
 export interface JobResult extends BenchmarkMetrics {
   readonly job: BenchmarkJob;
   readonly candidate: Candidate | null;
+  // Optional compressor for a trained OpenZL compressor
+  readonly serializedCompressor?: Uint8Array;
 }
 
 export interface JobFailure {

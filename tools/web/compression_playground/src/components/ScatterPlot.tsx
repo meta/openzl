@@ -1,7 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useMemo} from 'react';
-import {Box, Text, useToken} from '@chakra-ui/react';
+import {useMemo, useState} from 'react';
+import {Box, Text, chakra, useToken} from '@chakra-ui/react';
 import {
   CartesianGrid,
   DefaultZIndexes,
@@ -15,7 +15,7 @@ import {
   YAxis,
 } from 'recharts';
 import type {CompressorName} from '../compressors.ts';
-import type {JobResult} from '../benchmarkTypes.ts';
+import type {Candidate, JobResult, OpenZlBenchmarkJob} from '../benchmarkTypes.ts';
 import {
   buildAxis,
   buildSeries,
@@ -27,7 +27,7 @@ import {
   type Series,
   type SpeedAxis,
 } from '../charts.ts';
-import {formatRatio, formatSpeed} from '../measurements.ts';
+import {formatRatio, formatSpeed, measurementKey} from '../measurements.ts';
 import {CODEC_COLOR} from '../theme.ts';
 
 /**
@@ -52,19 +52,98 @@ function useChartColors() {
   return {codec, line, label, surface};
 }
 
-function PointTooltip({active, payload}: {active?: boolean; payload?: {payload: ChartPoint}[]}) {
+/** Browsers start the download asynchronously after `click()`, so revoking immediately can cancel it. */
+const REVOKE_DOWNLOAD_URL_DELAY_MS = 30_000;
+
+function getTrainedCompressorFileName(job: OpenZlBenchmarkJob, candidate: Candidate): string {
+  return `${job.profile}-trained-${String(candidate.index)}.zlc`;
+}
+
+function downloadCompressor(serializedCompressor: Uint8Array, job: OpenZlBenchmarkJob, candidate: Candidate) {
+  const url = URL.createObjectURL(new Blob([new Uint8Array(serializedCompressor)]));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = getTrainedCompressorFileName(job, candidate);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), REVOKE_DOWNLOAD_URL_DELAY_MS);
+}
+
+/** The `zli compress` flags that reproduce a point: a trained candidate runs from its downloaded file. */
+function getZliCommand(job: OpenZlBenchmarkJob, candidate: Candidate | null): string {
+  const compressor = candidate === null ? `--profile ${job.profile}` : '--compressor <trained-compressor>';
+  const level = candidate === null ? ` --level ${String(job.level)}` : ``;
+  return `zli compress <input> ${compressor}${level}`;
+}
+
+function PointTooltip({
+  active,
+  payload,
+  results,
+  onPointerInside,
+}: {
+  active?: boolean;
+  payload?: {payload: ChartPoint}[];
+  results: readonly JobResult[];
+  onPointerInside: (inside: boolean) => void;
+}) {
   const point = payload?.[0]?.payload;
   if (active !== true || point === undefined) {
     return null;
   }
+  const result = results.find((one) => measurementKey(one) === point.key);
+  const job = result?.job.compressor === 'OpenZL' ? result.job : null;
+  const candidate = result?.candidate ?? null;
+  const serializedCompressor = result?.serializedCompressor;
+  const downloadable = job !== null && candidate !== null && serializedCompressor !== undefined;
   return (
-    <Box bg="pg.surface" borderWidth="1px" borderColor="pg.border" borderRadius="6px" px="10px" py="6px" boxShadow="sm">
+    <Box
+      role="group"
+      aria-label={point.label}
+      bg="pg.surface"
+      borderWidth="1px"
+      borderColor="pg.border"
+      borderRadius="6px"
+      px="10px"
+      py="6px"
+      boxShadow="sm"
+      onMouseEnter={() => {
+        onPointerInside(true);
+      }}
+      onMouseLeave={() => {
+        onPointerInside(false);
+      }}>
       <Text fontSize="12px" fontWeight="bold" color="pg.ink" m={0}>
         {point.label}
       </Text>
       <Text fontSize="12px" color="pg.secondary" m={0} whiteSpace="nowrap">
         {formatRatio(point.y)} at {formatSpeed(point.x)}
       </Text>
+      {job !== null && (candidate === null || downloadable) && (
+        <Text
+          fontSize="12px"
+          fontFamily="mono"
+          color="pg.secondary"
+          m={0}
+          mt="4px"
+          whiteSpace="nowrap"
+          userSelect="text">
+          {getZliCommand(job, candidate)}
+        </Text>
+      )}
+      {downloadable && (
+        <chakra.button
+          type="button"
+          mt="4px"
+          fontSize="12px"
+          color="pg.accent"
+          textDecoration="underline"
+          cursor="pointer"
+          onClick={() => {
+            downloadCompressor(serializedCompressor, job, candidate);
+          }}>
+          Download compressor
+        </chakra.button>
+      )}
     </Box>
   );
 }
@@ -105,6 +184,7 @@ export default function ScatterPlot({
   scale: ChartScale;
 }) {
   const {codec, line, label, surface} = useChartColors();
+  const [pointerInTooltip, setPointerInTooltip] = useState(false);
   // recharts remounts a series' points whenever the series renders again, and
   // a point swapped out under the pointer never hears it leave. A highlight
   // only adds to what is drawn, so the series do not render again for one.
@@ -146,7 +226,6 @@ export default function ScatterPlot({
           stroke={line}
           width={44}
         />
-        <Tooltip content={<PointTooltip />} cursor={false} />
         {[...series.entries()].map(([key, one]) => (
           <Scatter
             key={key}
@@ -166,8 +245,19 @@ export default function ScatterPlot({
 
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <ScatterChart margin={{top: 8, right: 12, bottom: 4, left: 0}}>
+      <ScatterChart
+        margin={{top: 8, right: 12, bottom: 4, left: 0}}
+        onMouseLeave={() => {
+          setPointerInTooltip(false);
+        }}>
         {layers}
+        <Tooltip
+          content={<PointTooltip results={results} onPointerInside={setPointerInTooltip} />}
+          cursor={false}
+          active={pointerInTooltip || undefined}
+          offset={0}
+          wrapperStyle={{pointerEvents: 'auto', zIndex: 1}}
+        />
         {spot !== null && <ReferenceLine x={spot.point.x} strokeDasharray="3 3" />}
         {spot !== null && <ReferenceLine y={spot.point.y} strokeDasharray="3 3" />}
         {/* Drawn again on top of every series, so a point under its neighbours
