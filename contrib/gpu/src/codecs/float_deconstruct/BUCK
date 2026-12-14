@@ -73,6 +73,7 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../../testkit:launch_runs",
         "../../common:cuda_error",
         "../../common:cuda_raii",
         "../../device:cuda_device",

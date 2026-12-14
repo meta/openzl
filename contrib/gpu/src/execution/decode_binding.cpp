@@ -11,6 +11,7 @@
 
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
+#include "openzl/shared/overflow.h"
 #include "openzl/shared/utils.h"
 #include "openzl/zl_data.h"
 
@@ -104,6 +105,46 @@ Result<DecodeInfo> buildInfo(
 }
 
 /**
+ * Sets the scratch of @p shard from its choices: its descriptors, then its
+ * other scratch, as @c BatchChoices lays them out.
+ */
+ZL_Report sizeScratch(const DecodeKernel& kernel, PlannedShard& shard)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    const BatchChoices& choices = shard.choices;
+    ZL_ERR_IF(
+            choices.descriptorSize == 0 || choices.alignment == 0
+                    || !ZL_isPow2(choices.alignment),
+            logicError,
+            "%s chose a descriptor size of 0 or an alignment that is not a "
+            "power of two",
+            kernel.name);
+    const ShardScratch& part = shard.measure.scratch;
+    size_t descriptorBytes   = 0;
+    ZL_ERR_IF(
+            ZL_overflowMulST(
+                    part.numDescriptors,
+                    choices.descriptorSize,
+                    &descriptorBytes),
+            allocation,
+            "The scratch of a shard does not fit in size_t");
+    shard.scratch = { .bytes     = descriptorBytes,
+                      .alignment = choices.alignment };
+    if (part.extraBytes != 0) {
+        const size_t extraOffset = extraScratchOffset(choices, descriptorBytes);
+        ZL_ERR_IF(
+                extraOffset < descriptorBytes
+                        || ZL_overflowAddST(
+                                extraOffset,
+                                part.extraBytes,
+                                &shard.scratch.bytes),
+                allocation,
+                "The scratch of a shard does not fit in size_t");
+    }
+    return ZL_returnSuccess();
+}
+
+/**
  * For each wave, gives the info of its runs to the device in plan order,
  * and turns the shards that the device chooses into plan indexes.
  *
@@ -143,14 +184,10 @@ Result<std::vector<PlannedShard>> planShards(
                 plannedShard.codecRuns.push_back(waveRuns.at(i));
                 shardInfo.push_back(waveInfo.at(i));
             }
-            ZL_ERR_IF_ERR(kernel.scratchSize(shardInfo, plannedShard.scratch));
-            ZL_ERR_IF(
-                    plannedShard.scratch.alignment == 0
-                            || !ZL_isPow2(plannedShard.scratch.alignment),
-                    logicError,
-                    "%s reported a scratch alignment that is not a power of "
-                    "two",
-                    kernel.name);
+            ZL_ERR_IF_ERR(kernel.measure(shardInfo, plannedShard.measure));
+            ZL_ERR_IF_ERR(kernel.choose(
+                    { &plannedShard.measure, 1 }, plannedShard.choices));
+            ZL_ERR_IF_ERR(sizeScratch(kernel, plannedShard));
             planned.push_back(std::move(plannedShard));
         }
     }

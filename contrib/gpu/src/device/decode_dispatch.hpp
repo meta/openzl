@@ -47,16 +47,17 @@ ZL_Report chooseDecodeShards(
         std::vector<DecodeShard>& shards);
 
 /**
- * Enqueues the decode of @p runs with @p kernel on @p stream. An empty batch
- * enqueues nothing.
+ * Enqueues a batch decode with @p kernel's @c DecodeKernel::launch on
+ * @p stream. Empty @p descriptors_h is a no-op.
  *
- * @returns Success, or @p kernel's error. A kernel's
- * @c temporaryLibraryLimitation becomes @c transform_executionFailure: earlier
- * batches may be running, so the caller cannot fall back to the CPU.
+ * Converts a kernel's @c temporaryLibraryLimitation into
+ * @c transform_executionFailure because earlier batches may already be
+ * running, preventing CPU fallback.
  */
-ZL_Report decodeBatchWith(
+ZL_Report launchBatchWith(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream);

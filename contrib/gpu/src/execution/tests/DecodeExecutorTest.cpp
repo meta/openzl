@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -82,7 +83,8 @@ std::vector<std::string>& recordedEvents()
 /// What the recording kernel answers.
 struct RecordingAnswers {
     bool accepts = true;
-    /// The scratch that it reports for each batch.
+    /// The other scratch that each batch measures, and the alignment that it
+    /// chooses.
     ScratchSize scratch;
     /// The scratch address that each decoded batch received, in order.
     std::vector<void*> scratch_d;
@@ -121,28 +123,63 @@ bool acceptsRecorded(const CodecRunInfo&)
     return recordingAnswers().accepts;
 }
 
-ZL_Report scratchOfRecorded(
+/// One descriptor, the codec of the run, for each run.
+ZL_Report measureRecorded(
         poly::span<const CodecRunInfo> runs,
-        ScratchSize& size)
+        ShardMeasure& measure)
 {
-    recordedEvents().push_back("scratch " + std::to_string(runs.size()));
-    size = recordingAnswers().scratch;
+    recordedEvents().push_back("measure " + std::to_string(runs.size()));
+    measure.scratch = { .numDescriptors = runs.size(),
+                        .extraBytes     = recordingAnswers().scratch.bytes };
     return ZL_returnSuccess();
 }
 
+ZL_Report chooseRecorded(poly::span<const ShardMeasure>, BatchChoices& choices)
+{
+    choices = { .descriptorSize = sizeof(uint64_t),
+                .alignment      = recordingAnswers().scratch.alignment };
+    return ZL_returnSuccess();
+}
+
+ZL_Report describeRecorded(
+        const BatchChoices&,
+        poly::span<const BoundCodecRun> runs,
+        poly::span<std::byte> descriptors_h)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NE(
+            descriptors_h.size(),
+            runs.size() * sizeof(uint64_t),
+            parameter_invalid,
+            "The batch's descriptors do not hold one descriptor for each run");
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const uint64_t trid = runs[i].info.transform.trid;
+        std::memcpy(
+                descriptors_h.data() + i * sizeof(trid), &trid, sizeof(trid));
+    }
+    return ZL_returnSuccess();
+}
+
+/**
+ * Records an event with @p eventPrefix, the codec of each descriptor, whether
+ * the launch received other scratch, and the stream.
+ */
 ZL_Report record(
         const char* eventPrefix,
-        poly::span<const BoundCodecRun> runs,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
     recordingAnswers().scratch_d.push_back(scratch_d);
     std::string event = eventPrefix;
-    for (const BoundCodecRun& run : runs) {
-        event += " " + std::to_string(run.info.transform.trid);
+    for (size_t offset = 0; offset < descriptors_h.size();
+         offset += sizeof(uint64_t)) {
+        uint64_t trid = 0;
+        std::memcpy(&trid, descriptors_h.data() + offset, sizeof(trid));
+        event += " " + std::to_string(trid);
     }
-    if (scratchBytes != 0) {
+    if (scratchBytes > descriptors_h.size()) {
         event += scratch_d == nullptr ? " with null scratch" : " with scratch";
     }
     event += streamName(stream);
@@ -150,13 +187,14 @@ ZL_Report record(
     return ZL_returnSuccess();
 }
 
-ZL_Report decodeRecorded(
-        poly::span<const BoundCodecRun> runs,
+ZL_Report launchRecorded(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
 {
-    return record("decode", runs, scratch_d, scratchBytes, stream);
+    return record("decode", descriptors_h, scratch_d, scratchBytes, stream);
 }
 
 /// Accepts runs whose first output has fewer than 15000 elements.
@@ -165,8 +203,9 @@ bool acceptsSmall(const CodecRunInfo& run)
     return run.outputs.size() == 1 && run.outputs[0].shape.numElts < 15000;
 }
 
-ZL_Report decodeSmall(
-        poly::span<const BoundCodecRun> runs,
+ZL_Report launchSmall(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
         void* stream)
@@ -179,17 +218,26 @@ ZL_Report decodeSmall(
             recordingAnswers().failSmall,
             transform_executionFailure,
             "injected failure");
-    return record("decode small", runs, scratch_d, scratchBytes, stream);
+    return record(
+            "decode small", descriptors_h, scratch_d, scratchBytes, stream);
 }
 
-constexpr DecodeKernel kRecorded{ "recorded",
-                                  acceptsRecorded,
-                                  scratchOfRecorded,
-                                  decodeRecorded };
-constexpr DecodeKernel kSmall{ "small",
-                               acceptsSmall,
-                               scratchOfRecorded,
-                               decodeSmall };
+constexpr DecodeKernel kRecorded{
+    .name     = "recorded",
+    .accepts  = acceptsRecorded,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchRecorded,
+};
+constexpr DecodeKernel kSmall{
+    .name     = "small",
+    .accepts  = acceptsSmall,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchSmall,
+};
 
 /// The recording kernel for every codec of the float frame below, except
 /// @p missing.
@@ -340,9 +388,9 @@ std::string makeStoredSerialFrame(const std::string& values)
 TEST(DecodeExecutorTest, ChoosesEveryKernelWhilePlanning)
 {
     // Each chunk decodes its exponents with the constant codec, then
-    // float_deconstruct, so each wave is one batch of two runs. This fails if
-    // planning does not size each batch's scratch, or touches the device's
-    // memory.
+    // float_deconstruct, so each wave is one shard of two runs. This fails if
+    // planning does not measure each shard with its kernel, or touches the
+    // device's memory.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -353,7 +401,7 @@ TEST(DecodeExecutorTest, ChoosesEveryKernelWhilePlanning)
     ASSERT_EQ(decode.shards.size(), 2);
     EXPECT_EQ(decode.shards[0].codecRuns.size(), 2);
     EXPECT_EQ(decode.shards[1].codecRuns.size(), 2);
-    const std::vector<std::string> expected{ "scratch 2", "scratch 2" };
+    const std::vector<std::string> expected{ "measure 2", "measure 2" };
     EXPECT_EQ(device.events, expected);
 }
 

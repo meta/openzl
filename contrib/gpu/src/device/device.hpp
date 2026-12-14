@@ -70,23 +70,22 @@ class Stream {
             poly::span<const DeviceToHostCopy> copies) const;
 
     /**
-     * Enqueues the decode of @p runs with @p kernel, and returns without
-     * waiting for the device.
+     * Enqueues a batch decode with @p kernel on this stream and returns
+     * without waiting for the device. Empty @p descriptors_h is a no-op.
      *
-     * @p kernel comes from this device's @c chooseDecodeShards, and @p runs
-     * are the runs of one of its shards with addresses. @p scratch_d holds
-     * @p scratchBytes bytes, as @c DecodeKernel::decode describes. Host memory
-     * that @p runs references may be reused when this returns. Device buffers
-     * must stay valid until the work on this stream completes.
+     * @p kernel must come from this device's @c chooseDecodeShards.
+     * @p scratch_d must hold @p scratchBytes bytes laid out per
+     * @c BatchChoices. @p descriptors_h may be reused after this call returns;
+     * all device buffers must remain valid until the stream completes.
      *
-     * @returns Success, or a kernel's error, after which earlier work may still
-     * be running, so the caller must synchronize this stream before freeing its
-     * buffers. A kernel's @c temporaryLibraryLimitation becomes
+     * @returns Success, or a kernel error (synchronization is required before
+     * freeing device buffers). Converts @c temporaryLibraryLimitation to
      * @c transform_executionFailure.
      */
-    ZL_Report decodeBatch(
+    ZL_Report launchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes) const;
 
@@ -273,10 +272,12 @@ class Device {
             void* native,
             poly::span<const Stream> branches) noexcept;
 
-    // Runs the kernel. A runtime can override it to add work around each batch.
-    virtual ZL_Report doDecodeBatch(
+    // Runs the kernel. A runtime can override it to add work around each
+    // batch.
+    virtual ZL_Report doLaunchBatch(
             const DecodeKernel& kernel,
-            poly::span<const BoundCodecRun> runs,
+            const BatchChoices& choices,
+            poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
             void* native);
