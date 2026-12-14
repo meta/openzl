@@ -166,14 +166,26 @@ describe('RatioSpeedCharts', () => {
     });
     const {container} = await renderPlotted([RESULTS[0], measurement]);
 
+    // The first candidate is the higher and slower of the two, so its tooltip
+    // opens upward and hangs right of it, and it lists both speeds although
+    // the chart plots only one.
     fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[0]);
-    expect(await screen.findByRole('group', {name: 'OpenZL serial #1'})).toBeInTheDocument();
-    expect(screen.queryByRole('button', {name: 'Download compressor'})).not.toBeInTheDocument();
+    const tooltip = await screen.findByRole('group', {name: 'OpenZL serial #1'});
+    expect(tooltip).toHaveAttribute('data-placement', 'above');
+    expect(tooltip).toHaveAttribute('data-align', 'start');
+    expect(tooltip).toHaveTextContent('15235.00×');
+    expect(tooltip).toHaveTextContent('38 MB/s');
+    expect(tooltip).toHaveTextContent('200 MB/s');
+    expect(screen.queryByRole('button', {name: 'Download trained compressor'})).not.toBeInTheDocument();
     expect(screen.queryByText(/zli compress/)).not.toBeInTheDocument();
 
     fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[1]);
-    const button = await screen.findByRole('button', {name: 'Download compressor'});
-    expect(screen.getByText('zli compress <input> --compressor <trained-compressor>')).toBeInTheDocument();
+    const button = await screen.findByRole('button', {name: 'Download trained compressor'});
+    expect(button.closest('[data-placement]')).toHaveAttribute('data-placement', 'below');
+    expect(button.closest('[data-placement]')).toHaveAttribute('data-align', 'end');
+    expect(screen.getByText('Run this yourself').nextElementSibling).toHaveTextContent(
+      'zli compress <input> --compressor <trained-compressor>',
+    );
     expect(screen.queryByText(/--level/)).not.toBeInTheDocument();
     vi.useFakeTimers();
     fireEvent.click(button);
@@ -201,8 +213,10 @@ describe('RatioSpeedCharts', () => {
     ]);
 
     fireEvent.mouseEnter(container.querySelectorAll('.recharts-scatter-symbol')[0]);
-    expect(await screen.findByText('zli compress <input> --profile serial --level 6')).toBeInTheDocument();
-    expect(screen.queryByRole('button', {name: 'Download compressor'})).not.toBeInTheDocument();
+    expect((await screen.findByText('Run this yourself')).nextElementSibling).toHaveTextContent(
+      'zli compress <input> --profile serial --level 6',
+    );
+    expect(screen.queryByRole('button', {name: 'Download trained compressor'})).not.toBeInTheDocument();
   });
 
   it('hides the point card on Escape', async () => {
