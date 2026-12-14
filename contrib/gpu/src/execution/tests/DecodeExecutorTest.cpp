@@ -77,6 +77,14 @@ uint64_t* failureWord()
     return &word;
 }
 
+/// Failure outputs for the tests that read neither buffer. The test device
+/// uses host memory as device memory.
+FailureOutputs failureOutputs()
+{
+    static uint32_t frameStatuses[64] = {};
+    return { .word_d = failureWord(), .frameStatuses_d = frameStatuses };
+}
+
 /// The native streams that the recording device gives its branches.
 std::array<int, 8>& branchMarkers()
 {
@@ -224,7 +232,7 @@ ZL_Report launchRecorded(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t*,
+        FailureOutputs,
         void* stream)
 {
     return record(
@@ -241,7 +249,7 @@ ZL_Report launchSmall(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t*,
+        FailureOutputs,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -500,7 +508,7 @@ ZL_Report mergeAndLaunch(
             merged.value(),
             launches,
             scratch.span(),
-            failureWord(),
+            failureOutputs(),
             executor);
 }
 
@@ -637,7 +645,7 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
             merged,
             launches,
             scratch.span(),
-            failureWord());
+            failureOutputs());
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -813,7 +821,7 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
                     merged,
                     launches,
                     scratch.span(),
-                    failureWord())),
+                    failureOutputs())),
             ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(
             ZL_errorCode(launchDecodes(
@@ -821,15 +829,16 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
                     merged,
                     launches,
                     { nullScratch_d, merged.scratch.bytes },
-                    failureWord())),
+                    failureOutputs())),
             ZL_ErrorCode_parameter_invalid);
     EXPECT_TRUE(device.events.empty());
 }
 
-TEST(DecodeExecutorTest, RejectsABadFailureWord)
+TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
 {
-    // Kernels set the failure word with a 64-bit atomic. This fails if
-    // launchDecodes launches anything with a null or unaligned word.
+    // Kernels set the failure word with a 64-bit atomic and the frame status
+    // array with 32-bit atomics. This fails if launchDecodes launches anything
+    // with a null or unaligned word, or with a null or unaligned array.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -840,21 +849,28 @@ TEST(DecodeExecutorTest, RejectsABadFailureWord)
     const MergedBatches merged           = valueOf(mergeDecodeShards(decodes));
     const AlignedBuffer scratch{ merged.scratch.bytes,
                                  merged.scratch.alignment };
-    const DecodeLaunch launches[] = { only.launch() };
-    uint64_t words[2]             = {};
-    uint64_t* const badWords[]    = {
-        nullptr,
-        reinterpret_cast<uint64_t*>(reinterpret_cast<std::byte*>(words) + 4),
+    const DecodeLaunch launches[]     = { only.launch() };
+    uint64_t words[2]                 = {};
+    uint32_t entries[2]               = {};
+    const FailureOutputs badOutputs[] = {
+        { .word_d = nullptr, .frameStatuses_d = entries },
+        { .word_d = reinterpret_cast<uint64_t*>(
+                  reinterpret_cast<std::byte*>(words) + 4),
+          .frameStatuses_d = entries },
+        { .word_d = words, .frameStatuses_d = nullptr },
+        { .word_d          = words,
+          .frameStatuses_d = reinterpret_cast<uint32_t*>(
+                  reinterpret_cast<std::byte*>(entries) + 2) },
     };
     device.events.clear();
 
-    for (uint64_t* const failure_d : badWords) {
+    for (const FailureOutputs& failure : badOutputs) {
         ZL_Report const result = launchDecodes(
                 device.defaultStream(),
                 merged,
                 launches,
                 scratch.span(),
-                failure_d);
+                failure);
 
         EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     }

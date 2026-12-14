@@ -2046,12 +2046,17 @@ gpu::DecodeKernelTable floatDeconstructTestKernels(
                             },
                     .describe =
                             [](const gpu::BatchChoices&,
-                               poly::span<const gpu::BoundCodecRun>,
+                               poly::span<const gpu::BoundCodecRun> runs,
                                poly::span<std::byte> descriptors_h) {
-                                std::fill(
-                                        descriptors_h.begin(),
-                                        descriptors_h.end(),
-                                        std::byte{ 0 });
+                                // Each descriptor is the frame index of its
+                                // run.
+                                for (size_t r = 0; r < runs.size(); ++r) {
+                                    std::memcpy(
+                                            descriptors_h.data()
+                                                    + r * sizeof(uint32_t),
+                                            &runs[r].info.frameIndex,
+                                            sizeof(uint32_t));
+                                }
                                 return ZL_returnSuccess();
                             },
                     .launch = launch,
@@ -2064,7 +2069,7 @@ ZL_Report launchNothing(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t*,
+        gpu::FailureOutputs,
         void*)
 {
     return ZL_returnSuccess();
@@ -2076,7 +2081,7 @@ ZL_Report launchFails(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t*,
+        gpu::FailureOutputs,
         void*)
 {
     return ZL_returnError(ZL_ErrorCode_transform_executionFailure);
@@ -2167,12 +2172,12 @@ TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
 
 TEST(GPUDecompressTest, DCtxRejectsBadFailureOutputsBeforeAnyWork)
 {
-    // Kernels set the failure word with a 64-bit atomic, and the device writes
-    // the frame status array in 32-bit entries. So a call with a null or
-    // unaligned word, or a null or unaligned array, must fail before it copies,
-    // allocates, initializes the statuses, or launches, and no enqueued work
-    // can use them. The first frame has only a device copy, so parsing it would
-    // copy it to the host.
+    // Kernels set the failure word with a 64-bit atomic and the frame status
+    // array with 32-bit atomics. So a call with a null or unaligned word, or a
+    // null or unaligned array, must fail before it copies, allocates,
+    // initializes the statuses, or launches, and no enqueued work can use
+    // them. The first frame has only a device copy, so parsing it would copy
+    // it to the host.
     const std::string values     = patternOf(3000, 5);
     const std::string frame      = makeStoredFrame(values);
     const ZL_GPU_Frame sources[] = {
@@ -2223,10 +2228,10 @@ ZL_Report launchAndReportFrame7(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t* failure_d,
+        gpu::FailureOutputs failure,
         void*)
 {
-    *failure_d = kFrame7Corrupt;
+    *failure.word_d = kFrame7Corrupt;
     return ZL_returnSuccess();
 }
 
@@ -2270,6 +2275,115 @@ TEST(GPUDecompressTest, CApiGivesTheKernelsTheCallersFailureWord)
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(failure, kFrame7Corrupt);
+}
+
+/// Reports corruption in frame 2 and a short source in frame 4, as kernels
+/// that find bad data in both frames do: each report sets the word and the
+/// frame's entry only if they hold 0. The frame indices come from the
+/// descriptors, which @c floatDeconstructTestKernels writes from the bound
+/// runs.
+ZL_Report launchAndReportFrames2And4(
+        const gpu::BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
+        void*,
+        size_t,
+        gpu::FailureOutputs failure,
+        void*)
+{
+    std::vector<std::pair<uint32_t, ZL_ErrorCode>> reports;
+    for (size_t d = 0; d + sizeof(uint32_t) <= descriptors_h.size();
+         d += sizeof(uint32_t)) {
+        uint32_t frame = 0;
+        std::memcpy(&frame, descriptors_h.data() + d, sizeof(frame));
+        if (frame == 2) {
+            reports.emplace_back(2, ZL_ErrorCode_corruption);
+            reports.emplace_back(2, ZL_ErrorCode_srcSize_tooSmall);
+        } else if (frame == 4) {
+            reports.emplace_back(4, ZL_ErrorCode_srcSize_tooSmall);
+        }
+    }
+    for (const auto& [frame, code] : reports) {
+        if (*failure.word_d == 0) {
+            *failure.word_d = (uint64_t{ code } << 32) | frame;
+        }
+        if (failure.frameStatuses_d != nullptr
+            && failure.frameStatuses_d[frame] == 0) {
+            failure.frameStatuses_d[frame] = code;
+        }
+    }
+    return ZL_returnSuccess();
+}
+
+TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
+{
+    // Planning rejects frame 0, and the kernel reports frames 2 and 4. All
+    // three errors must appear by input index in the device array, and the
+    // word holds the first kernel report. The rejected frame comes first, so
+    // the input index of each planned frame differs from its position among
+    // the planned frames. This fails if the call drops a planning rejection or
+    // a kernel report from the array, if a run carries its position among the
+    // planned frames, if the result counts the rejected frame, or if a failed
+    // frame changes the outputs of the other frames.
+    const std::string bf16Frame = makeBf16DeconstructFrame(patternOf(100, 3));
+    const std::vector<std::string> values       = { patternOf(300, 1),
+                                                    patternOf(200, 2),
+                                                    patternOf(400, 4) };
+    const std::vector<std::string> storedFrames = {
+        makeStoredFrame(values[0]),
+        makeStoredFrame(values[1]),
+        makeStoredFrame(values[2]),
+    };
+    const std::string legacy     = makeLegacyFrame();
+    const ZL_GPU_Frame sources[] = {
+        gpu::testkit::hostFrame(bytes(legacy)),
+        gpu::testkit::hostFrame(bytes(storedFrames[0])),
+        gpu::testkit::hostFrame(bytes(bf16Frame)),
+        gpu::testkit::hostFrame(bytes(storedFrames[1])),
+        gpu::testkit::hostFrame(bytes(bf16Frame)),
+        gpu::testkit::hostFrame(bytes(storedFrames[2])),
+    };
+    const std::vector<size_t> capacities = { 50, 300, 100, 200, 100, 400 };
+    CountingDevice device{ floatDeconstructTestKernels(
+            launchAndReportFrames2And4) };
+    device.movesBytes = true;
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+    std::vector<std::string> decoded;
+    std::vector<poly::span<std::byte>> dsts_d;
+    decoded.reserve(capacities.size());
+    dsts_d.reserve(capacities.size());
+    for (const size_t capacity : capacities) {
+        decoded.emplace_back(capacity, 'z');
+    }
+    for (std::string& output : decoded) {
+        dsts_d.emplace_back(
+                reinterpret_cast<std::byte*>(output.data()), output.size());
+    }
+    uint64_t failure               = 0;
+    std::vector<uint32_t> statuses = { 99, 98, 0, 0, 0, 0 };
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                      .frameStatuses_d = statuses.data() };
+
+    ZL_Report const result =
+            dctx.decompress(dsts_d, {}, decodeStatus, sources, nullptr);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(ZL_validResult(result), 5u);
+    EXPECT_EQ(ZL_GPU_failureCode(failure), ZL_ErrorCode_corruption);
+    EXPECT_EQ(ZL_GPU_failureFrameIndex(failure), 2u);
+    EXPECT_EQ(
+            statuses,
+            (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
+                                    0,
+                                    ZL_ErrorCode_corruption,
+                                    0,
+                                    ZL_ErrorCode_srcSize_tooSmall,
+                                    0 }));
+    for (const size_t f : { 1, 3, 5 }) {
+        EXPECT_EQ(decoded[f], values[f / 2]) << "frame " << f;
+    }
+    EXPECT_EQ(decoded[0], std::string(50, 'z'));
 }
 
 TEST(GPUDecompressTest, DCtxWithoutADeviceFailsTheCall)

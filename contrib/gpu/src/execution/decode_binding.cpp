@@ -19,7 +19,7 @@ namespace {
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
  * codec run, with the shape and storage size of each of its streams, its codec
- * header, and its frame's format version.
+ * header, and its frame's format version and index in the original call.
  *
  * It reads no device memory and needs no addresses. So planning can choose a
  * kernel for every run before anything is allocated (binding, part 1). It also
@@ -58,6 +58,7 @@ Result<DecodeInfo> buildInfo(
         if (header == nullptr) {
             ZL_ERR(logicError, "Prepared chunk has no frame header");
         }
+        ZL_ERR_IF_GT(chunk.frameIndex, UINT32_MAX, parameter_invalid);
         formatVersions.push_back(header->formatVersion);
     }
 
@@ -97,6 +98,7 @@ Result<DecodeInfo> buildInfo(
                                         info.outputs }
                                         .subspan(
                                                 firstOutput, run.outputs.count),
+                        .frameIndex = static_cast<uint32_t>(chunk.frameIndex),
                 });
     }
     return info;

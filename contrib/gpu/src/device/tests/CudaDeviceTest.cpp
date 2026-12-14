@@ -190,7 +190,7 @@ ZL_Report failWithoutCudaCall(
         poly::span<const std::byte>,
         void*,
         size_t,
-        uint64_t*,
+        FailureOutputs,
         void*)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -207,6 +207,7 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
                                 .launch = failWithoutCudaCall };
     const std::byte descriptor{};
     uint64_t failure                     = 0;
+    uint32_t frameStatus                 = 0;
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
@@ -217,7 +218,7 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
             poly::span<const std::byte>{ &descriptor, 1 },
             nullptr,
             0,
-            &failure);
+            { .word_d = &failure, .frameStatuses_d = &frameStatus });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);

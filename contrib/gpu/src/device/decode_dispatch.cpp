@@ -3,7 +3,6 @@
 #include "contrib/gpu/src/device/decode_dispatch.hpp"
 
 #include <cstddef>
-#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -72,7 +71,7 @@ ZL_Report launchBatchWith(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t* failure_d,
+        FailureOutputs failure,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -80,7 +79,7 @@ ZL_Report launchBatchWith(
         return ZL_returnSuccess();
     }
     ZL_Report const result = kernel.launch(
-            choices, descriptors_h, scratch_d, scratchBytes, failure_d, stream);
+            choices, descriptors_h, scratch_d, scratchBytes, failure, stream);
     // The caller reads temporaryLibraryLimitation as "nothing enqueued",
     // which stops being true once a kernel runs.
     ZL_ERR_IF(

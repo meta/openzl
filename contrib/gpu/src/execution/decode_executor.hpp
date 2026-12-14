@@ -205,8 +205,9 @@ struct DecodeLaunch {
  * same order.
  * @param scratch_d Combined device scratch buffer aligned and sized per
  * @c merged.scratch. Must remain valid until all decodes complete.
- * @param failure_d The failure word that every launch gets (see
- * @c DecodeKernel::launch). Must remain valid until all decodes complete.
+ * @param failure The failure word and the frame status array that every
+ * launch gets (see @c DecodeKernel::launch). Must remain valid until all
+ * decodes complete.
  * @param executor Runs per-decode binding and descriptor writing; only the
  * calling thread touches @p stream.
  * @returns Total decompressed bytes across all outputs of all decodes.
@@ -214,7 +215,7 @@ struct DecodeLaunch {
  * @c integerOverflow, a kernel @c describe error, or @c parameter_invalid if:
  * - @p launches.size() does not match the number of decodes in @p merged.
  * - @p scratch_d is smaller than @c merged.scratch or misaligned.
- * - @p failure_d is null or not aligned to 8 bytes.
+ * - @p failure does not meet @c hasValidFailureOutputs.
  * - Any launch has the wrong chunk or output count, a misaligned output
  *   buffer, or an undersized/misaligned workspace.
  * After launch begins, returns @c allocation or a device error; earlier work
@@ -226,7 +227,7 @@ ZL_Report launchDecodes(
         const MergedBatches& merged,
         poly::span<const DecodeLaunch> launches,
         poly::span<std::byte> scratch_d,
-        uint64_t* failure_d,
+        FailureOutputs failure,
         const Executor& executor = Executor{});
 
 } // namespace openzl::gpu

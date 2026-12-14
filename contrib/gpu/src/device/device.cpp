@@ -31,14 +31,13 @@ ZL_Report Stream::launchBatch(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t* failure_d) const
+        FailureOutputs failure) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(
-            failure_d == nullptr
-                    || reinterpret_cast<uintptr_t>(failure_d) % 8 != 0,
+            !hasValidFailureOutputs(failure),
             parameter_invalid,
-            "The failure word is null or not aligned to 8 bytes");
+            "Invalid failure outputs for a decode launch");
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
@@ -48,7 +47,7 @@ ZL_Report Stream::launchBatch(
             descriptors_h,
             scratch_d,
             scratchBytes,
-            failure_d,
+            failure,
             native_);
 }
 
@@ -187,7 +186,7 @@ ZL_Report Device::doLaunchBatch(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t* failure_d,
+        FailureOutputs failure,
         void* native)
 {
     return launchBatchWith(
@@ -196,7 +195,7 @@ ZL_Report Device::doLaunchBatch(
             descriptors_h,
             scratch_d,
             scratchBytes,
-            failure_d,
+            failure,
             native);
 }
 

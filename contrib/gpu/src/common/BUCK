@@ -20,14 +20,29 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
-# How a decode kernel reports bad data to the failure word of its call.
+# How a decode kernel reports bad data to the failure outputs of its call.
 cpp_library(
     # @autodeps-skip
     name = "failure_word",
     headers = relative_headers(["failure_word.cuh"]),
     header_namespace = "",
-    exported_deps = ["../../../..:zstronglib"],
+    exported_deps = [
+        "../../../..:zstronglib",
+        ":codec_decode_execution",
+    ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Failure outputs for the CUDA kernel tests that read only the failure word.
+cpp_library(
+    # @autodeps-skip
+    name = "unread_frame_statuses",
+    srcs = ["tests/unread_frame_statuses.cpp"],
+    headers = relative_headers(["tests/unread_frame_statuses.h"]),
+    header_namespace = "",
+    deps = [":cuda_error"],
+    exported_deps = [":codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
@@ -52,6 +67,7 @@ cpp_unittest(
     ),
     deps = [
         "../../../..:zstronglib",
+        "../decompress:decompress",
         "../device:cuda_device",
         "../device:device",
         "fbsource//third-party/googletest:gtest",

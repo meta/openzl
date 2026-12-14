@@ -17,6 +17,7 @@
 #include "contrib/gpu/src/codecs/float_deconstruct/tests/bf16_test_frames.h"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/common/wire_format.h"
@@ -164,7 +165,10 @@ ZL_Report decodeBatch(
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ZL_Report const result               = testkit::launchRuns(
-            device->defaultStream(), kernel, runs, failure_d.get());
+            device->defaultStream(),
+            kernel,
+            runs,
+            testkit::withUnreadFrameStatuses(failure_d.get()));
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     EXPECT_EQ(failureWordOf(failure_d), 0u);
     return result;
@@ -278,7 +282,10 @@ TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
     ZL_Report const result = testkit::launchRuns(
-            device->defaultStream(), kernel, batch.runs, failure_d.get());
+            device->defaultStream(),
+            kernel,
+            batch.runs,
+            testkit::withUnreadFrameStatuses(failure_d.get()));
 
     EXPECT_FALSE(ZL_isError(result));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);

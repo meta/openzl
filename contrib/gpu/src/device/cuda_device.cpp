@@ -455,7 +455,7 @@ class CudaDevice final : public Device {
             poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
-            uint64_t* failure_d,
+            FailureOutputs failure,
             void* native) override
     {
         // Clears only an error that the batch set. An error that the caller
@@ -467,7 +467,7 @@ class CudaDevice final : public Device {
                 descriptors_h,
                 scratch_d,
                 scratchBytes,
-                failure_d,
+                failure,
                 native);
         if (cudaPeekAtLastError() != pending) {
             clearLastError();

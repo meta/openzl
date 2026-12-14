@@ -39,20 +39,13 @@ using FrameInfoPtr =
 
 /**
  * Checks the device status buffers of a call of @p numFrames frames. Kernels
- * set the word with a 64-bit atomic, and its low 32 bits hold a frame index.
- * The device writes the frame status array in 32-bit entries.
+ * set them with atomics, and the low 32 bits of the word hold a frame index.
  */
-ZL_Report checkStatusOutputs(
-        const ZL_GPU_DecodeStatus& status,
-        size_t numFrames)
+ZL_Report checkFailureOutputs(const FailureOutputs& failure, size_t numFrames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(
-            status.failure_d == nullptr
-                    || reinterpret_cast<uintptr_t>(status.failure_d) % 8 != 0
-                    || status.frameStatuses_d == nullptr
-                    || reinterpret_cast<uintptr_t>(status.frameStatuses_d) % 4
-                            != 0,
+            !hasValidFailureOutputs(failure),
             parameter_invalid,
             "The failure word or the frame status array is null or "
             "unaligned");
@@ -62,6 +55,12 @@ ZL_Report checkStatusOutputs(
             parameter_invalid,
             "A call takes at most UINT32_MAX frames");
     return ZL_returnSuccess();
+}
+
+FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
+{
+    return { .word_d          = status.failure_d,
+             .frameStatuses_d = status.frameStatuses_d };
 }
 
 /**
@@ -1214,8 +1213,8 @@ ZL_Report buffersOfTask(
  * @param dstSizes Receives each frame's decompressed byte size on success (0
  * for a rejected frame), or is empty if the caller does not need per-frame
  * sizes.
- * @param status The status outputs of the call. Every launch gets its failure
- * word.
+ * @param failure The failure word and the frame status array of the call,
+ * which every launch gets.
  */
 ZL_Report launchDecompress(
         const Stream& stream,
@@ -1223,7 +1222,7 @@ ZL_Report launchDecompress(
         const DecompressPlan& plan,
         poly::span<const poly::span<std::byte>> dsts_d,
         poly::span<size_t> dstSizes,
-        const ZL_GPU_DecodeStatus& status,
+        FailureOutputs failure,
         DeviceMemoryProvider& deviceMemory,
         const Executor& executor)
 {
@@ -1258,7 +1257,7 @@ ZL_Report launchDecompress(
                 : poly::span<std::byte>{ block_d + offset, size };
     };
     ZL_ERR_IF_ERR(stream.initializeDecodeStatuses(
-            status.frameStatuses_d,
+            failure.frameStatuses_d,
             plan.frameStatuses_h,
             frames.frames.size()));
     std::vector<const std::byte*> frames_d;
@@ -1285,7 +1284,7 @@ ZL_Report launchDecompress(
             plan.merged,
             launches,
             blockSlice(scratchOffset, scratch.bytes),
-            status.failure_d,
+            failure,
             executor);
     ZL_ERR_IF_ERR(report);
     if (!dstSizes.empty()) {
@@ -1313,8 +1312,9 @@ ZL_Report decompressChunks(
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const size_t numFrames = frames.frames.size();
-    ZL_ERR_IF_ERR(checkStatusOutputs(status, numFrames));
+    const size_t numFrames       = frames.frames.size();
+    const FailureOutputs failure = failureOutputsOf(status);
+    ZL_ERR_IF_ERR(checkFailureOutputs(failure, numFrames));
     ZL_ERR_IF_NE(
             dsts_d.size(),
             numFrames,
@@ -1333,7 +1333,7 @@ ZL_Report decompressChunks(
     if (plan.value().decodes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
         launched = stream.initializeDecodeStatuses(
-                status.frameStatuses_d,
+                failure.frameStatuses_d,
                 plan.value().frameStatuses_h,
                 numFrames);
     } else {
@@ -1343,7 +1343,7 @@ ZL_Report decompressChunks(
                 plan.value(),
                 dsts_d,
                 dstSizes,
-                status,
+                failure,
                 deviceMemory,
                 executor);
     }
@@ -1635,7 +1635,7 @@ ZL_Report DCtx::decompress(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
     ZL_ERR_IF(frames.empty(), parameter_invalid, "A call needs a frame");
-    ZL_ERR_IF_ERR(checkStatusOutputs(status, frames.size()));
+    ZL_ERR_IF_ERR(checkFailureOutputs(failureOutputsOf(status), frames.size()));
     ZL_ERR_IF_NE(
             dsts_d.size(),
             frames.size(),

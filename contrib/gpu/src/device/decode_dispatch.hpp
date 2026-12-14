@@ -61,7 +61,7 @@ ZL_Report launchBatchWith(
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
-        uint64_t* failure_d,
+        FailureOutputs failure,
         void* stream);
 
 } // namespace openzl::gpu

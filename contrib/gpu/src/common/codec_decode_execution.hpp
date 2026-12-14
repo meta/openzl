@@ -47,6 +47,8 @@ struct CodecRunInfo {
     poly::span<const std::byte> codecHeader_h;
     poly::span<const InputStreamInfo> inputs;
     poly::span<const OutputStreamInfo> outputs;
+    /// Index of this run's frame in the original decode call.
+    uint32_t frameIndex = 0;
 };
 
 /**
@@ -147,6 +149,26 @@ constexpr size_t extraScratchOffset(
 }
 
 /**
+ * Where the kernels of a call report bad data. See @c ZL_GPU_DCtx_decompress
+ * for the caller's contract.
+ */
+struct FailureOutputs {
+    /// The failure word: one @c uint64_t in device memory, aligned to 8 bytes.
+    uint64_t* word_d = nullptr;
+    /// The frame status array: one entry per frame of the call in device
+    /// memory, aligned to 4 bytes.
+    uint32_t* frameStatuses_d = nullptr;
+};
+
+/// Checks that @p failure has both buffers and that they are aligned.
+inline bool hasValidFailureOutputs(const FailureOutputs& failure) noexcept
+{
+    return failure.word_d != nullptr && failure.frameStatuses_d != nullptr
+            && reinterpret_cast<uintptr_t>(failure.word_d) % 8 == 0
+            && reinterpret_cast<uintptr_t>(failure.frameStatuses_d) % 4 == 0;
+}
+
+/**
  * One implementation of a codec on a device runtime.
  *
  * A device lists candidate kernels for each codec in preference order (for
@@ -222,23 +244,21 @@ struct DecodeKernel {
      *
      * Must not allocate device memory; store temporary data in @p scratch_d.
      *
-     * @p failure_d is the failure word of the call (see
-     * @c ZL_GPU_DCtx_decompress), in device memory and aligned to 8 bytes. If
-     * the decode finds bad data in a run, it sets the word to
-     * `(uint64_t(code) << 32) | frameIndex` with one atomic compare-and-swap
-     * from 0, so the first failure stays. @c code is a @c ZL_ErrorCode other
-     * than 0, and @c frameIndex is the index of the run's frame in the call.
-     * A CUDA kernel calls @c reportDecodeFailure in
-     * @c common/failure_word.cuh to do this. The decode does nothing else with
-     * the word: it does not clear the word, wait for it, or stop early when the
-     * word is set.
+     * @p failure meets @c hasValidFailureOutputs. If a run finds bad data,
+     * the decode reports it with the code and the run's
+     * @c CodecRunInfo::frameIndex: it sets the failure word if the word holds
+     * 0, and the frame's status if the entry holds 0. A
+     * CUDA kernel calls @c reportDecodeFailure in @c common/failure_word.cuh
+     * to do this. The decode does nothing else with the word or the statuses:
+     * it does not read, clear, or wait for them, and a failure does not stop
+     * other work.
      */
     ZL_Report (*launch)(
             const BatchChoices& choices,
             poly::span<const std::byte> descriptors_h,
             void* scratch_d,
             size_t scratchBytes,
-            uint64_t* failure_d,
+            FailureOutputs failure,
             void* stream);
 };
 
