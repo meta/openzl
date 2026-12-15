@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 // AUTO-GENERATED FILE - DO NOT EDIT MANUALLY
 //
 // Generated from SDDL2 parse test assembly files (.asm)

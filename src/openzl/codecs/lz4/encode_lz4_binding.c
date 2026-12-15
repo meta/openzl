@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 #include <limits.h>
 
 #include "openzl/codecs/lz4/encode_lz4_binding.h"

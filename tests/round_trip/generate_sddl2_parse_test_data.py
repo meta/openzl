@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 """
 Generate C++ header file with bytecode constants for SDDL2 parse round-trip tests.
 
@@ -70,6 +72,8 @@ def generate_header(asm_files, output_path, assemble):
 
     # Header
     lines = [
+        "// Copyright (c) Meta Platforms, Inc. and affiliates.",
+        "",
         "// AUTO-GENERATED FILE - DO NOT EDIT MANUALLY",
         "//",
         "// Generated from SDDL2 parse test assembly files (.asm)",
