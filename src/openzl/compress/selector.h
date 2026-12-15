@@ -6,6 +6,9 @@
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/shared/portability.h"
 #include "openzl/zl_compress.h" // ZL_CCtx, ZL_Report
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_selector.h"
 
 ZL_BEGIN_C_DECLS

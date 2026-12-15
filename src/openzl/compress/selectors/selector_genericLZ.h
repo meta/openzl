@@ -3,7 +3,10 @@
 #ifndef ZSTRONG_COMPRESS_SELECTORS_SELECTOR_GENERICLZ_H
 #define ZSTRONG_COMPRESS_SELECTORS_SELECTOR_GENERICLZ_H
 
+#include <stddef.h>
+
 #include "openzl/shared/portability.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_selector.h" // ZL_SelectorDesc
 
 ZL_BEGIN_C_DECLS

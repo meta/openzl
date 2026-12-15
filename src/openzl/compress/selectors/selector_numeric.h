@@ -3,9 +3,14 @@
 #ifndef ZSTRONG_COMPRESS_SELECTORS_SELECTOR_NUMERIC_H
 #define ZSTRONG_COMPRESS_SELECTORS_SELECTOR_NUMERIC_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/compress/selectors/transformer/generic_numeric_ops.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_selector.h"
 
 ZL_BEGIN_C_DECLS

@@ -3,14 +3,19 @@
 #ifndef OPENZL_DECOMPRESS_DECODER_FUSION_H
 #define OPENZL_DECOMPRESS_DECODER_FUSION_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "openzl/common/allocation.h"
+#include "openzl/common/assertion.h"
 #include "openzl/common/buffer_internal.h"
 #include "openzl/common/map.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/decompress/decode_frameheader.h"
 #include "openzl/decompress/dtransforms.h"
+#include "openzl/zl_buffer.h"
 #include "openzl/zl_errors.h"
 #include "openzl/zl_opaque_types.h"
 
