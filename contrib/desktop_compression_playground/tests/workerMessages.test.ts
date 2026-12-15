@@ -10,7 +10,7 @@ const TRAINED_JOB = {
   iterations: 5,
   compressor: 'OpenZL',
   profile: 'serial',
-  training: {paretoFrontier: true, candidates: 10},
+  training: {paretoFrontier: true, candidates: 10, maxTimeSecs: 5},
 };
 
 const RESULT = {

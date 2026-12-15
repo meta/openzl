@@ -24,6 +24,7 @@ const trainingSchema = z
     {
       paretoFrontier: z.literal(true, {error: TRAINING}),
       candidates: z.int({error: TRAINING}).min(1, TRAINING),
+      maxTimeSecs: z.int({error: TRAINING}).min(0, TRAINING).optional(),
     },
     {error: TRAINING},
   )
