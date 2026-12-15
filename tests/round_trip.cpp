@@ -5,6 +5,9 @@
  * compressed size.
  */
 
+#include <stdint.h>
+#include <stdlib.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -13,6 +16,12 @@
 
 #include "openzl/codecs/rolz/decode_rolz_kernel.h"
 #include "openzl/codecs/rolz/encode_rolz_kernel.h"
+#include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h"
+#include "openzl/common/logging.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
 #include "tools/fileio/fileio.h"
 
 #include "openzl/zl_compress.h"

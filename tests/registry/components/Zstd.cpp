@@ -3,10 +3,23 @@
 #ifndef ZSTD_STATIC_LINKING_ONLY
 #    define ZSTD_STATIC_LINKING_ONLY
 #endif
+
+#include <stddef.h>
+#include <array>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include <zstd.h>
 
+#include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/codecs/Zstd.hpp"
+#include "openzl/zl_version.h"
+#include "tests/datagen/DataGen.h"
 #include "tests/datagen/structures/CompressibleStringProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 #include "tests/utils.h"
