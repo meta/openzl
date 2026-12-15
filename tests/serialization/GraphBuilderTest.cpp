@@ -68,6 +68,9 @@ TEST_F(GraphBuilderTest, testGraphBuiltIsSerializable)
         builder.buildCompressor();
         auto serialized = compressor.serialize();
         Compressor deserializedCompressor;
+        for (const auto& component : getAllOpenZLComponents()) {
+            component->registerComponent(deserializedCompressor);
+        }
         deserializedCompressor.deserialize(serialized);
     }
 }
