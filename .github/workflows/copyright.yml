@@ -1,0 +1,22 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+name: copyright
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev, master, actionsTest]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  check-copyright:
+    name: Copyright Headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that every source file has the copyright header
+        run: python3 scripts/copyright.py --check

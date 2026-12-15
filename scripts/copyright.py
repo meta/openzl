@@ -2,7 +2,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 
+import argparse
 import os
+import sys
 from typing import Optional, Tuple
 
 COPYRIGHT = "Copyright (c) Meta Platforms, Inc. and affiliates."
@@ -18,6 +20,9 @@ SUFFIX_TO_COMMENT = {
     ".hpp": "//",
     ".c": "//",
     ".h": "//",
+    ".cu": "//",
+    ".cuh": "//",
+    ".cjs": "//",
     ".py": "#",
     ".pyi": "#",
     ".sh": "#",
@@ -44,7 +49,6 @@ SUFFIX_TO_COMMENT = {
 
 DIRS = [
     "benchmark",
-    "build",
     "cli",
     "contrib",
     "cpp",
@@ -63,15 +67,14 @@ DIRS = [
 ]
 
 FILES = [
-    ".autodeps.toml",
     "BUCK",
     "CMakeLists.txt",
     "Makefile",
-    "corpus_download.sh",
-    "corpus_upload.sh",
     "defs.bzl",
-    "PACKAGE",
 ]
+
+# Internal-only files are absent from the GitHub checkout.
+OPTIONAL_FILES = ["PACKAGE"]
 
 EXCLUDE_PREFIXES = {
     "src/openzl/fse/",
@@ -98,6 +101,7 @@ EXCLUDE_SUFFIXES = [
     "pdqsort-inl.h",
     "/xxhash.h",
     ".zlc",
+    ".bin",
     ".prettierignore",
     ".prettierrc",
     "yarn.lock",
@@ -133,21 +137,28 @@ def get_comment_syntax(file: str) -> Optional[Tuple[str, str]]:
         return None
 
 
-def handle_file(file: str) -> None:
+def handle_file(file: str, check: bool) -> bool:
+    """
+    Gives the file the copyright header. In check mode, the file is left as
+    is. Returns False if the file's header was or would be changed.
+    """
     with open(file, "rb") as f:
         src = f.read()
 
     try:
         src = src.decode()
     except UnicodeDecodeError:
-        print(f"Skipping {file} due to UnicodeDecodeError")
-        return
+        if not check:
+            print(f"Skipping {file} due to UnicodeDecodeError")
+        return True
 
     comment_syntax = get_comment_syntax(file)
     if comment_syntax is None:
-        print(f"Skipping {file} due to unknown suffix")
-        return
+        if not check:
+            print(f"Skipping {file} due to unknown suffix")
+        return True
     comment_begin, comment_end = comment_syntax
+    original = src
 
     dst = ""
 
@@ -172,7 +183,7 @@ def handle_file(file: str) -> None:
         print(
             f"Skipping {file} due to incorrect comment character in copyright line: {maybe_copyright}"
         )
-        return
+        return False
 
     dst += f"{comment_begin} {COPYRIGHT}"
     if comment_end is not None:
@@ -185,22 +196,52 @@ def handle_file(file: str) -> None:
 
     assert COPYRIGHT in dst
 
-    with open(file, "w") as f:
-        f.write(dst)
+    if dst == original:
+        return True
+
+    if check:
+        print(f"Missing or incorrect copyright header: {file}")
+    else:
+        with open(file, "w") as f:
+            f.write(dst)
+    return False
 
 
-def main() -> None:
-    for file in FILES:
-        handle_file(os.path.join(ROOT, file))
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=f"Gives every OpenZL source file the header: {COPYRIGHT}"
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Report files without the header instead of fixing them, and exit 1 if there are any",
+    )
+    args = parser.parse_args()
+
+    paths = [os.path.join(ROOT, file) for file in FILES]
+    for file in OPTIONAL_FILES:
+        path = os.path.join(ROOT, file)
+        if os.path.exists(path):
+            paths.append(path)
+
     for directory in DIRS:
         for dirpath, _dirnames, filenames in os.walk(os.path.join(ROOT, directory)):
             for file in filenames:
                 path = os.path.join(dirpath, file)
-                if exclude_file(path):
-                    continue
+                if not exclude_file(path):
+                    paths.append(path)
 
-                handle_file(path)
+    ok = True
+    for path in paths:
+        ok = handle_file(path, args.check) and ok
+
+    if args.check and not ok:
+        print(
+            "Run `python3 scripts/copyright.py` to fix the headers, and fix skipped files by hand."
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
