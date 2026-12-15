@@ -12,9 +12,16 @@
 #ifndef ZSTRONG_COMMON_BUFFER_H
 #define ZSTRONG_COMMON_BUFFER_H
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "openzl/common/assertion.h"
 #include "openzl/common/cursor.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

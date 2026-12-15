@@ -2,6 +2,8 @@
 #ifndef ZSTRONG_COMMON_LIMITS_H
 #define ZSTRONG_COMMON_LIMITS_H
 
+#include <stddef.h>
+
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS

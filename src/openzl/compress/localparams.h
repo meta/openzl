@@ -3,9 +3,14 @@
 #ifndef ZSTRONG_COMPRESS_LOCALPARAMS_H
 #define ZSTRONG_COMPRESS_LOCALPARAMS_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/shared/portability.h"
 #include "openzl/zl_compressor.h" // ZL_LocalParams
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
 
 ZL_BEGIN_C_DECLS
 

@@ -3,8 +3,12 @@
 #ifndef OPENZL_DICT_DICT_H
 #define OPENZL_DICT_DICT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/zl_dict.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 
 #if defined(__cplusplus)
 extern "C" {

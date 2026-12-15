@@ -7,6 +7,8 @@
 #include <stdint.h> /* uint64_t, int64_t */
 
 #include "openzl/common/assertion.h"
+#include "openzl/common/logging.h"
+#include "openzl/zl_macro_helpers.h"
 
 /*
  * Return the first value that requires more than half of the source element's

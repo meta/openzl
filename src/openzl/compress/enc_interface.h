@@ -3,13 +3,17 @@
 #ifndef ZSTRONG_COMPRESS_CBINDING_H
 #define ZSTRONG_COMPRESS_CBINDING_H
 
+#include <stddef.h>
+
 #include "openzl/common/allocation.h"
 #include "openzl/compress/cnode.h"          // CNode
 #include "openzl/compress/compress_types.h" // InternalTypedTransform_Desc
 #include "openzl/compress/rtgraphs.h"       // RTNodeID
 #include "openzl/compress/trStates.h"       // TrStates
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 

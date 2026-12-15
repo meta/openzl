@@ -3,9 +3,12 @@
 #ifndef ZSTRONG_COMPRESS_TRSTATES_H
 #define ZSTRONG_COMPRESS_TRSTATES_H
 
+#include <stddef.h>
+
 #include "openzl/common/map.h"
 #include "openzl/compress/cnode.h" // CNode
 #include "openzl/shared/portability.h"
+#include "openzl/shared/xxhash.h"
 #include "openzl/zl_ctransform.h" // ZL_CodecStateManager
 
 ZL_BEGIN_C_DECLS

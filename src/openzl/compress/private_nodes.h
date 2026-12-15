@@ -8,6 +8,9 @@
 #ifndef ZSTRONG_PRIVATE_NODES_H
 #define ZSTRONG_PRIVATE_NODES_H
 
+#include "openzl/zl_graphs.h"
+#include "openzl/zl_nodes.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_public_nodes.h"
 
 #if defined(__cplusplus)
