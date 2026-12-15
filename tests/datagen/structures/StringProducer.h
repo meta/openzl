@@ -2,8 +2,14 @@
 
 #pragma once
 
+#include <stddef.h>
+#include <memory>
+#include <ostream>
+#include <string>
+
 #include "tests/datagen/DataProducer.h"
 #include "tests/datagen/distributions/StringLengthDistribution.h"
+#include "tests/datagen/random_producer/RandWrapper.h"
 
 namespace openzl::tests::datagen {
 

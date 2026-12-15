@@ -2,8 +2,16 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
+#include <memory>
 #include <numeric>
+#include <random>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "tests/datagen/distributions/UniformDistribution.h"
 #include "tests/datagen/random_producer/PRNGWrapper.h"
