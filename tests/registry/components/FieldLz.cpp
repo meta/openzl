@@ -1,8 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/cpp/codecs/FieldLz.hpp"
+#include <stddef.h>
+#include <stdint.h>
+#include <memory>
+
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/codecs/FieldLz.hpp"
+#include "tests/datagen/DataGen.h"
 #include "tests/datagen/structures/CompressibleVectorProducer.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 
