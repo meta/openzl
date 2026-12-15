@@ -1,1 +1,3 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 This is not valid proto syntax !It should cause a parse error.

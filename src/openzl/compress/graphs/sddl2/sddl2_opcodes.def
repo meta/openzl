@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 # OpenZL VM Instruction Set Definition
 #
 # Single source of truth for SDDL2 VM opcodes - used by:
