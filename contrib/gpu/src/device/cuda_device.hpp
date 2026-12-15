@@ -13,16 +13,15 @@ namespace openzl::gpu {
  * thread when each operation starts.
  *
  * The caller makes the right device current and passes streams that belong to
- * it. Creation does not access the CUDA runtime, and neither does the
- * destruction of a device that never allocated. Operations never change the
- * current device.
+ * it. Creation and destruction do not access the CUDA runtime. Operations
+ * never change the current device.
  *
- * Each device owns one private memory pool for each CUDA device that it
- * allocates on, and creates the pool at its first allocation there. A pool
- * keeps the memory of freed blocks for later allocations of the same device.
- * Destroying the device does not wait for queued work: work that is queued
- * before a free can still use the freed block, and each pool returns its
- * memory to the driver after the frees of its blocks complete. The devices do
+ * All devices of the process share one private memory pool for each CUDA
+ * device. The first allocation on a CUDA device creates its pool, and the
+ * process never destroys it. A pool keeps the memory of freed blocks for later
+ * allocations of every device, so its reserved memory does not shrink until
+ * the process exits. Destroying a device does not wait for queued work: work
+ * that is queued before a free can still use the freed block. The devices do
  * not use or change the default memory pool of the process. An allocation and
  * its free also work on a stream that is being captured into a graph, even
  * when the allocation creates the pool.
