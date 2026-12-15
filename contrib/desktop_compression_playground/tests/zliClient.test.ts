@@ -117,6 +117,7 @@ describe('measureOpenZL', () => {
       [1, 2, 3, 11].map((compressedSize, index) => ({
         candidate: {index: index + 1, total: 4},
         measurement: {...MEASUREMENT, compressedSize},
+        serializedCompressor: new TextEncoder().encode(String(compressedSize)),
       })),
     );
   });
