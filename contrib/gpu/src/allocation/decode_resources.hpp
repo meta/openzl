@@ -50,8 +50,10 @@ ZL_Report checkOutputBuffers(
  * Places @p size bytes at the first multiple of @p alignment, a power of two,
  * at or after @p end, and moves @p end past them.
  *
- * @returns The offset of the bytes, or @c integerOverflow if their end does
- * not fit in @c size_t, after which @p end is unchanged.
+ * @returns The offset of the bytes; @c logicError if @p alignment is not a
+ * power of two, which is a library bug because the alignments come from the
+ * decoder's allocation layouts; or @c integerOverflow if their end does not fit
+ * in @c size_t. After an error, @p end is unchanged.
  */
 ZL_Report placeAligned(size_t size, size_t alignment, size_t& end);
 
@@ -59,7 +61,8 @@ ZL_Report placeAligned(size_t size, size_t alignment, size_t& end);
  * Bytes of one buffer that holds every workspace arena of @p layout, in layout
  * order, each at the next offset that is a multiple of its alignment.
  *
- * @returns The size, 0 if the layout has no workspace arena, or
+ * @returns The size, 0 if the layout has no workspace arena; @c logicError if
+ * the alignment of a workspace arena is not a power of two; or
  * @c integerOverflow if the size does not fit in @c size_t.
  */
 ZL_Report workspaceSizeOf(const AllocationLayout& layout);
@@ -85,7 +88,8 @@ class DecodeResources {
      * @param layout It must outlive the result.
      * @returns The resources; an error of @c checkOutputBuffers for the
      * output buffers; @c parameter_invalid if the workspace buffer is null or
-     * the workspace arenas do not fit in it; or @c integerOverflow if the
+     * the workspace arenas do not fit in it; @c logicError if the alignment of
+     * a workspace arena is not a power of two; or @c integerOverflow if the
      * workspace size does not fit in @c size_t.
      */
     static Result<DecodeResources> create(

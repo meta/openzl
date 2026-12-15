@@ -34,6 +34,11 @@ size_t paddingTo(size_t offset, size_t alignment)
 ZL_Report placeAligned(size_t size, size_t alignment, size_t& end)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            alignment == 0 || !ZL_isPow2(alignment),
+            logicError,
+            "The alignment %zu is not a power of two",
+            alignment);
     size_t offset = 0;
     size_t newEnd = 0;
     ZL_ERR_IF(
