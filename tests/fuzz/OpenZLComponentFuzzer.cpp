@@ -1,4 +1,4 @@
-// (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/common/limits.h"
 #include "openzl/cpp/CCtx.hpp"

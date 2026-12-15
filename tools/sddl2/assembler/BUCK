@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 load("../../../defs.bzl", "zs_cxxbinary", "zs_cxxlibrary")
 
 oncall("data_compression")
