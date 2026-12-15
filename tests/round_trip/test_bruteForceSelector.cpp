@@ -1,5 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -10,12 +11,23 @@
 #include <gtest/gtest.h>
 
 #include "openzl/common/debug.h"
+#include "openzl/common/errors_internal.h"
 #include "openzl/compress/cctx.h"
 #include "openzl/compress/codec_output_cache.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/zl_codec_output_cache.h"
+#include "openzl/zl_common_types.h"
 #include "openzl/zl_compress.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_decompress.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_graph_api.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
 #include "openzl/zl_segmenter.h"
+#include "openzl/zl_version.h"
 
 using namespace testing;
 namespace openzl::tests {
