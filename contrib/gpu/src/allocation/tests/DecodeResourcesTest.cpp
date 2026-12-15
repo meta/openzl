@@ -354,14 +354,19 @@ TEST(PlaceAlignedTest, RejectsAnEndThatDoesNotFitInSizeT)
 
 TEST(PlaceAlignedTest, RejectsAnAlignmentThatIsNotAPowerOfTwo)
 {
-    // This fails if placeAligned accepts an alignment of 0 or one that is not
-    // a power of two, which computes a wrong offset.
-#if ZL_ENABLE_ASSERT
+    // The alignments come from the decoder's own layouts, so a bad one is a
+    // library bug. Core aborts on a logicError in builds with asserts and
+    // returns it in other builds. This fails if placeAligned accepts an
+    // alignment of 0 or one that is not a power of two, which computes a wrong
+    // offset, or if it changes the end after the error.
     size_t end = 10;
-    EXPECT_DEATH((void)placeAligned(4, 0, end), "isPow2");
-    EXPECT_DEATH((void)placeAligned(4, 6, end), "isPow2");
+#if ZL_ENABLE_ASSERT
+    EXPECT_DEATH((void)placeAligned(4, 0, end), "not a power of two");
+    EXPECT_DEATH((void)placeAligned(4, 6, end), "not a power of two");
 #else
-    GTEST_SKIP() << "Builds without ZL_ASSERT do not check the alignment.";
+    EXPECT_EQ(ZL_errorCode(placeAligned(4, 0, end)), ZL_ErrorCode_logicError);
+    EXPECT_EQ(ZL_errorCode(placeAligned(4, 6, end)), ZL_ErrorCode_logicError);
+    EXPECT_EQ(end, 10);
 #endif
 }
 
