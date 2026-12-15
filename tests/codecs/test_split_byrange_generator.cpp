@@ -9,10 +9,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <span>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_split.h"
 #include "openzl/openzl.hpp"
 #include "tests/codecs/test_codec.h"
 #include "tests/datagen/DataGen.h"

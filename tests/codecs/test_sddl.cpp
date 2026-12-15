@@ -1,14 +1,32 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_store.h"
+#include "openzl/common/allocation.h"
+#include "openzl/common/errors_internal.h"
 #include "openzl/compress/graphs/sddl/simple_data_description_language.h"
 #include "openzl/compress/graphs/sddl/simple_data_description_language_source_code.h"
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Exception.hpp"
+#include "openzl/shared/string_view.h"
+#include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_graph_api.h"
 #include "openzl/zl_portability.h"
-
-#include "openzl/zl_reflection.h"
+#include "openzl/zl_version.h"
 
 #include "openzl/cpp/CCtx.hpp"
 #include "openzl/cpp/Compressor.hpp"
