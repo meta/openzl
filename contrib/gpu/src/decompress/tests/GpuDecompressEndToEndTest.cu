@@ -379,6 +379,97 @@ TEST(GpuDecompressEndToEndTest, OneCallAcceptsTheNullStream)
     EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input);
 }
 
+__global__ void spinForNanoseconds(unsigned long long duration)
+{
+    unsigned long long start = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    unsigned long long now = start;
+    while (now - start < duration) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    }
+}
+
+/// Enqueues on @p stream a kernel that takes every thread slot of every SM of
+/// the current device for about @p milliseconds.
+void occupyEverySm(cudaStream_t stream, unsigned long long milliseconds)
+{
+    constexpr int kThreads = 256;
+    int device             = 0;
+    int sms                = 0;
+    int threadsPerSm       = 0;
+    ZL_CUDA_CHECK(cudaGetDevice(&device));
+    ZL_CUDA_CHECK(cudaDeviceGetAttribute(
+            &sms, cudaDevAttrMultiProcessorCount, device));
+    ZL_CUDA_CHECK(cudaDeviceGetAttribute(
+            &threadsPerSm, cudaDevAttrMaxThreadsPerMultiProcessor, device));
+    const int blocks = sms * (threadsPerSm / kThreads);
+    spinForNanoseconds<<<blocks, kThreads, 0, stream>>>(
+            milliseconds * 1000 * 1000);
+    ZL_CUDA_CHECK(cudaGetLastError());
+}
+
+TEST(GpuDecompressEndToEndTest, RepeatedOneCallsReturnBeforeTheirFreesRun)
+{
+    // Each ZL_CUDA_decompress call creates and destroys its own device, and
+    // returns before the GPU runs the call's cudaFreeAsync. A kernel on
+    // another stream fills every SM, so each decode and its free are still
+    // queued when the call returns. If the backend destroys a memory pool
+    // while a free from that pool is still queued, an affected driver (seen
+    // with 580.126.09) crashes in a later cudaMemPoolDestroy.
+    constexpr int kCalls               = 6;
+    const std::vector<uint16_t> values = test::makeBf16Values(5000, 3);
+    const std::string input            = bytesOf(values);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID bf16 = compressor.buildStaticGraph(
+            nodes::BFloat16Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    const std::string frame = testkit::makeFrameWithGraph(
+            compressor,
+            nodes::ConvertSerialToNumLE16{}(compressor, bf16),
+            Input::refSerial(input.data(), input.size()));
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame.data(),
+                               .srcSize = frame.size() };
+    const DevicePtr<std::byte> dst_d = deviceAlloc<std::byte>(input.size());
+    void* const dsts_d[]             = { dst_d.get() };
+    const size_t capacity            = input.size();
+    const CudaStream stream;
+    const CudaStream busy;
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            failure_d.get(), 0, sizeof(uint64_t), stream.get()));
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get() };
+    // With lazy module loading, the first decode loads its kernel, and that
+    // load waits for the GPU. So that decode runs before any busy kernel.
+    ASSERT_FALSE(ZL_isError(ZL_CUDA_decompress(
+            dsts_d, &capacity, nullptr, &source, 1, &status, stream.get())));
+    int queuedAtReturn = 0;
+
+    for (int call = 0; call < kCalls; ++call) {
+        occupyEverySm(busy.get(), 5);
+        ZL_CUDA_CHECK(
+                cudaMemsetAsync(dst_d.get(), 0, input.size(), stream.get()));
+        const ZL_Report result = ZL_CUDA_decompress(
+                dsts_d, &capacity, nullptr, &source, 1, &status, stream.get());
+        if (cudaStreamQuery(stream.get()) == cudaErrorNotReady) {
+            ++queuedAtReturn;
+        }
+
+        ASSERT_FALSE(ZL_isError(result))
+                << "call " << call << ": "
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+        EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input)
+                << "call " << call;
+    }
+
+    // The crash needs a pool destruction after an earlier one with a queued
+    // free, so at least two calls must return with their work queued.
+    EXPECT_GE(queuedAtReturn, 2);
+}
+
 /**
  * Decodes the frame of @p frame_h, which has only a host copy, into @p dst_d,
  * which holds @p capacity bytes, with ZL_GPU_DCtx_decompress, @p status,

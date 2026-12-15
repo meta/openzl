@@ -111,10 +111,15 @@ cudaError_t createPrivatePool(int device, cudaMemPool_t& pool)
 }
 
 /**
- * The private pool of each CUDA device that one @c CudaDevice allocates on, by
- * device ordinal. The first call to @c ofCurrentDevice sizes the table, so a
- * device that never allocates never accesses the CUDA runtime, at its
- * creation or at its destruction.
+ * The private pool of each CUDA device, by device ordinal, for the whole
+ * process. The first allocation on a CUDA device creates its pool. Every later
+ * @c CudaDevice and call reuses the memory that the pool keeps.
+ *
+ * The backend never destroys a pool, so the reserved memory of a pool does not
+ * shrink until the process exits. Queued work can still use a block whose
+ * cudaFreeAsync has not run. The CUDA documentation allows cudaMemPoolDestroy
+ * in that state. But after such a destruction, a later cudaMemPoolDestroy of
+ * another pool can crash in the driver (seen with driver 580.126.09).
  */
 class PrivatePools {
    public:
@@ -123,33 +128,7 @@ class PrivatePools {
     PrivatePools& operator=(const PrivatePools&) = delete;
     PrivatePools(PrivatePools&&)                 = delete;
     PrivatePools& operator=(PrivatePools&&)      = delete;
-
-    ~PrivatePools()
-    {
-        if (pools_.empty()) {
-            return;
-        }
-        // Queued work can still use a block whose cudaFreeAsync has not
-        // completed. cudaMemPoolDestroy is still safe: it returns at once, and
-        // CUDA releases the memory of the pool when no block of the pool is
-        // unfreed or still being freed. During a stream capture in global
-        // mode, the runtime rejects the destruction of a pool and invalidates
-        // the capture, so the destruction also runs in relaxed mode.
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        const bool relaxed =
-                cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
-        for (std::atomic<cudaMemPool_t>& slot : pools_) {
-            cudaMemPool_t const pool = slot.load(std::memory_order_relaxed);
-            if (pool != nullptr && cudaMemPoolDestroy(pool) != cudaSuccess) {
-                clearLastError();
-            }
-        }
-        if (relaxed) {
-            (void)cudaThreadExchangeStreamCaptureMode(&mode);
-        } else {
-            clearLastError();
-        }
-    }
+    ~PrivatePools()                              = delete;
 
     /**
      * Sets @p pool to the private pool of the current device, and creates the
@@ -163,6 +142,17 @@ class PrivatePools {
     std::atomic<bool> sized_{ false };
     std::vector<std::atomic<cudaMemPool_t>> pools_;
 };
+
+/**
+ * The private pools of the process. The object is never destroyed, so a
+ * @c CudaDevice that a static object owns can still allocate during static
+ * destruction.
+ */
+PrivatePools& processPools()
+{
+    static PrivatePools& pools = *new PrivatePools();
+    return pools;
+}
 
 cudaError_t PrivatePools::ofCurrentDevice(cudaMemPool_t& pool)
 {
@@ -482,7 +472,7 @@ class CudaDevice final : public Device {
             void*& ptr_d) override
     {
         return allocateOnCurrentDevice(
-                pools_,
+                processPools(),
                 size,
                 alignment,
                 static_cast<cudaStream_t>(native),
@@ -555,9 +545,6 @@ class CudaDevice final : public Device {
     {
         return joinOnCurrentDevice(static_cast<cudaStream_t>(native), branches);
     }
-
-   private:
-    PrivatePools pools_;
 };
 
 } // namespace

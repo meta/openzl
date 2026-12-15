@@ -23,14 +23,14 @@ extern "C" {
  * changes the current device. The CUDA runtime and driver must be version 12.8
  * or newer.
  *
- * Each device allocates from private memory pools that it owns, one for each
- * CUDA device that it decompresses on. Its first allocation on a CUDA device
- * creates that pool. A pool keeps the memory of freed blocks for later
- * decompressions with the same device. To reuse that memory, keep the device.
- * `ZL_GPU_Device_free` does not wait for the work that earlier decompressions
- * enqueued. That work can still use memory from the pools. Each pool returns
- * its memory to the driver after that work completes. The devices do not use
- * or change the default memory pool of the process.
+ * All devices of the process share one private memory pool for each CUDA
+ * device. The first allocation on a CUDA device creates its pool, and the pool
+ * stays until the process exits. A pool keeps the memory of freed blocks for
+ * later decompressions with every device, so its reserved memory does not
+ * shrink until the process exits. `ZL_GPU_Device_free` does not access the
+ * CUDA runtime and does not wait for the work that earlier decompressions
+ * enqueued. That work can still use memory from the pools. The devices do not
+ * use or change the default memory pool of the process.
  *
  * @return Pointer to new device, or NULL on error
  */
@@ -46,9 +46,10 @@ ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
  * per-call provider, which frees its device memory in the order of @p stream
  * before this function returns.
  *
- * Each call creates and frees its own device, and with it the device's memory
- * pool, so no memory is reused from one call to the next. To decode many
- * batches, keep one device from `ZL_GPU_Device_createCuda` and one context.
+ * Each call creates and frees its own device. The memory pool of the CUDA
+ * device outlives that device, so later calls reuse its memory. To decode many
+ * batches without a new device and context for each one, keep one device from
+ * `ZL_GPU_Device_createCuda` and one context.
  *
  * @param status The status outputs of the call, with device buffers of the
  * current device, as `ZL_GPU_DCtx_decompress` describes them.

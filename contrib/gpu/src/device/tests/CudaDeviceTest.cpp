@@ -559,8 +559,9 @@ TEST(CudaDeviceTest, LeavesTheDefaultPoolUnchanged)
 TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
 {
     // A per-call provider allocates and frees a block with these two
-    // operations. The first allocation of the device creates its private pool
-    // during a capture in global mode.
+    // operations. If the process has not allocated on this CUDA device before,
+    // the first allocation creates the private pool during a capture in global
+    // mode.
     constexpr size_t kSize = 4096;
     std::vector<std::byte> expected(kSize);
     for (size_t i = 0; i < kSize; ++i) {
@@ -629,69 +630,42 @@ TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
     }
 }
 
-TEST(CudaDeviceTest, GivesEachDeviceItsOwnPool)
+TEST(CudaDeviceTest, SharesOnePoolAcrossDevices)
 {
-    constexpr size_t kSize               = 4096;
-    const std::unique_ptr<Device> first  = makeCurrentCudaDevice();
-    const std::unique_ptr<Device> second = makeCurrentCudaDevice();
-    ASSERT_NE(first, nullptr);
-    ASSERT_NE(second, nullptr);
-    void* firstBlock_d  = nullptr;
-    void* secondBlock_d = nullptr;
-
-    ASSERT_FALSE(ZL_isError(
-            first->defaultStream().allocate(kSize, 256, firstBlock_d)));
-    ASSERT_FALSE(ZL_isError(
-            second->defaultStream().allocate(kSize, 256, secondBlock_d)));
-    const cudaMemPool_t firstPool  = poolOf(firstBlock_d);
-    const cudaMemPool_t secondPool = poolOf(secondBlock_d);
-    first->defaultStream().deallocate(firstBlock_d);
-    second->defaultStream().deallocate(secondBlock_d);
-    ZL_CUDA_CHECK(cudaStreamSynchronize(nullptr));
-
-    EXPECT_NE(firstPool, secondPool);
-}
-
-/// The free memory of the current GPU. Other processes also change it.
-size_t freeGpuMemory()
-{
-    size_t free  = 0;
-    size_t total = 0;
-    ZL_CUDA_CHECK(cudaMemGetInfo(&free, &total));
-    return free;
-}
-
-TEST(CudaDeviceTest, ReturnsThePoolMemoryWhenDestroyed)
-{
-    // Other processes on the GPU can allocate between the two reads, so the
-    // test reads just before and just after the destruction, makes three
-    // tries, and requires only half the reserved memory of the pool.
-    constexpr size_t kSize = size_t{ 256 } << 20;
-    constexpr int kTries   = 3;
+    // A per-call device, as in ZL_CUDA_decompress, reuses the memory that an
+    // earlier destroyed device kept. This fails if each device gets its own
+    // pool, or if destroying a device releases the pool memory.
+    constexpr size_t kSize = size_t{ 1 } << 20;
     cudaStream_t native    = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    bool returned = false;
+    std::unique_ptr<Device> first = makeCurrentCudaDevice();
+    ASSERT_NE(first, nullptr);
+    std::optional<Stream> firstStream;
+    ASSERT_FALSE(ZL_isError(first->wrapStream(native, firstStream)));
+    void* firstBlock_d = nullptr;
+    ASSERT_FALSE(ZL_isError(firstStream->allocate(kSize, 256, firstBlock_d)));
+    const cudaMemPool_t firstPool = poolOf(firstBlock_d);
+    ASSERT_NE(firstPool, nullptr);
+    firstStream->deallocate(firstBlock_d);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+    firstStream.reset();
+    first.reset();
+    const uint64_t reservedAfterDestruction =
+            poolAttribute(firstPool, cudaMemPoolAttrReservedMemCurrent);
 
-    for (int attempt = 0; attempt < kTries && !returned; ++attempt) {
-        std::unique_ptr<Device> device = makeCurrentCudaDevice();
-        ASSERT_NE(device, nullptr);
-        std::optional<Stream> stream;
-        ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
-        void* block_d = nullptr;
-        ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
-        const cudaMemPool_t pool = poolOf(block_d);
-        stream->deallocate(block_d);
-        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
-        const uint64_t reserved =
-                poolAttribute(pool, cudaMemPoolAttrReservedMemCurrent);
-        ASSERT_GE(reserved, kSize);
-        const size_t freeBefore = freeGpuMemory();
-        device.reset();
-        returned = freeGpuMemory() >= freeBefore + reserved / 2;
-    }
+    const std::unique_ptr<Device> second = makeCurrentCudaDevice();
+    ASSERT_NE(second, nullptr);
+    std::optional<Stream> secondStream;
+    ASSERT_FALSE(ZL_isError(second->wrapStream(native, secondStream)));
+    void* secondBlock_d = nullptr;
+    ASSERT_FALSE(ZL_isError(secondStream->allocate(kSize, 256, secondBlock_d)));
+    const cudaMemPool_t secondPool = poolOf(secondBlock_d);
+    secondStream->deallocate(secondBlock_d);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
-    EXPECT_TRUE(returned);
+    EXPECT_GE(reservedAfterDestruction, kSize);
+    EXPECT_EQ(secondPool, firstPool);
 }
 
 /// Holds a stream until the test releases it, or for at most 10 seconds, so a
@@ -714,8 +688,7 @@ void CUDART_CB waitForRelease(void* hold)
 TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
 {
     // The hold keeps the stream busy until the device is destroyed, so the
-    // memset and the copy through the freed block run after the destruction
-    // of its pool.
+    // memset and the copy through the freed block run after the destruction.
     constexpr size_t kSize = size_t{ 1 } << 20;
     std::byte* pinned_h    = nullptr;
     ZL_CUDA_CHECK(cudaMallocHost(&pinned_h, kSize));
@@ -755,7 +728,7 @@ TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
 
 TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
 {
-    // The allocation before the capture gives the device a pool to destroy.
+    // The device allocates before the capture, and is destroyed inside it.
     constexpr size_t kSize              = 4096;
     const DevicePtr<std::byte> output_d = deviceAlloc<std::byte>(4);
     cudaStream_t native                 = nullptr;
