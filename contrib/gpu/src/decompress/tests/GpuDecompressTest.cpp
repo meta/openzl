@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -73,12 +74,16 @@ class CountingDevice final : public gpu::Device {
         return ZL_returnSuccess();
     }
 
-    ZL_Report doAllocate(size_t size, size_t, void*, void*& ptr_d) override
+    ZL_Report doAllocate(size_t size, size_t alignment, void*, void*& ptr_d)
+            override
     {
         ++allocations;
         lastAllocatedSize = size;
-        ptr_d             = std::malloc(size);
-        return ZL_returnSuccess();
+        // The mock must honor the workspace alignment, just like a device.
+        const size_t padded = size + (alignment - size % alignment) % alignment;
+        ptr_d               = std::aligned_alloc(alignment, padded);
+        return ptr_d != nullptr ? ZL_returnSuccess()
+                                : ZL_returnError(ZL_ErrorCode_allocation);
     }
 
     void doDeallocate(void* ptr_d, void* native) noexcept override

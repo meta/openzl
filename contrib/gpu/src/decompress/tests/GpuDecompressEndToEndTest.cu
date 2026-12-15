@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -19,7 +20,9 @@
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/testkit/frame_factory.h"
+#include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/openzl.hpp"
 
 namespace openzl::gpu {
@@ -59,6 +62,49 @@ TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructInTwoChunks)
 
     ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
     EXPECT_EQ(decoded, bytesOf(values));
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesDeltaIntInTwoChunks)
+{
+    // Different widths and starting offsets exercise both bindings in the
+    // same call. The public API currently requires a serial frame result.
+    constexpr size_t kFirstBytes  = 32768 + 2;
+    constexpr size_t kSecondBytes = 40960 + 8;
+    std::string values(kFirstBytes + kSecondBytes, '\0');
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<char>((37 * i) ^ (i / 128));
+    }
+
+    Compressor compressor;
+    const auto delta = compressor.buildStaticGraph(
+            nodes::DeltaInt::node, { graphs::Store{}() });
+    const auto width2 = nodes::ConvertSerialToNumLE{ 2 }(compressor, delta);
+    const auto width8 = nodes::ConvertSerialToNumLE{ 8 }(compressor, delta);
+    const auto input  = Input::refSerial(values);
+    const auto frame  = testkit::makeMultiChunkFrame(
+            compressor,
+            { { kFirstBytes, width2 }, { kSecondBytes, width8 } },
+            input);
+    ASSERT_TRUE(testkit::decompressedEquals(frame, input));
+    const auto codecs = testkit::standardCodecsPerChunk(frame);
+    ASSERT_EQ(codecs.size(), 2u);
+    for (const auto& chunk : codecs) {
+        ASSERT_EQ(
+                std::count(
+                        chunk.begin(),
+                        chunk.end(),
+                        ZL_StandardTransformID_delta_int),
+                1);
+    }
+
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+    const auto device = testkit::decompressOnGpu(frame, values.size(), code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(device, values);
+    const auto host =
+            testkit::decompressHostFrameOnGpu(frame, values.size(), code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(host, values);
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)

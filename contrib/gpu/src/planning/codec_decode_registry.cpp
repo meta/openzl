@@ -7,6 +7,7 @@
 
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
+#include "contrib/gpu/src/codecs/delta/plan_delta_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -15,6 +16,8 @@ namespace {
 
 constexpr auto kRegistry = [] {
     std::array<DecodeCodecPlanner, ZL_StandardTransformID_end> registry{};
+    registry[ZL_StandardTransformID_delta_int] = { kDeltaMinFormatVersion,
+                                                   planDeltaOutputs };
     registry[ZL_StandardTransformID_convert_serial_to_struct] = {
         3, planConversionOutputs
     };
