@@ -6,120 +6,536 @@
 
 #include "contrib/gpu/src/codecs/delta/decode_delta.cuh"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <type_traits>
-
-#include <cub/block/block_scan.cuh>
 
 #include "contrib/gpu/src/common/cuda_launch.cuh"
 
 namespace openzl::gpu {
 namespace {
 
-constexpr int kThreads      = 128;
-constexpr uint32_t kMaxGrid = 65535;
+constexpr unsigned kWarp     = 32;
+constexpr unsigned kWarpMask = 0xffffffffu;
+constexpr unsigned kThreads  = 128;
+constexpr unsigned kWarps    = kThreads / kWarp;
+
+template <typename Value>
+using DeltaSum = std::conditional_t<sizeof(Value) == 8, uint64_t, uint32_t>;
 
 template <typename T>
-__device__ __forceinline__ bool alignedFor(const void* ptr)
+__device__ __forceinline__ unsigned alignmentOffset(const void* ptr)
 {
-    return reinterpret_cast<uintptr_t>(ptr) % alignof(T) == 0;
+    return reinterpret_cast<uintptr_t>(ptr) & (alignof(T) - 1);
 }
 
-template <typename T>
-__device__ __forceinline__ T loadValue(const uint8_t* src, bool aligned)
+template <typename Sum>
+__device__ __forceinline__ Sum warpPrefix(Sum value)
 {
-    if (aligned) {
-        return *reinterpret_cast<const T*>(src);
+    const unsigned lane = threadIdx.x % kWarp;
+#pragma unroll
+    for (unsigned offset = 1; offset < kWarp; offset *= 2) {
+        const Sum prior = __shfl_up_sync(kWarpMask, value, offset);
+        // All lanes shuffle, but lanes without a predecessor add nothing.
+        value += lane >= offset ? prior : Sum{ 0 };
     }
-    // Read exactly these bytes, including for a skewed stream with no padding.
-    T value;
-    memcpy(&value, src, sizeof(T));
     return value;
 }
 
-template <typename T>
-__device__ __forceinline__ void storeValue(uint8_t* dst, T value, bool aligned)
+template <typename Value>
+__device__ __forceinline__ Value loadScalar(const uint8_t* src, bool aligned)
 {
     if (aligned) {
-        *reinterpret_cast<T*>(dst) = value;
-    } else {
-        memcpy(dst, &value, sizeof(T));
+        return *reinterpret_cast<const Value*>(src);
+    }
+    // Keep the skewed access explicitly bytewise. NVCC can fold a
+    // fixed-size memcpy and the aligned branch into one wide load.
+    Value value = 0;
+#pragma unroll
+    for (unsigned i = 0; i < sizeof(Value); ++i) {
+        value |= static_cast<Value>(src[i]) << (8 * i);
+    }
+    return value;
+}
+
+template <typename Value>
+__device__ __forceinline__ void
+storeScalar(uint8_t* dst, Value value, bool aligned)
+{
+    if (aligned) {
+        *reinterpret_cast<Value*>(dst) = value;
+        return;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < sizeof(Value); ++i) {
+        dst[i] = static_cast<uint8_t>(value >> (8 * i));
     }
 }
 
-template <typename T>
-__device__ void decodeDeltaRange(const DeltaRange& run)
+// Emit an exclusive prefix for each delta and return the withheld value.
+template <typename Value>
+__device__ __forceinline__ DeltaSum<Value> scanScalars(
+        const uint8_t* src,
+        uint8_t* dst,
+        unsigned count,
+        unsigned lane,
+        bool srcAligned,
+        bool dstAligned,
+        DeltaSum<Value> carry)
 {
-    // Unsigned addition and truncation implement the wire format's modular
-    // arithmetic, including wraparound at both 32 and 64 bits.
-    using Sum  = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
-    using Scan = cub::BlockScan<Sum, kThreads, cub::BLOCK_SCAN_WARP_SCANS>;
-    __shared__ typename Scan::TempStorage scanStorage;
+    using Sum        = DeltaSum<Value>;
+    const Sum delta  = lane < count
+             ? loadScalar<Value>(src + lane * sizeof(Value), srcAligned)
+             : 0;
+    const Sum prefix = warpPrefix(delta);
+    if (lane < count) {
+        storeScalar(
+                dst + lane * sizeof(Value),
+                static_cast<Value>(carry + prefix - delta),
+                dstAligned);
+    }
+    return carry + __shfl_sync(kWarpMask, prefix, kWarp - 1);
+}
 
-    const bool srcAligned = alignedFor<T>(run.src);
-    const bool dstAligned = alignedFor<T>(run.dst);
+// There are fewer than 32 deltas left. Lane 0 writes the withheld value;
+// the other lanes read and reconstruct the rest without touching padding.
+template <typename Value>
+__device__ __forceinline__ void finishTail(
+        const uint8_t* src,
+        uint8_t* dst,
+        unsigned remaining,
+        unsigned lane,
+        bool srcAligned,
+        bool dstAligned,
+        DeltaSum<Value> carry)
+{
+    if (remaining == 0) {
+        if (lane == 0) {
+            storeScalar(dst, static_cast<Value>(carry), dstAligned);
+        }
+        return;
+    }
+    using Sum        = DeltaSum<Value>;
+    const Sum delta  = lane != 0 && lane <= remaining
+             ? loadScalar<Value>(src + (lane - 1) * sizeof(Value), srcAligned)
+             : 0;
+    const Sum prefix = warpPrefix(delta);
+    if (lane <= remaining) {
+        storeScalar(
+                dst + lane * sizeof(Value),
+                static_cast<Value>(carry + prefix),
+                dstAligned);
+    }
+}
+
+template <typename Value>
+__device__ __noinline__ void decodeScalarRun(
+        const uint8_t* src,
+        uint8_t* dst,
+        size_t remaining,
+        unsigned lane,
+        bool srcAligned,
+        bool dstAligned,
+        DeltaSum<Value> carry)
+{
+    for (; remaining >= kWarp; remaining -= kWarp) {
+        carry = scanScalars<Value>(
+                src, dst, kWarp, lane, srcAligned, dstAligned, carry);
+        src += kWarp * sizeof(Value);
+        dst += kWarp * sizeof(Value);
+    }
+    finishTail<Value>(
+            src,
+            dst,
+            static_cast<unsigned>(remaining),
+            lane,
+            srcAligned,
+            dstAligned,
+            carry);
+}
+
+__device__ __forceinline__ void unpack(uint4 packet, uint32_t (&words)[4])
+{
+    words[0] = packet.x;
+    words[1] = packet.y;
+    words[2] = packet.z;
+    words[3] = packet.w;
+}
+
+__device__ __forceinline__ uint4 pack(const uint32_t (&words)[4])
+{
+    return make_uint4(words[0], words[1], words[2], words[3]);
+}
+
+template <typename Packet>
+__device__ __forceinline__ Packet loadRealignmentPacket(const Packet* src)
+{
+    return *src;
+}
+
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+__device__ __forceinline__ void unpack(
+        ulonglong4_32a packet,
+        uint32_t (&words)[8])
+{
+    const unsigned long long pairs[] = {
+        packet.x, packet.y, packet.z, packet.w
+    };
+#    pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        words[2 * j]     = static_cast<uint32_t>(pairs[j]);
+        words[2 * j + 1] = static_cast<uint32_t>(pairs[j] >> 32);
+    }
+}
+
+__device__ __forceinline__ ulonglong4_32a pack(const uint32_t (&words)[8])
+{
+    unsigned long long pairs[4];
+#    pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        pairs[j] = words[2 * j]
+                | (static_cast<unsigned long long>(words[2 * j + 1]) << 32);
+    }
+    return make_ulonglong4_32a(pairs[0], pairs[1], pairs[2], pairs[3]);
+}
+
+__device__ __forceinline__ ulonglong4_32a
+loadRealignmentPacket(const ulonglong4_32a* src)
+{
+    // In the shifted path, keep these accesses explicitly global and wide.
+    ulonglong4_32a value;
+    asm volatile("ld.global.v4.b64 {%0, %1, %2, %3}, [%4];"
+                 : "=l"(value.x), "=l"(value.y), "=l"(value.z), "=l"(value.w)
+                 : "l"(__cvta_generic_to_global(src))
+                 : "memory");
+    return value;
+}
+#endif
+
+template <typename Sum>
+__device__ __forceinline__ Sum scanLaneTotals(Sum total, Sum& carry)
+{
+    const Sum inclusive  = warpPrefix(total);
+    const Sum beforeLane = carry + inclusive - total;
+    carry += __shfl_sync(kWarpMask, inclusive, kWarp - 1);
+    return beforeLane;
+}
+
+template <typename Value, typename Packet>
+__device__ __forceinline__ Packet
+scanPacket(Packet encoded, DeltaSum<Value>& carry)
+{
+    constexpr unsigned kWords = sizeof(Packet) / sizeof(uint32_t);
+    uint32_t words[kWords];
+    unpack(encoded, words);
+
+    // Store the prefix *before* each delta, starting with the header seed.
+    // That keeps vector stores aligned. The scalar tail stores the last carry.
+    if constexpr (sizeof(Value) == 8) {
+        uint64_t beforeValue[kWords / 2];
+        uint64_t total = 0;
+#pragma unroll
+        for (unsigned j = 0; j < kWords / 2; ++j) {
+            beforeValue[j] = total;
+            total += words[2 * j] | (uint64_t{ words[2 * j + 1] } << 32);
+        }
+        const uint64_t beforeLane = scanLaneTotals(total, carry);
+#pragma unroll
+        for (unsigned j = 0; j < kWords / 2; ++j) {
+            const uint64_t before = beforeLane + beforeValue[j];
+            words[2 * j]          = static_cast<uint32_t>(before);
+            words[2 * j + 1]      = static_cast<uint32_t>(before >> 32);
+        }
+    } else {
+        uint32_t beforeWord[kWords];
+        uint32_t total = 0;
+#pragma unroll
+        for (unsigned j = 0; j < kWords; ++j) {
+            beforeWord[j] = total;
+            if constexpr (sizeof(Value) == 1) {
+                // Prefix sums modulo 256 in the four bytes of each word.
+                const uint32_t pair = __vadd4(words[j], words[j] << 8);
+                words[j]            = __vadd4(pair, pair << 16);
+                total += words[j] >> 24;
+            } else if constexpr (sizeof(Value) == 2) {
+                // The high half of the unshifted word cannot affect the
+                // low 16 bits of the modular sum.
+                total += words[j] + (words[j] >> 16);
+            } else {
+                total += words[j];
+            }
+        }
+        const uint32_t beforeLane = scanLaneTotals(total, carry);
+#pragma unroll
+        for (unsigned j = 0; j < kWords; ++j) {
+            const uint32_t before = beforeLane + beforeWord[j];
+            if constexpr (sizeof(Value) == 1) {
+                const uint32_t add = (before & 0xff) * 0x01010101u;
+                words[j]           = __vadd4(words[j] << 8, add);
+            } else if constexpr (sizeof(Value) == 2) {
+                words[j] = __byte_perm(before, before + words[j], 0x5410);
+            } else {
+                words[j] = before;
+            }
+        }
+    }
+    return pack(words);
+}
+
+__device__ __forceinline__ uint4 realignPair(uint4 lo, uint4 hi, unsigned skew)
+{
+    const unsigned shift = (skew & 3u) * 8;
+    const auto slide     = [shift](uint4 words, uint32_t next) {
+        return make_uint4(
+                __funnelshift_r(words.x, words.y, shift),
+                __funnelshift_r(words.y, words.z, shift),
+                __funnelshift_r(words.z, words.w, shift),
+                __funnelshift_r(words.w, next, shift));
+    };
+    switch (skew / sizeof(uint32_t)) {
+        case 1:
+            return slide(make_uint4(lo.y, lo.z, lo.w, hi.x), hi.y);
+        case 2:
+            return slide(make_uint4(lo.z, lo.w, hi.x, hi.y), hi.z);
+        default: // Three whole words.
+            return slide(make_uint4(lo.w, hi.x, hi.y, hi.z), hi.w);
+    }
+}
+
+template <typename Packet, bool kShifted>
+__device__ __forceinline__ Packet loadVectorPacket(
+        const uint8_t* src,
+        unsigned skew,
+        unsigned lane,
+        unsigned packets)
+{
+    const auto* aligned = reinterpret_cast<const Packet*>(src - skew);
+    if constexpr (!kShifted) {
+        return lane < packets ? aligned[lane] : Packet{};
+    } else {
+        if constexpr (std::is_same_v<Packet, uint4>) {
+            if (skew >= sizeof(uint32_t)) {
+                return lane < packets
+                        ? realignPair(aligned[lane], aligned[lane + 1], skew)
+                        : Packet{};
+            }
+        }
+        // A skew of 1–3 bytes needs only the first word of the next packet.
+        // Borrow it from the next lane except at the end of this tile.
+        constexpr unsigned kWords = sizeof(Packet) / sizeof(uint32_t);
+        uint32_t words[kWords];
+        unpack(lane < packets ? loadRealignmentPacket(aligned + lane)
+                              : Packet{},
+               words);
+        const uint32_t next  = __shfl_down_sync(kWarpMask, words[0], 1);
+        const uint32_t last  = lane + 1 == packets
+                 ? *reinterpret_cast<const uint32_t*>(aligned + packets)
+                 : next;
+        const unsigned shift = skew * 8;
+#pragma unroll
+        for (unsigned j = 0; j < kWords - 1; ++j) {
+            words[j] = __funnelshift_r(words[j], words[j + 1], shift);
+        }
+        words[kWords - 1] = __funnelshift_r(words[kWords - 1], last, shift);
+        return pack(words);
+    }
+}
+
+template <typename Packet, bool kShifted>
+__device__ __forceinline__ void storeVectorPacket(Packet* dst, Packet decoded)
+{
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+    if constexpr (kShifted && std::is_same_v<Packet, ulonglong4_32a>) {
+        // As with the corresponding load, keep this a single wide global
+        // access after register realignment.
+        asm volatile("st.global.v4.b64 [%0], {%1, %2, %3, %4};"
+                     :
+                     : "l"(__cvta_generic_to_global(dst)),
+                       "l"(decoded.x),
+                       "l"(decoded.y),
+                       "l"(decoded.z),
+                       "l"(decoded.w)
+                     : "memory");
+        return;
+    }
+#endif
+    *dst = decoded;
+}
+
+template <typename Value, typename Packet, bool kShifted = false>
+__device__ __forceinline__ void decodeVectorRun(
+        const uint8_t* src,
+        uint8_t* dst,
+        size_t remaining,
+        unsigned lane,
+        DeltaSum<Value> carry)
+{
+    static_assert(alignof(Packet) == sizeof(Packet));
+    constexpr unsigned kPacketElts = sizeof(Packet) / sizeof(Value);
+    constexpr unsigned kTileElts   = kWarp * kPacketElts;
+    constexpr unsigned kTileBytes  = kWarp * sizeof(Packet);
+    unsigned skew                  = 0;
+    unsigned trailer               = 0;
+    bool srcAligned                = true;
+    if constexpr (kShifted) {
+        skew       = alignmentOffset<Packet>(src);
+        srcAligned = skew % alignof(Value) == 0;
+        // Reserve enough tail elements that the aligned lookahead load
+        // stays within the payload, even if no padding follows it.
+        const unsigned lookaheadBytes =
+                std::is_same_v<Packet, uint4> && skew >= sizeof(uint32_t)
+                ? sizeof(Packet)
+                : sizeof(uint32_t);
+        trailer = (lookaheadBytes - skew + sizeof(Value) - 1) / sizeof(Value);
+        if (remaining < 2 * kPacketElts + trailer) {
+            decodeScalarRun<Value>(
+                    src, dst, remaining, lane, srcAligned, true, carry);
+            return;
+        }
+        // Peel one packet so the first aligned-down vector read stays in
+        // the payload. The test above leaves a full packet after the peel.
+        carry = scanScalars<Value>(
+                src, dst, kPacketElts, lane, srcAligned, true, carry);
+        src += sizeof(Packet);
+        dst += sizeof(Packet);
+        remaining -= kPacketElts;
+    }
+
+    for (; remaining >= kTileElts + trailer; remaining -= kTileElts) {
+        const Packet encoded =
+                loadVectorPacket<Packet, kShifted>(src, skew, lane, kWarp);
+        const Packet decoded = scanPacket<Value>(encoded, carry);
+        storeVectorPacket<Packet, kShifted>(
+                reinterpret_cast<Packet*>(dst) + lane, decoded);
+        src += kTileBytes;
+        dst += kTileBytes;
+    }
+
+    const auto packets =
+            static_cast<unsigned>((remaining - trailer) / kPacketElts);
+    if (packets != 0) {
+        const Packet encoded =
+                loadVectorPacket<Packet, kShifted>(src, skew, lane, packets);
+        const Packet decoded = scanPacket<Value>(encoded, carry);
+        if (lane < packets) {
+            storeVectorPacket<Packet, kShifted>(
+                    reinterpret_cast<Packet*>(dst) + lane, decoded);
+        }
+        src += packets * sizeof(Packet);
+        dst += packets * sizeof(Packet);
+        remaining -= packets * kPacketElts;
+    }
+
+    if constexpr (kShifted && kPacketElts == kWarp) {
+        // Only a shifted 32-byte packet of byte deltas can leave a full
+        // warp of deltas in the tail, because of the reserved lookahead.
+        if (remaining >= kWarp) {
+            carry = scanScalars<Value>(
+                    src, dst, kWarp, lane, srcAligned, true, carry);
+            src += kWarp;
+            dst += kWarp;
+            remaining -= kWarp;
+        }
+    }
+    finishTail<Value>(
+            src,
+            dst,
+            static_cast<unsigned>(remaining),
+            lane,
+            srcAligned,
+            true,
+            carry);
+}
+
+// Isolate the 16-byte shifted path, including two-packet realignment, from
+// the other packet paths to limit register use.
+template <typename Value>
+__device__ __noinline__ void decodeShifted16ByteRun(
+        const uint8_t* src,
+        uint8_t* dst,
+        size_t remaining,
+        unsigned lane,
+        DeltaSum<Value> carry)
+{
+    decodeVectorRun<Value, uint4, true>(src, dst, remaining, lane, carry);
+}
+
+template <typename Value>
+__device__ __noinline__ void decodeRun(const DeltaRange& run, unsigned lane)
+{
     const uint8_t* src    = run.src;
     uint8_t* dst          = run.dst;
-    size_t remaining      = run.nbElts;
-    Sum carry             = 0;
-    if (run.firstInHeader) {
-        carry = static_cast<Sum>(run.firstValue);
-        if (threadIdx.x == 0) {
-            storeValue(dst, static_cast<T>(carry), dstAligned);
-        }
-        dst += sizeof(T);
-        --remaining;
+    size_t remaining      = run.nbElts - 1;
+    DeltaSum<Value> carry = static_cast<Value>(run.firstValue);
+    if (!run.firstInHeader) {
+        // Normalize legacy runs to the same seed and delta span.
+        carry = loadScalar<Value>(src, alignmentOffset<Value>(src) == 0);
+        src += sizeof(Value);
     }
-    // Legacy runs scan the seed along with the deltas, starting from zero.
-    while (remaining != 0) {
-        const size_t lane = threadIdx.x;
-        const Sum delta   = lane < remaining
-                  ? loadValue<T>(src + lane * sizeof(T), srcAligned)
-                  : 0;
-        Sum prefix, tileTotal;
-        Scan(scanStorage).InclusiveSum(delta, prefix, tileTotal);
-        if (lane < remaining) {
-            storeValue(
-                    dst + lane * sizeof(T),
-                    static_cast<T>(carry + prefix),
-                    dstAligned);
+    const unsigned dstOffset = alignmentOffset<uint4>(dst);
+    if (dstOffset != 0) {
+        const bool srcAligned = alignmentOffset<Value>(src) == 0;
+        const bool dstAligned = alignmentOffset<Value>(dst) == 0;
+        const unsigned peel   = (alignof(uint4) - dstOffset) / sizeof(Value);
+        // A byte-skewed output cannot be vector-aligned by skipping values.
+        if (!dstAligned || remaining < peel) {
+            decodeScalarRun<Value>(
+                    src, dst, remaining, lane, srcAligned, dstAligned, carry);
+            return;
         }
-        // All threads must finish with scan storage before the next tile/run.
-        __syncthreads();
-        if (remaining <= kThreads) {
-            break;
+        carry = scanScalars<Value>(
+                src, dst, peel, lane, srcAligned, true, carry);
+        src += peel * sizeof(Value);
+        dst += peel * sizeof(Value);
+        remaining -= peel;
+    }
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+    if (alignmentOffset<ulonglong4_32a>(dst) == 0) {
+        const unsigned skew = alignmentOffset<ulonglong4_32a>(src);
+        if (skew == 0) {
+            decodeVectorRun<Value, ulonglong4_32a>(
+                    src, dst, remaining, lane, carry);
+            return;
         }
-        carry += tileTotal;
-        remaining -= kThreads;
-        src += kThreads * sizeof(T);
-        dst += kThreads * sizeof(T);
+        if (skew < sizeof(uint32_t)) {
+            decodeVectorRun<Value, ulonglong4_32a, true>(
+                    src, dst, remaining, lane, carry);
+            return;
+        }
+    }
+#endif
+    if (alignmentOffset<uint4>(src) != 0) {
+        decodeShifted16ByteRun<Value>(src, dst, remaining, lane, carry);
+    } else {
+        decodeVectorRun<Value, uint4>(src, dst, remaining, lane, carry);
     }
 }
 
-__global__ void decodeDeltaKernel(const DeltaRange* runs, uint32_t count)
+// Each warp takes its own descriptor; sizes, alignments, widths and seed
+// placements can all differ within the same launch. With four warps per
+// block, any uint32_t descriptor count fits in a 1D grid.
+__global__ __launch_bounds__(
+        kThreads) void decodeDeltaKernel(const DeltaRange* runs, uint32_t count)
 {
-    for (size_t i = blockIdx.x; i < count; i += gridDim.x) {
-        const DeltaRange run = runs[i];
-        if (run.nbElts == 0) {
-            continue;
-        }
-        switch (run.eltWidth) {
-            case 1:
-                decodeDeltaRange<uint8_t>(run);
-                break;
-            case 2:
-                decodeDeltaRange<uint16_t>(run);
-                break;
-            case 4:
-                decodeDeltaRange<uint32_t>(run);
-                break;
-            case 8:
-                decodeDeltaRange<uint64_t>(run);
-                break;
-        }
+    const uint32_t i = blockIdx.x * kWarps + threadIdx.x / kWarp;
+    if (i >= count || runs[i].nbElts == 0) {
+        return;
+    }
+    const DeltaRange& run = runs[i];
+    const unsigned lane   = threadIdx.x % kWarp;
+    switch (run.eltWidth) {
+        case 1:
+            decodeRun<uint8_t>(run, lane);
+            break;
+        case 2:
+            decodeRun<uint16_t>(run, lane);
+            break;
+        case 4:
+            decodeRun<uint32_t>(run, lane);
+            break;
+        case 8:
+            decodeRun<uint64_t>(run, lane);
+            break;
     }
 }
 
@@ -130,16 +546,12 @@ void launchDeltaRuns(
         uint32_t count,
         cudaStream_t stream)
 {
-    if (count != 0) {
-        ZL_CUDA_CHECK(launchKernel(
-                decodeDeltaKernel,
-                std::min(count, kMaxGrid),
-                kThreads,
-                0,
-                stream,
-                runs_d,
-                count));
+    if (count == 0) {
+        return;
     }
+    const unsigned blocks = 1 + (count - 1) / kWarps;
+    ZL_CUDA_CHECK(launchKernel(
+            decodeDeltaKernel, blocks, kThreads, 0, stream, runs_d, count));
 }
 
 } // namespace openzl::gpu

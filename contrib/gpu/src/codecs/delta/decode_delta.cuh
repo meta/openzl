@@ -15,12 +15,13 @@
 namespace openzl::gpu {
 
 /**
- * Enqueues a decode of @p count validated ranges on @p stream.
+ * Enqueues one delta kernel for @p count validated ranges on @p stream.
  *
  * @p runs_d points to an aligned, device-resident array, as produced by
  * binding with @c asDeltaRange and uploading the result. Stream buffers can
- * start at any byte address, but outputs must not overlap inputs or other
- * outputs. Descriptors and buffers must stay valid until decode completes.
+ * start at any byte address, and size and element width may vary per range.
+ * Outputs must not overlap inputs or other outputs. Descriptors and buffers
+ * must stay valid until decode completes.
  * A zero count launches nothing. Throws on CUDA launch errors.
  */
 void launchDeltaRuns(

@@ -107,6 +107,44 @@ TEST(GpuDecompressEndToEndTest, DecodesDeltaIntInTwoChunks)
     EXPECT_EQ(host, values);
 }
 
+TEST(GpuDecompressEndToEndTest, DecodesDeltaIntInShortAndLongFrames)
+{
+    Compressor compressor;
+    const auto delta = compressor.buildStaticGraph(
+            nodes::DeltaInt::node, { graphs::Store{}() });
+    const auto graph = nodes::ConvertSerialToNumLE{ 4 }(compressor, delta);
+    for (const size_t size : { 256, 65536, 131072 }) {
+        SCOPED_TRACE(size);
+        std::string values(size, '\0');
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<char>((37 * i) ^ (i / 128));
+        }
+        const auto input = Input::refSerial(values);
+        const auto frame = testkit::makeFrameWithGraph(
+                compressor, graph, input, ZL_MAX_FORMAT_VERSION);
+        if (size == 256) {
+            ASSERT_LT(frame.size(), 512u);
+        }
+        ASSERT_TRUE(testkit::decompressedEquals(frame, input));
+        const auto codecs = testkit::standardCodecsPerChunk(frame);
+        ASSERT_EQ(codecs.size(), 1u);
+        ASSERT_EQ(
+                std::count(
+                        codecs.front().begin(),
+                        codecs.front().end(),
+                        ZL_StandardTransformID_delta_int),
+                1);
+
+        ZL_ErrorCode code = ZL_ErrorCode_no_error;
+        const auto device = testkit::decompressOnGpu(frame, size, code);
+        ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        EXPECT_EQ(device, values);
+        const auto host = testkit::decompressHostFrameOnGpu(frame, size, code);
+        ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        EXPECT_EQ(host, values);
+    }
+}
+
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)
 {
     // The output buffer has no type, so GPU decoding does not support a typed

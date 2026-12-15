@@ -206,9 +206,7 @@ TEST(DecodeDeltaCudaTest, RoundTripsCpuEncodedWidthsAndVersions)
     expectBatchRoundTrip(device);
 }
 
-void expectCapturedRoundTrip(
-        poly::span<const DeviceRun> device,
-        std::string_view expectedKernel)
+void expectCapturedRoundTrip(poly::span<const DeviceRun> device)
 {
     const auto& kernel = deltaKernel();
     BoundBatch batch(device);
@@ -251,7 +249,7 @@ void expectCapturedRoundTrip(
             ZL_CUDA_CHECK(cudaFuncGetName(&name, params.func));
             ASSERT_NE(name, nullptr);
             EXPECT_NE(
-                    std::string_view(name).find(expectedKernel),
+                    std::string_view(name).find("decodeDeltaKernel"),
                     std::string_view::npos)
                     << name;
         }
@@ -287,7 +285,7 @@ TEST(DecodeDeltaCudaTest, ReplaysTheCapturedDescriptorUpload)
     test::DeltaTestRun data{ .version = 13, .width = 8 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(data, 514));
     const std::array runs{ DeviceRun(data, 1, 1) };
-    expectCapturedRoundTrip(runs, "decodeDeltaKernel");
+    expectCapturedRoundTrip(runs);
 }
 
 struct StreamHold {
@@ -365,6 +363,153 @@ TEST(DecodeDeltaCudaTest, RejectsInvalidScratchAndCompactsEmptyRuns)
     EXPECT_FALSE(ZL_isError(kernel.decode({}, nullptr, 0, nullptr)));
     EXPECT_FALSE(ZL_isError(
             kernel.decode({ batch.runs.data(), 1 }, nullptr, 0, nullptr)));
+}
+
+struct DeltaShape {
+    size_t width;
+    size_t count;
+    size_t srcOffset;
+    size_t dstOffset;
+    uint32_t version = 13;
+};
+
+void expectDeltaShapes(poly::span<const DeltaShape> shapes)
+{
+    std::vector<test::DeltaTestRun> data;
+    data.reserve(shapes.size());
+    std::vector<DeviceRun> runs;
+    runs.reserve(shapes.size());
+    for (const auto shape : shapes) {
+        data.push_back({ .version = shape.version, .width = shape.width });
+        ASSERT_NO_FATAL_FAILURE(
+                test::encodeDeltaTestRun(data.back(), shape.count));
+        runs.emplace_back(data.back(), shape.srcOffset, shape.dstOffset);
+    }
+    expectCapturedRoundTrip(runs);
+}
+
+TEST(DecodeDeltaCudaTest, ScansAlignedPacketsAndTilesAtEveryWidth)
+{
+    for (const size_t width : test::kDeltaTestWidths) {
+        SCOPED_TRACE(width);
+        std::vector<DeltaShape> shapes;
+        for (const size_t packetBytes : { 16, 32 }) {
+            const size_t offset = packetBytes == 16 ? 16 : 0;
+            // Counts include the seed. 1024 bytes is a complete tile for
+            // 32-byte packets and two tiles for 16-byte packets.
+            const size_t tile   = 1024 / width + 1;
+            const size_t packet = packetBytes / width;
+            for (const size_t edge : { tile, tile + packet }) {
+                shapes.push_back({ width, edge - 1, offset, 0 });
+                shapes.push_back({ width, edge, 0, offset });
+                shapes.push_back({ width, edge + 1, offset, offset });
+            }
+        }
+        shapes.push_back(
+                {
+                        width,
+                        16384 / width + 1,
+                        0,
+                        0,
+                        ZL_MAX_FORMAT_VERSION,
+                });
+        expectDeltaShapes(shapes);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, ScansShiftedPacketsWithoutReadingOutsideTheInput)
+{
+    for (const size_t width : test::kDeltaTestWidths) {
+        SCOPED_TRACE(width);
+        const size_t tile = 1024 / width;
+        std::vector<DeltaShape> shapes{
+            { width, tile + 1, 0, 0 },
+            { width, tile + 1, 16, 0 },
+        };
+        for (const size_t dstOffset : { 0, 16 }) {
+            for (size_t srcOffset = 1; srcOffset < 32; ++srcOffset) {
+                if (srcOffset == 16) {
+                    continue; // Already covered by the aligned uint4 case.
+                }
+                const size_t packetBytes =
+                        dstOffset == 0 && srcOffset < 4 ? 32 : 16;
+                const size_t skew      = srcOffset % packetBytes;
+                const size_t readAhead = skew < 4 ? 4 : 16;
+                // The peel and reserved lookahead shift the tile boundary.
+                // One below it also exercises the two-round byte tail.
+                const size_t edge = 1 + tile + packetBytes / width
+                        + (readAhead - skew + width - 1) / width;
+                shapes.push_back({ width, edge - 1, srcOffset, dstOffset });
+                shapes.push_back({ width, edge, srcOffset, dstOffset });
+                shapes.push_back({ width, edge + 1, srcOffset, dstOffset });
+            }
+        }
+        expectDeltaShapes(shapes);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, HandlesShortShiftedAndSeedOnlyRuns)
+{
+    for (const size_t width : test::kDeltaTestWidths) {
+        SCOPED_TRACE(width);
+        std::vector<DeltaShape> shapes;
+        for (const size_t srcOffset : { 1, 3, 4, 9, 15 }) {
+            for (const size_t dstOffset : { 0, 16 }) {
+                const size_t packetBytes =
+                        dstOffset == 0 && srcOffset < 4 ? 32 : 16;
+                const size_t readAhead   = srcOffset < 4 ? 4 : 16;
+                const size_t firstVector = 1 + 2 * packetBytes / width
+                        + (readAhead - srcOffset + width - 1) / width;
+                shapes.push_back({ width, 1, srcOffset, dstOffset });
+                shapes.push_back({ width, 2, srcOffset, dstOffset });
+                shapes.push_back(
+                        { width, firstVector - 1, srcOffset, dstOffset });
+                shapes.push_back({ width, firstVector, srcOffset, dstOffset });
+                shapes.push_back(
+                        { width, firstVector + 1, srcOffset, dstOffset });
+            }
+        }
+        for (const size_t bytes : { 64, 128, 256, 504 }) {
+            shapes.push_back({ width, bytes / width + 1, 0, 0 });
+            shapes.push_back({ width, bytes / width + 1, 1, 0 });
+            shapes.push_back({ width, bytes / width + 1, 5, width });
+            shapes.push_back({ width, bytes / width + 1, 1, 1, 12 });
+        }
+        expectDeltaShapes(shapes);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, DecodesLongRunsAtEveryWidth)
+{
+    for (const size_t width : test::kDeltaTestWidths) {
+        SCOPED_TRACE(width);
+        std::vector<DeltaShape> shapes;
+        for (const size_t bytes : { 65536, 131072 }) {
+            const size_t count = bytes / width + 1;
+            shapes.push_back({ width, count, 0, 0 });
+            shapes.push_back({ width, count, 1, 0 });
+            shapes.push_back({ width, count - 1, 17, 16 });
+            shapes.push_back({ width, count + 1, 4, width });
+            shapes.push_back({ width, count + 1, 3, 1, 12 });
+        }
+        expectDeltaShapes(shapes);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, LaunchesOnceForMixedSizesWidthsAndSeedPlacements)
+{
+    constexpr DeltaShape kShapes[] = {
+        { 1, 0, 0, 0 },
+        { 1, 1, 0, 3 },
+        { 2, 3, 1, 1, 12 },
+        { 4, 129, 1, 0 },
+        { 2, 1025, 0, 0 },
+        { 8, 16384 / 8 + 1, 31, 0 },
+        { 8, 65536 / 8 + 1, 4, 8 },
+        { 4, 131072 / 4, 0, 0, 12 },
+        { 1, 131072 + 1, 1, 0, ZL_MAX_FORMAT_VERSION },
+    };
+    expectDeltaShapes(kShapes);
 }
 
 } // namespace
