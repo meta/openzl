@@ -11,6 +11,8 @@
 #ifndef ZSTD_BITS_H
 #define ZSTD_BITS_H
 
+#include <stddef.h>
+
 #include "mem.h"
 
 MEM_STATIC unsigned ZSTD_countTrailingZeros32_fallback(U32 val)
