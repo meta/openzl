@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -20,6 +21,7 @@ void setKernels(
 DecodeKernelTable cudaKernelTable()
 {
     DecodeKernelTable table{};
+    setKernels(table[ZL_StandardTransformID_delta_int], deltaCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());

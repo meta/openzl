@@ -44,6 +44,7 @@ cpp_library(
     headers = relative_headers(["decode_delta.cuh"]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = ["../../common:cuda_launch"],
     exported_deps = [":decode_delta_binding"],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -56,9 +57,12 @@ cpp_library(
     header_namespace = "",
     deps = [
         "../../../../..:zstronglib",
+        "../../common:cuda_error",
+        ":decode_delta",
         ":decode_delta_binding",
     ],
     exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_library(
@@ -114,6 +118,7 @@ cpp_unittest(
         "../../../../..:zstronglib",
         "../../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
+        ":decode_delta_binding",
         ":decode_delta_cuda",
         ":delta_test_frames",
     ],

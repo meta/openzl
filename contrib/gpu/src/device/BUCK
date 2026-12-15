@@ -63,6 +63,7 @@ cpp_library(
     header_namespace = "",
     deps = [
         "../../../..:zstronglib",
+        "../codecs/delta:decode_delta_cuda",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
     ],
     exported_deps = [":device"],
