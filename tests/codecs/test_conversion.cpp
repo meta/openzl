@@ -1,11 +1,16 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stdint.h>
 #include <numeric>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_conversion.h"
+#include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
-#include "openzl/shared/mem.h"
+#include "openzl/shared/bits.h"
+#include "openzl/zl_version.h"
 
 using namespace ::testing;
 

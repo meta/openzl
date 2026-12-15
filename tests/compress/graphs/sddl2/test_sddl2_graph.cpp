@@ -1,12 +1,27 @@
 // (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
 
+#include <stdint.h>
+#include <string.h>
 #include <limits>
+#include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "openzl/codecs/zl_sddl2.h"
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Exception.hpp"
+#include "openzl/cpp/LocalParams.hpp"
+#include "openzl/cpp/poly/StringView.hpp"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_public_nodes.h"
 #include "tests/compress/graphs/sddl2/utils.h"
 
 #include "tools/sddl2/assembler/Assembler.h"
