@@ -3,6 +3,7 @@
 #include "openzl/codecs/zl_conversion.h"
 #include "openzl/codecs/zl_field_lz.h"
 #include "openzl/codecs/zl_segmenters.h"
+#include "openzl/compress/segmenters/segmenter_numeric.h"
 #include "openzl/zl_compress.h" // ZL_MIN_CHUNK_SIZE
 #include "tests/datagen/structures/CompressibleStringProducer.h"
 #include "tests/registry/OpenZLComponents.h"
@@ -57,6 +58,16 @@ class SegmentNumFromSerialComponent : public OpenZLComponent {
             ZL_SEGMENT_NUM32_FROM_SERIAL,
             ZL_SEGMENT_NUM64_FROM_SERIAL,
         };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // Only generated graphs set the chunk size.
+        auto targets = OpenZLComponent::paramTargets(compressor);
+        for (auto& target : targets) {
+            target.paramIds.push_back(SEGM_NUM_FROM_SERIAL_CHUNK_BYTE_SIZE_ID);
+        }
+        return targets;
     }
 
     std::vector<GraphID> generateGraphs(

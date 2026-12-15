@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "openzl/codecs/zl_store.h"
+#include "openzl/codecs/zl_tokenize.h"
 #include "openzl/cpp/codecs/Tokenize.hpp"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
@@ -39,6 +40,14 @@ class TokenizeStructComponent : public OpenZLComponent {
     {
         return { nodes::TokenizeStruct{}(
                 compressor, ZL_GRAPH_STORE, ZL_GRAPH_STORE) };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // The predefined graph leaves the sort flag unset.
+        const auto graph = predefinedGraphs(compressor)[0];
+        return { { ZL_Compressor_Graph_getHeadNode(compressor.get(), graph),
+                   { ZL_TOKENIZE_SORT_PID } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override

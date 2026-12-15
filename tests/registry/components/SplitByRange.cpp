@@ -1,5 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include "openzl/codecs/zl_split.h"
 #include "openzl/cpp/codecs/Split.hpp"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
@@ -22,6 +23,13 @@ class SplitByRangeComponent : public OpenZLComponent {
     std::vector<NodeID> predefinedNodes(Compressor& compressor) const override
     {
         return { nodes::SplitByRange{}.parameterize(compressor) };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // The predefined node leaves the minimum segment size at its default.
+        return { { predefinedNodes(compressor)[0],
+                   { ZL_SPLIT_BYRANGE_MIN_SEGMENT_SIZE_PID } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override
