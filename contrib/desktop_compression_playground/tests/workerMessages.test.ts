@@ -33,7 +33,7 @@ describe('parseWorkerMessage', () => {
       {type: 'loading'},
       {type: 'started', totalJobs: 3, rejected: [{rowId: 4, message: 'No levels selected'}]},
       {type: 'step', fraction: 0.5},
-      {type: 'result', result: RESULT},
+      {type: 'result', result: {...RESULT, serializedCompressor: Uint8Array.of(0, 255, 42)}},
       {
         type: 'result',
         result: {
@@ -67,6 +67,10 @@ describe('parseWorkerMessage', () => {
       [{type: 'child', pid: 42, state: 'zombie'}, '(state:'],
       [{type: 'started', totalJobs: 1}, '(rejected:'],
       [{type: 'result', result: {...RESULT, srcSize: Number.NaN}}, '(result.srcSize:'],
+      [
+        {type: 'result', result: {...RESULT, serializedCompressor: '/tmp/candidate.zc'}},
+        '(result.serializedCompressor:',
+      ],
       [{type: 'result', result: {...RESULT, compressMs: -1}}, '(result.compressMs:'],
       [{type: 'result', result: {...RESULT, job: {...TRAINED_JOB, compressor: 'lz4'}}}, '(result.job.compressor:'],
       // Counted from 1, as the browser counts them.
