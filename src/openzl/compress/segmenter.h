@@ -3,8 +3,12 @@
 #ifndef ZSTRONG_COMPRESS_SEGMENTER_H
 #define ZSTRONG_COMPRESS_SEGMENTER_H
 
+#include <stddef.h>
+
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/compress/rtgraphs.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_segmenter.h" // ZL_SegmenterDesc
 
 /**

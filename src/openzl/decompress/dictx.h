@@ -10,8 +10,12 @@
 #ifndef ZSTRONG_DICTX_H
 #define ZSTRONG_DICTX_H
 
+#include <stddef.h>
+
+#include "openzl/common/allocation.h"
 #include "openzl/decompress/dtransforms.h" // DTransform
 #include "openzl/shared/portability.h"
+#include "openzl/zl_buffer.h"
 #include "openzl/zl_dtransform.h"   // ZL_Decoder
 #include "openzl/zl_opaque_types.h" // ZL_IDType
 

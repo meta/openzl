@@ -2,8 +2,11 @@
 #ifndef ZS_DECOMPRESS_INTERNAL_H
 #define ZS_DECOMPRESS_INTERNAL_H
 
+#include <stddef.h>
+
 #include "openzl/common/base_types.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 

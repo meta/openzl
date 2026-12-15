@@ -3,6 +3,9 @@
 #ifndef OPENZL_COMPRESS_RTGRAPH_H
 #define OPENZL_COMPRESS_RTGRAPH_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/allocation.h" // ALLOC_Arena_*
 #include "openzl/common/vector.h"
 #include "openzl/compress/cnode.h" // CNode

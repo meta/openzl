@@ -5,6 +5,7 @@
 #include "openzl/common/vector.h" //For VECTOR type
 #include "openzl/shared/portability.h"
 #include "openzl/zl_data.h" //For feature generator
+#include "openzl/zl_errors.h"
 #include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
