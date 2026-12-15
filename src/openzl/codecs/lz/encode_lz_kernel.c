@@ -54,7 +54,9 @@ ZL_LzParameters ZL_LzParameters_default(int level, size_t srcSize)
 
     ZL_LzParameters params = kDefaultParams[row];
     if (level < 0) {
-        params.acceleration = (uint32_t)-level;
+        // Negate in unsigned arithmetic: -level overflows for INT_MIN.
+        // ZL_LzParameters_adjust() clamps the acceleration afterwards.
+        params.acceleration = 0u - (uint32_t)level;
     }
     return params;
 }
