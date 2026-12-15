@@ -85,6 +85,8 @@ unsigned ZL_DCtx_getFrameFormatVersion(const ZL_DCtx* dctx);
 /* DCTX_preserveStreams():
  * Tell the dctx to preserve the output streams after decompression.
  * This is useful for stream analysis, benchmarking, etc.
+ * Decoder codec fusion is skipped while this is set, because fused codecs do
+ * not produce the intermediate streams that are meant to be preserved.
  * TODO: Consider making this a global parameter once supported.
  */
 void DCTX_preserveStreams(ZL_DCtx* dctx);

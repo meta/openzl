@@ -856,8 +856,10 @@ static ZL_Report fillStoredStreams(
         }
 
         // Codec fusion
-        const bool fused =
-                DCtx_getAppliedGParam(dctx, ZL_DParam_enableCodecFusion)
+        // Fused codecs skip the intermediate streams, which are exactly what
+        // stream preservation (used by reflection) must keep around.
+        const bool fused = !dctx->preserveStreams
+                && DCtx_getAppliedGParam(dctx, ZL_DParam_enableCodecFusion)
                         == ZL_TernaryParam_enable
                 && ZL_DecoderFusionState_maybeFuse(
                         &dctx->fusion, nodeInfo, dataInfo, transformIdx);

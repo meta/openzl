@@ -2,9 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+#include <vector>
+
 #include "openzl/codecs/encoder_registry.h"
 #include "openzl/codecs/zl_delta.h"
 #include "openzl/codecs/zl_field_lz.h"
+#include "openzl/codecs/zl_partition.h"
 #include "openzl/codecs/zl_store.h"
 #include "openzl/codecs/zl_zstd.h"
 #include "openzl/common/assertion.h"
@@ -148,6 +152,55 @@ TEST_F(ReflectionTest, Conversion)
     const auto storedStream =
             ZL_ReflectionCtx_getStoredOutput_lastChunk(rctx_, 0u);
     ASSERT_EQ(streamContent(storedStream), "01234567");
+}
+
+// Reflection preserves every intermediate stream, but codec fusion elides the
+// streams between fused codecs. Reflection must therefore not fuse, even
+// though fusion is enabled by default.
+TEST_F(ReflectionTest, FusibleCodecsPreserveIntermediateStreams)
+{
+    // Mostly-small values with a few outliers: PARTITION_BITPACK splits them
+    // into buckets, each coded as partition -> bitpack_int.
+    std::vector<uint32_t> values(4096);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = (i % 97 == 0) ? 1000000u + (uint32_t)i : (uint32_t)(i % 13);
+    }
+
+    ZL_REQUIRE_SUCCESS(ZL_Compressor_selectStartingGraphID(
+            cgraph_, ZL_GRAPH_PARTITION_BITPACK));
+    ZL_CCtx* const cctx = ZL_CCtx_create();
+    ZL_REQUIRE_SUCCESS(ZL_CCtx_refCompressor(cctx, cgraph_));
+    ZL_TypedRef* const input = ZL_TypedRef_createNumeric(
+            values.data(), sizeof(values[0]), values.size());
+    std::string compressed;
+    compressed.resize(ZL_compressBound(values.size() * sizeof(values[0])));
+    const auto report = ZL_CCtx_compressTypedRef(
+            cctx, compressed.data(), compressed.size(), input);
+    ZL_REQUIRE_SUCCESS(report);
+    ZL_TypedRef_free(input);
+    ZL_CCtx_free(cctx);
+
+    ASSERT_FALSE(ZL_isError(ZL_ReflectionCtx_setCompressedFrame(
+            rctx_, compressed.data(), ZL_validResult(report))));
+
+    // Both halves of the fusible pair must be visible to the reflection API.
+    bool sawPartition = false;
+    bool sawBitpack   = false;
+    for (size_t i = 0; i < ZL_ReflectionCtx_getNumCodecs_lastChunk(rctx_);
+         ++i) {
+        const auto codec = ZL_ReflectionCtx_getCodec_lastChunk(rctx_, i);
+        for (size_t in = 0; in < ZL_CodecInfo_getNumInputs(codec); ++in) {
+            ASSERT_NE(ZL_CodecInfo_getInput(codec, in), nullptr);
+        }
+        for (size_t out = 0; out < ZL_CodecInfo_getNumOutputs(codec); ++out) {
+            ASSERT_NE(ZL_CodecInfo_getOutput(codec, out), nullptr);
+        }
+        const std::string name = ZL_CodecInfo_getName(codec);
+        sawPartition |= name.find("partition") != std::string::npos;
+        sawBitpack |= name == "bitpack";
+    }
+    ASSERT_TRUE(sawPartition);
+    ASSERT_TRUE(sawBitpack);
 }
 
 TEST(VersionGetterTest, GraphVersionSucceedsForAllStandardGraphs)
