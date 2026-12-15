@@ -5,9 +5,12 @@
 #ifndef ZS_COMPRESS_TYPES
 #define ZS_COMPRESS_TYPES
 
+#include <stddef.h>
+
 #include "openzl/common/logging.h" // STR_REPLACE_NULL
 #include "openzl/shared/portability.h"
 #include "openzl/zl_ctransform.h" // ZL_MIEncoderDesc
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 
