@@ -67,6 +67,7 @@ cpp_library(
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
     deps = [
         "../../../..:zstronglib",
+        "../codecs/delta:decode_delta_cuda",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
         "../common:cuda_launch",
     ],
