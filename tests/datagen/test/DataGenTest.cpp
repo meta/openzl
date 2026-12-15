@@ -4,6 +4,9 @@
 
 #include "tests/datagen/DataGen.h"
 
+#include <stdint.h>
+#include <iostream>
+#include <stdexcept>
 using namespace ::testing;
 
 namespace openzl::tests::datagen {

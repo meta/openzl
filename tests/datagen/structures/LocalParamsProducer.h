@@ -4,7 +4,11 @@
 
 #include <memory>
 #include <optional>
+#include <ostream>
+#include <utility>
+#include <vector>
 
+#include "openzl/zl_localParams.h"
 #include "tests/datagen/DataProducer.h"
 #include "tests/datagen/random_producer/RandWrapper.h"
 #include "tests/local_params_utils.h"

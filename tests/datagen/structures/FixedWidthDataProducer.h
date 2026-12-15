@@ -2,9 +2,12 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <memory>
 #include <random>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "tests/datagen/DataProducer.h"
