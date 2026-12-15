@@ -20,11 +20,12 @@ ZL_Report planFloatDeconstructOutputs(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(opCtx);
 
-    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, invalidTransform);
+    // The registry calls this planner only for float_deconstruct.
+    ZL_ERR_IF_NE(codec.transform.trt, trt_standard, logicError);
     ZL_ERR_IF_NE(
             codec.transform.trid,
             ZL_StandardTransformID_float_deconstruct,
-            invalidTransform);
+            logicError);
     ZL_ERR_IF_NE(inputs.size(), 2, corruption);
     ZL_ERR_IF_NE(outputs.size(), 1, corruption);
     ZL_ERR_IF_NE(codec.codecHeader_h.size(), 1, corruption);

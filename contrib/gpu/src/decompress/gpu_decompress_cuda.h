@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <cuda_runtime_api.h> // cudaStream_t
 
@@ -49,9 +50,11 @@ ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
  * pool, so no memory is reused from one call to the next. To decode many
  * batches, keep one device from `ZL_GPU_Device_createCuda` and one context.
  *
+ * @param status The status outputs of the call, with device buffers of the
+ * current device, as `ZL_GPU_DCtx_decompress` describes them.
  * @param stream CUDA stream of the current device, NULL for the default
  * stream, `cudaStreamLegacy`, or `cudaStreamPerThread`.
- * @returns The decompressed size of every frame together, or an error, as
+ * @returns The number of frames that planning accepted, or an error, as
  * `ZL_GPU_DCtx_decompress` returns them.
  */
 ZL_Report ZL_CUDA_decompress(
@@ -60,6 +63,7 @@ ZL_Report ZL_CUDA_decompress(
         size_t* dstSizes,
         const ZL_GPU_Frame* frames,
         size_t numFrames,
+        const ZL_GPU_DecodeStatus* status,
         cudaStream_t stream);
 
 #ifdef __cplusplus

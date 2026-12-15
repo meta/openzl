@@ -34,6 +34,11 @@ size_t paddingTo(size_t offset, size_t alignment)
 ZL_Report placeAligned(size_t size, size_t alignment, size_t& end)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            alignment == 0 || !ZL_isPow2(alignment),
+            logicError,
+            "The alignment %zu is not a power of two",
+            alignment);
     size_t offset = 0;
     size_t newEnd = 0;
     ZL_ERR_IF(
@@ -82,9 +87,9 @@ std::vector<size_t> outputSizesOf(
     return sizes;
 }
 
-Result<DecodeResources> DecodeResources::create(
+ZL_Report checkOutputBuffers(
         const AllocationLayout& layout,
-        const DecodeBuffers& buffers)
+        poly::span<const poly::span<std::byte>> outputs)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     for (const AllocationArena& arena : layout.arenas) {
@@ -98,12 +103,14 @@ Result<DecodeResources> DecodeResources::create(
         const size_t output = *arena.finalOutput;
         ZL_ERR_IF_GE(
                 output,
-                buffers.outputs.size(),
+                outputs.size(),
                 parameter_invalid,
                 "No buffer for final output %zu",
                 output);
-        const poly::span<std::byte> buffer = buffers.outputs[output];
-        ZL_ERR_IF_GT(arena.size, buffer.size(), dstCapacity_tooSmall);
+        const poly::span<std::byte> buffer = outputs[output];
+        // An empty buffer holds no output, whatever its address, so the frame
+        // is broken (see ZL_GPU_DCtx_decompress) and the call is not wrong.
+        ZL_ERR_IF(buffer.empty(), dstCapacity_tooSmall);
         ZL_ERR_IF_NULL(
                 buffer.data(),
                 parameter_invalid,
@@ -116,7 +123,17 @@ Result<DecodeResources> DecodeResources::create(
                 "The buffer of final output %zu must be aligned to %zu bytes",
                 output,
                 arena.alignment);
+        ZL_ERR_IF_GT(arena.size, buffer.size(), dstCapacity_tooSmall);
     }
+    return ZL_returnSuccess();
+}
+
+Result<DecodeResources> DecodeResources::create(
+        const AllocationLayout& layout,
+        const DecodeBuffers& buffers)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_ERR(checkOutputBuffers(layout, buffers.outputs));
     ZL_ERR_IF(
             !buffers.workspace_d.empty()
                     && buffers.workspace_d.data() == nullptr,

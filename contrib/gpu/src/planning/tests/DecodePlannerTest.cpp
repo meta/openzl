@@ -782,6 +782,47 @@ TEST(DecodePlannerTest, RejectsFinalOutputsLargerThanTheFrameDeclares)
             std::string::npos);
 }
 
+TEST(DecodePlannerTest, ChecksTheTypeOfAFinalOutputBeforeItsWidth)
+{
+    // The frame declares a numeric output, but its chunk regenerates a struct
+    // of 3-byte elements. Core rejects the type mismatch as corruption before
+    // it checks the width of a numeric stream. This fails if planning returns
+    // streamParameter_invalid, which sends the broken frame to the CPU.
+    const std::string values(300, '\x11');
+    Compressor compressor;
+    // A changed header byte must not fail a checksum.
+    compressor.setParameter(
+            CParam::CompressedChecksum, ZL_TernaryParam_disable);
+    compressor.setParameter(CParam::ContentChecksum, ZL_TernaryParam_disable);
+    const std::string frame = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refStruct(values.data(), 3, 100));
+    // A copy whose header declares a numeric output, found by changing one
+    // header byte.
+    std::string changed;
+    for (size_t at = 0; at < 16 && changed.empty(); ++at) {
+        for (int mask = 1; mask < 256 && changed.empty(); ++mask) {
+            std::string copy = frame;
+            copy[at]         = static_cast<char>(copy[at] ^ mask);
+            if (ZL_isError(ZL_getHeaderSize(copy.data(), copy.size()))) {
+                continue;
+            }
+            const FrameInfo info{ std::string_view{ copy } };
+            const ZL_Report type = ZL_FrameInfo_getOutputType(info.get(), 0);
+            if (!ZL_isError(type) && ZL_validResult(type) == ZL_Type_numeric) {
+                changed = std::move(copy);
+            }
+        }
+    }
+    ASSERT_FALSE(changed.empty());
+    PreparedHostFrame prepared{ changed };
+
+    EXPECT_EQ(
+            ZL_errorCode(planDecode(prepared.views()).report()),
+            ZL_ErrorCode_corruption);
+}
+
 TEST(DecodePlannerTest, RejectsFinalOutputsSmallerThanTheFrameDeclares)
 {
     // This fails if a partial chunk list is accepted, which core rejects as

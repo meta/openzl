@@ -36,30 +36,6 @@ constexpr size_t kMaxRuns   = std::min(
         std::numeric_limits<size_t>::max() / sizeof(DeltaRange));
 static_assert(std::is_trivially_copyable_v<DeltaRange>);
 
-const CodecRunInfo& runInfo(const CodecRunInfo& run)
-{
-    return run;
-}
-
-const CodecRunInfo& runInfo(const BoundCodecRun& run)
-{
-    return run.info;
-}
-
-template <typename Run>
-ZL_Report countDescriptors(poly::span<const Run> runs, uint32_t& count)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_GT(runs.size(), kMaxRuns, allocation);
-    count = 0;
-    for (const auto& run : runs) {
-        const auto output = runInfo(run).outputs;
-        ZL_ERR_IF_NE(output.size(), 1, parameter_invalid);
-        count += output.front().shape.numElts != 0;
-    }
-    return ZL_returnSuccess();
-}
-
 struct FreePinned {
     void operator()(std::byte* data) const noexcept
     {
@@ -236,37 +212,82 @@ void enqueueUpload(
     ZL_CUDA_CHECK(recorded);
 }
 
-ZL_Report scratchSizeOfRuns(
-        poly::span<const CodecRunInfo> runs,
-        ScratchSize& size)
+ZL_Report measureRuns(poly::span<const CodecRunInfo> runs, ShardMeasure& measure)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    uint32_t count = 0;
-    ZL_ERR_IF_ERR(countDescriptors(runs, count));
-    size = { count * sizeof(DeltaRange), alignof(DeltaRange) };
+    ZL_ERR_IF_GT(runs.size(), kMaxRuns, allocation);
+    size_t count = 0;
+    for (const auto& run : runs) {
+        ZL_ERR_IF_NE(run.outputs.size(), 1, parameter_invalid);
+        count += run.outputs.front().shape.numElts != 0;
+    }
+    measure = { .scratch = { .numDescriptors = count } };
     return ZL_returnSuccess();
 }
 
-ZL_Report decodeRuns(
+ZL_Report chooseBatch(
+        poly::span<const ShardMeasure> shards,
+        BatchChoices& choices)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    size_t count = 0;
+    for (const auto& shard : shards) {
+        ZL_ERR_IF_GT(shard.scratch.numDescriptors, kMaxRuns - count, allocation);
+        count += shard.scratch.numDescriptors;
+    }
+    choices = { .descriptorSize = sizeof(DeltaRange),
+                .alignment      = alignof(DeltaRange) };
+    return ZL_returnSuccess();
+}
+
+ZL_Report describeRuns(
+        const BatchChoices&,
         poly::span<const BoundCodecRun> runs,
+        poly::span<std::byte> descriptors_h)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    size_t offset = 0;
+    for (const auto& run : runs) {
+        const auto range = asDeltaRange(run);
+        ZL_ERR_IF(!range, parameter_invalid, "%s: invalid bound run", kName);
+        if (range->nbElts == 0) {
+            continue;
+        }
+        ZL_ERR_IF_LT(
+                descriptors_h.size() - offset,
+                sizeof(DeltaRange),
+                logicError,
+                "%s: more descriptors than measured",
+                kName);
+        std::memcpy(descriptors_h.data() + offset, &*range, sizeof(DeltaRange));
+        offset += sizeof(DeltaRange);
+    }
+    ZL_ERR_IF_NE(
+            offset,
+            descriptors_h.size(),
+            logicError,
+            "%s: fewer descriptors than measured",
+            kName);
+    return ZL_returnSuccess();
+}
+
+// Every bit pattern in a validated delta stream decodes to a value.
+ZL_Report launchBatch(
+        const BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        FailureOutputs /* failure */,
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    uint32_t count = 0;
-    ZL_ERR_IF_ERR(countDescriptors(runs, count));
-    if (count == 0) {
-        for (const auto& run : runs) {
-            ZL_ERR_IF(
-                    !asDeltaRange(run),
-                    parameter_invalid,
-                    "%s: invalid empty run",
-                    kName);
-        }
+    const size_t bytes = descriptors_h.size();
+    ZL_ERR_IF_NE(bytes % sizeof(DeltaRange), 0, parameter_invalid);
+    const size_t count = bytes / sizeof(DeltaRange);
+    ZL_ERR_IF_GT(count, kMaxRuns, allocation);
+    if (bytes == 0) {
         return ZL_returnSuccess();
     }
-    const size_t bytes = count * sizeof(DeltaRange);
     ZL_ERR_IF_LT(
             scratchBytes,
             bytes,
@@ -293,15 +314,7 @@ ZL_Report decodeRuns(
             captured.reset(new std::byte[bytes]);
         }
         auto* host = upload ? upload->host.get() : captured.get();
-        for (const auto& run : runs) {
-            const auto range = asDeltaRange(run);
-            ZL_ERR_IF(
-                    !range, parameter_invalid, "%s: invalid bound run", kName);
-            if (range->nbElts != 0) {
-                std::memcpy(host, &*range, sizeof(DeltaRange));
-                host += sizeof(DeltaRange);
-            }
-        }
+        std::memcpy(host, descriptors_h.data(), bytes);
         if (upload) {
             enqueueUpload(std::move(upload), scratch_d, bytes, cudaStream);
         } else {
@@ -309,7 +322,9 @@ ZL_Report decodeRuns(
                     std::move(captured), scratch_d, bytes, cudaStream, graph);
         }
         launchDeltaRuns(
-                static_cast<const DeltaRange*>(scratch_d), count, cudaStream);
+                static_cast<const DeltaRange*>(scratch_d),
+                static_cast<uint32_t>(count),
+                cudaStream);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "%s: descriptor allocation failed", kName);
     } catch (const std::exception& e) {
@@ -323,7 +338,12 @@ ZL_Report decodeRuns(
 poly::span<const DecodeKernel> deltaCudaKernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        { kName, isDeltaRun, scratchSizeOfRuns, decodeRuns },
+        { .name     = kName,
+          .accepts  = isDeltaRun,
+          .measure  = measureRuns,
+          .choose   = chooseBatch,
+          .describe = describeRuns,
+          .launch   = launchBatch },
     };
     return kKernels;
 }

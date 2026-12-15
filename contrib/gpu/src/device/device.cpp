@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/src/device/device.hpp"
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -24,14 +25,30 @@ ZL_Report Stream::copyToHostAndSynchronize(
     return device().doCopyToHostAndSynchronize(copies, native_);
 }
 
-ZL_Report Stream::decodeBatch(
+ZL_Report Stream::launchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
-        size_t scratchBytes) const
+        size_t scratchBytes,
+        FailureOutputs failure) const
 {
-    return device().doDecodeBatch(
-            kernel, runs, scratch_d, scratchBytes, native_);
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            !hasValidFailureOutputs(failure),
+            parameter_invalid,
+            "Invalid failure outputs for a decode launch");
+    if (descriptors_h.empty()) {
+        return ZL_returnSuccess();
+    }
+    return device().doLaunchBatch(
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure,
+            native_);
 }
 
 ZL_Report Stream::allocate(size_t size, size_t alignment, void*& ptr_d) const
@@ -78,6 +95,29 @@ ZL_Report Stream::copyHostToDevice(
     return device().doCopyHostToDevice(copies, native_);
 }
 
+ZL_Report Stream::initializeDecodeStatuses(
+        const FailureOutputs& failure,
+        poly::span<const uint32_t> frameStatuses_h,
+        size_t numFrames,
+        uint64_t planningFailure) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (numFrames == 0) {
+        return ZL_returnSuccess();
+    }
+    ZL_ERR_IF_GT(numFrames, UINT32_MAX, parameter_invalid);
+    if (!frameStatuses_h.empty()) {
+        ZL_ERR_IF_NULL(frameStatuses_h.data(), parameter_invalid);
+        ZL_ERR_IF_NE(frameStatuses_h.size(), numFrames, parameter_invalid);
+    }
+    ZL_ERR_IF(
+            !hasValidFailureOutputs(failure),
+            parameter_invalid,
+            "Invalid failure outputs for status initialization");
+    return device().doInitializeDecodeStatuses(
+            failure, frameStatuses_h, planningFailure, native_, numFrames);
+}
+
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -116,11 +156,11 @@ ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::chooseDecodeBatches(
+ZL_Report Device::chooseDecodeShards(
         poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeBatch>& batches) const
+        std::vector<DecodeShard>& shards) const
 {
-    return openzl::gpu::chooseDecodeBatches(decodeKernels_, runs, batches);
+    return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
 }
 
 ZL_Report Device::doCheckStream(void*)
@@ -140,14 +180,23 @@ ZL_Report Device::doJoin(void*, poly::span<const Stream>) noexcept
     return ZL_returnSuccess();
 }
 
-ZL_Report Device::doDecodeBatch(
+ZL_Report Device::doLaunchBatch(
         const DecodeKernel& kernel,
-        poly::span<const BoundCodecRun> runs,
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
         void* scratch_d,
         size_t scratchBytes,
+        FailureOutputs failure,
         void* native)
 {
-    return decodeBatchWith(kernel, runs, scratch_d, scratchBytes, native);
+    return launchBatchWith(
+            kernel,
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            failure,
+            native);
 }
 
 } // namespace openzl::gpu

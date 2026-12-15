@@ -146,28 +146,79 @@ struct BoundBatch {
         }
     }
 
+    void describe()
+    {
+        const auto& kernel = deltaKernel();
+        const poly::span<const CodecRunInfo> metadata{ info };
+        const poly::span<const BoundCodecRun> bound{ runs };
+        const size_t split = runs.size() / 2;
+        std::array<ShardMeasure, 2> shards{};
+        ASSERT_FALSE(ZL_isError(
+                kernel.measure(metadata.first(split), shards[0])));
+        ASSERT_FALSE(ZL_isError(
+                kernel.measure(metadata.subspan(split), shards[1])));
+        ASSERT_FALSE(ZL_isError(kernel.choose(shards, choices)));
+        ASSERT_EQ(choices.descriptorSize, sizeof(DeltaRange));
+        ASSERT_EQ(choices.alignment, alignof(DeltaRange));
+        descriptors.resize(
+                shards[0].scratch.numDescriptors
+                + shards[1].scratch.numDescriptors);
+
+        // Describe the two shards into disjoint slices of one merged batch.
+        const size_t splitBytes =
+                shards[0].scratch.numDescriptors * choices.descriptorSize;
+        const auto bytes = descriptorBytes();
+        ASSERT_FALSE(ZL_isError(kernel.describe(
+                choices, bound.first(split), bytes.first(splitBytes))));
+        ASSERT_FALSE(ZL_isError(kernel.describe(
+                choices, bound.subspan(split), bytes.subspan(splitBytes))));
+    }
+
+    poly::span<std::byte> descriptorBytes()
+    {
+        return poly::as_writable_bytes(poly::span<DeltaRange>{ descriptors });
+    }
+
     std::vector<BoundCodecRun> runs;
     std::vector<CodecRunInfo> info;
+    BatchChoices choices;
+    std::vector<DeltaRange> descriptors;
+};
+
+struct TestFailureState {
+    FailureOutputs clear(cudaStream_t stream) const
+    {
+        ZL_CUDA_CHECK(cudaMemsetAsync(
+                storage.get(), 0, 2 * sizeof(uint64_t), stream));
+        return { storage.get(),
+                 reinterpret_cast<uint32_t*>(storage.get() + 1) };
+    }
+
+    DevicePtr<uint64_t> storage = deviceAlloc<uint64_t>(2);
 };
 
 void expectBatchRoundTrip(poly::span<const DeviceRun> device)
 {
     const auto& kernel = deltaKernel();
-    const BoundBatch batch(device);
+    BoundBatch batch(device);
     for (const auto& info : batch.info) {
         ASSERT_TRUE(kernel.accepts(info));
     }
     const CudaStream stream;
-    ScratchSize scratch;
-    const auto planned = kernel.scratchSize(batch.info, scratch);
-    ASSERT_FALSE(ZL_isError(planned))
-            << ZL_ErrorCode_toString(ZL_errorCode(planned));
-    const auto memory = deviceAlloc<std::byte>(scratch.bytes);
+    ASSERT_NO_FATAL_FAILURE(batch.describe());
+    const auto descriptors = batch.descriptorBytes();
+    const auto memory = deviceAlloc<std::byte>(descriptors.size());
+    const TestFailureState failure;
     for (const auto& run : device) {
         run.resetOutput(stream.get());
     }
-    const auto report = kernel.decode(
-            batch.runs, memory.get(), scratch.bytes, stream.get());
+    const auto report = kernel.launch(
+            batch.choices,
+            descriptors,
+            memory.get(),
+            descriptors.size(),
+            failure.clear(stream.get()),
+            stream.get());
     ASSERT_FALSE(ZL_isError(report))
             << ZL_ErrorCode_toString(ZL_errorCode(report));
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
@@ -210,15 +261,23 @@ void expectCapturedRoundTrip(poly::span<const DeviceRun> device)
 {
     const auto& kernel = deltaKernel();
     BoundBatch batch(device);
-    ScratchSize scratch;
-    ASSERT_FALSE(ZL_isError(kernel.scratchSize(batch.info, scratch)));
-    const auto memory = deviceAlloc<std::byte>(scratch.bytes);
+    ASSERT_NO_FATAL_FAILURE(batch.describe());
+    const auto descriptors = batch.descriptorBytes();
+    const size_t scratchBytes = descriptors.size();
+    const auto memory = deviceAlloc<std::byte>(scratchBytes);
     const CudaStream stream;
+    const TestFailureState failure;
+    const auto failureOutputs = failure.clear(stream.get());
 
     ZL_CUDA_CHECK(
             cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeGlobal));
-    const auto report = kernel.decode(
-            batch.runs, memory.get(), scratch.bytes, stream.get());
+    const auto report = kernel.launch(
+            batch.choices,
+            descriptors,
+            memory.get(),
+            scratchBytes,
+            failureOutputs,
+            stream.get());
     cudaGraph_t rawGraph = nullptr;
     const auto ended     = cudaStreamEndCapture(stream.get(), &rawGraph);
     std::unique_ptr<
@@ -266,9 +325,10 @@ void expectCapturedRoundTrip(poly::span<const DeviceRun> device)
     graph.reset();
     batch.runs.clear();
     batch.info.clear();
+    std::vector<DeltaRange>{}.swap(batch.descriptors);
     for (int replay = 0; replay < 2; ++replay) {
         ZL_CUDA_CHECK(
-                cudaMemsetAsync(memory.get(), 0, scratch.bytes, stream.get()));
+                cudaMemsetAsync(memory.get(), 0, scratchBytes, stream.get()));
         for (const auto& run : device) {
             run.resetOutput(stream.get());
         }
@@ -306,22 +366,31 @@ TEST(DecodeDeltaCudaTest, EnqueuesOnABusyStream)
     test::DeltaTestRun data{ .version = 13, .width = 2 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(data, 514));
     const DeviceRun device(data, 1, 0);
-    const auto run     = device.bind();
     const auto& kernel = deltaKernel();
-    ScratchSize scratch;
-    ASSERT_FALSE(ZL_isError(kernel.scratchSize({ &run.info, 1 }, scratch)));
-    const auto memory = deviceAlloc<std::byte>(scratch.bytes);
+    BoundBatch batch({ &device, 1 });
+    ASSERT_NO_FATAL_FAILURE(batch.describe());
+    const auto descriptors = batch.descriptorBytes();
+    const auto memory = deviceAlloc<std::byte>(descriptors.size());
     const CudaStream stream;
+    const TestFailureState failure;
+    const auto failureOutputs = failure.clear(stream.get());
+    const auto launch = [&] {
+        return kernel.launch(
+                batch.choices,
+                descriptors,
+                memory.get(),
+                descriptors.size(),
+                failureOutputs,
+                stream.get());
+    };
     // The steady-state path should not wait behind work already on the stream.
-    ASSERT_FALSE(ZL_isError(kernel.decode(
-            { &run, 1 }, memory.get(), scratch.bytes, stream.get())));
+    ASSERT_FALSE(ZL_isError(launch()));
     device.resetOutput(stream.get());
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
 
     StreamHold hold;
     ZL_CUDA_CHECK(cudaLaunchHostFunc(stream.get(), waitForRelease, &hold));
-    const auto report = kernel.decode(
-            { &run, 1 }, memory.get(), scratch.bytes, stream.get());
+    const auto report = launch();
     const auto queued = cudaStreamQuery(stream.get());
     hold.release.set_value();
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
@@ -341,28 +410,53 @@ TEST(DecodeDeltaCudaTest, RejectsInvalidScratchAndCompactsEmptyRuns)
     const std::array device{ DeviceRun(empty, 0, 0), DeviceRun(one, 0, 1) };
     BoundBatch batch(device);
     const auto& kernel = deltaKernel();
-    ScratchSize scratch;
-    ASSERT_FALSE(ZL_isError(kernel.scratchSize(batch.info, scratch)));
-    EXPECT_EQ(scratch.bytes, sizeof(DeltaRange));
-    EXPECT_EQ(scratch.alignment, alignof(DeltaRange));
-    const auto memory = deviceAlloc<std::byte>(scratch.bytes + 1);
+    ASSERT_NO_FATAL_FAILURE(batch.describe());
+    const auto descriptors = batch.descriptorBytes();
+    ASSERT_EQ(descriptors.size(), sizeof(DeltaRange));
+    const auto memory = deviceAlloc<std::byte>(descriptors.size() + 1);
+    const TestFailureState failure;
+    const auto failureOutputs = failure.clear(nullptr);
+    const auto launch = [&](poly::span<const std::byte> bytes,
+                            void* scratch_d,
+                            size_t scratchBytes) {
+        return kernel.launch(
+                batch.choices,
+                bytes,
+                scratch_d,
+                scratchBytes,
+                failureOutputs,
+                nullptr);
+    };
     for (const auto report : {
-                 kernel.decode(
-                         batch.runs, memory.get(), scratch.bytes - 1, nullptr),
-                 kernel.decode(
-                         batch.runs, memory.get() + 1, scratch.bytes, nullptr),
-                 kernel.decode(batch.runs, nullptr, scratch.bytes, nullptr),
+                 launch(descriptors, memory.get(), descriptors.size() - 1),
+                 launch(descriptors, memory.get() + 1, descriptors.size()),
+                 launch(descriptors, nullptr, descriptors.size()),
+                 launch(descriptors.first(1), memory.get(), descriptors.size()),
          }) {
         EXPECT_EQ(ZL_errorCode(report), ZL_ErrorCode_parameter_invalid);
     }
+    EXPECT_EQ(
+            ZL_errorCode(kernel.describe(batch.choices, batch.runs, {})),
+            ZL_ErrorCode_logicError);
     batch.runs.back().inputs = {};
     EXPECT_EQ(
-            ZL_errorCode(kernel.decode(
-                    batch.runs, memory.get(), scratch.bytes, nullptr)),
+            ZL_errorCode(
+                    kernel.describe(batch.choices, batch.runs, descriptors)),
             ZL_ErrorCode_parameter_invalid);
-    EXPECT_FALSE(ZL_isError(kernel.decode({}, nullptr, 0, nullptr)));
-    EXPECT_FALSE(ZL_isError(
-            kernel.decode({ batch.runs.data(), 1 }, nullptr, 0, nullptr)));
+    EXPECT_FALSE(ZL_isError(kernel.describe(
+            batch.choices, { batch.runs.data(), 1 }, {})));
+    EXPECT_FALSE(ZL_isError(launch({}, nullptr, 0)));
+}
+
+TEST(DecodeDeltaCudaTest, RejectsTooManyDescriptorsAcrossShards)
+{
+    std::array<ShardMeasure, 2> shards{};
+    shards[0].scratch.numDescriptors = UINT32_MAX;
+    shards[1].scratch.numDescriptors = 1;
+    BatchChoices choices;
+    EXPECT_EQ(
+            ZL_errorCode(deltaKernel().choose(shards, choices)),
+            ZL_ErrorCode_allocation);
 }
 
 struct DeltaShape {

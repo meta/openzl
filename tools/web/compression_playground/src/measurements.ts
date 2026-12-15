@@ -28,27 +28,6 @@ export const FIRST_DIRECTION: Record<SortKey, SortDirection> = {
   decompressMBps: 'desc',
 };
 
-/** Named ends of a trained frontier, which is ordered best ratio first. */
-export type FrontierTag = 'max ratio' | 'balanced' | 'max speed';
-
-/**
- * A single measurement needs no rank to read, and a frontier of two has no
- * middle. Three or more take all three names, the middle by rank rather than
- * by any property of the numbers, which matches how the frontier is ordered.
- */
-export function frontierTag(index: number, total: number): FrontierTag | null {
-  if (total < 2) {
-    return null;
-  }
-  if (index === 1) {
-    return 'max ratio';
-  }
-  if (index === total) {
-    return 'max speed';
-  }
-  return total >= 3 && index === Math.ceil(total / 2) ? 'balanced' : null;
-}
-
 /**
  * What one measurement ran at, for the `LEVEL / PROFILE` column: the profile
  * for OpenZL, marked when it was trained, and the level otherwise. Every row
@@ -173,4 +152,33 @@ export function measurementKey(measurement: Pick<JobResult, 'job' | 'candidate'>
 /** `idle` and `loading` carry no outcome yet. */
 export function resultsOf(runState: RunState): readonly JobResult[] {
   return runState.status === 'idle' || runState.status === 'loading' ? [] : runState.results;
+}
+
+/** The numbers a benchmark measurement can be held to; each is higher-is-better. */
+export const MINIMUM_KEYS = ['ratio', 'compressMBps', 'decompressMBps'] as const;
+export type MinimumKey = (typeof MINIMUM_KEYS)[number];
+
+/** A null field means no minimum for that number. */
+export type CandidateMinimums = Readonly<Record<MinimumKey, number | null>>;
+
+export const NO_MINIMUMS: CandidateMinimums = {ratio: null, compressMBps: null, decompressMBps: null};
+
+/** Whether a measurement misses any active minimum. */
+export function isBelowMinimums(result: JobResult, minimums: CandidateMinimums): boolean {
+  return MINIMUM_KEYS.some((key) => {
+    const minimum = minimums[key];
+    return minimum !== null && result[key] < minimum;
+  });
+}
+
+/**
+ * What a minimum input holds, as a minimum. Blank, or anything that is not a
+ * positive number, sets none: every measurement clears a minimum of zero.
+ */
+export function parseMinimum(text: string): number | null {
+  if (text.trim() === '') {
+    return null;
+  }
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }

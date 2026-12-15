@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/testkit/host_memory_device.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -17,6 +18,31 @@ class HostMemoryDevice final : public Device {
     HostMemoryDevice() : Device(DecodeKernelTable{}) {}
 
    protected:
+    ZL_Report doInitializeDecodeStatuses(
+            const FailureOutputs& failure,
+            poly::span<const uint32_t> frameStatuses_h,
+            uint64_t planningFailure,
+            void*,
+            size_t numFrames) override
+    {
+        for (size_t f = 0; f < numFrames; ++f) {
+            failure.frameStatuses_d[f] =
+                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
+        }
+        if (planningFailure != 0) {
+            // Only the first failure stays, as with the kernels' CAS.
+            uint64_t expected = 0;
+            __atomic_compare_exchange_n(
+                    failure.word_d,
+                    &expected,
+                    planningFailure,
+                    false,
+                    __ATOMIC_RELAXED,
+                    __ATOMIC_RELAXED);
+        }
+        return ZL_returnSuccess();
+    }
+
     ZL_Report doCopyToHostAndSynchronize(
             poly::span<const DeviceToHostCopy> copies,
             void*) override

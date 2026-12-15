@@ -2,7 +2,7 @@
 
 import type {CompressorName} from './compressors.ts';
 import type {JobResult} from './benchmarkTypes.ts';
-import {measurementKey} from './measurements.ts';
+import {isBelowMinimums, measurementKey, NO_MINIMUMS, type CandidateMinimums} from './measurements.ts';
 
 /** A codec's levels or one OpenZL job's measurements on a ratio-against-speed chart. */
 export interface Series {
@@ -16,6 +16,8 @@ export interface ChartPoint {
   readonly label: string;
   /** The measurement's `measurementKey`, so a table row can find its point. */
   readonly key: string;
+  /** A measurement the minimums cut, which the charts grey out. */
+  readonly belowMinimums: boolean;
 }
 
 /** Which throughput a chart plots; the ratio is always the other axis. */
@@ -32,13 +34,23 @@ export function chartAxisScales(scale: ChartScale): {x: AxisScale; y: AxisScale}
  * Each OpenZL training job has its own curve. zstd and gzip each have one curve
  * connecting their selected levels.
  */
-export function buildSeries(results: readonly JobResult[], axis: SpeedAxis): ReadonlyMap<string, Series> {
+export function buildSeries(
+  results: readonly JobResult[],
+  axis: SpeedAxis,
+  minimums: CandidateMinimums = NO_MINIMUMS,
+): ReadonlyMap<string, Series> {
   const bySeries = new Map<string, {compressor: CompressorName; points: ChartPoint[]}>();
   for (const result of results) {
     if (!plottable(result[axis]) || !plottable(result.ratio)) {
       continue;
     }
-    const point = {x: result[axis], y: result.ratio, label: pointLabel(result), key: measurementKey(result)};
+    const point = {
+      x: result[axis],
+      y: result.ratio,
+      label: pointLabel(result),
+      key: measurementKey(result),
+      belowMinimums: isBelowMinimums(result, minimums),
+    };
     const compressor = result.job.compressor;
     const key = compressor === 'OpenZL' ? result.job.id : compressor;
     const series = bySeries.get(key);

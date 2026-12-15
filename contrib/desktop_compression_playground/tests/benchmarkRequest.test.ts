@@ -41,6 +41,20 @@ describe('validateRequest', () => {
     expect(validated).not.toBe(valid);
   });
 
+  it('preserves a requested training budget', () => {
+    const valid = request({
+      compressors: [openZLRow({training: {paretoFrontier: true, candidates: 10, maxTimeSecs: 5}})],
+    });
+    expect(validateRequest(valid)).toEqual(valid);
+  });
+
+  it('rejects invalid training budgets', () => {
+    for (const maxTimeSecs of [-1, 1.5, '5']) {
+      const training = {paretoFrontier: true, candidates: 10, maxTimeSecs};
+      rejects(request({compressors: [openZLRow({training})]}), 'OpenZL training options are invalid');
+    }
+  });
+
   it('keeps only the fields DesktopRunConfig has', () => {
     const validated = validateRequest(
       request({

@@ -92,7 +92,7 @@ async function* measure(job: BenchmarkJob, data: Uint8Array, openzl: OpenZL | nu
           yield {type: 'failure', failure: {job, candidate, message: messageOf(error)}};
           continue;
         }
-        yield {type: 'result', result: {...metrics, job, candidate}};
+        yield {type: 'result', result: {...metrics, job, candidate, serializedCompressor: compressor}};
       }
       return;
     }

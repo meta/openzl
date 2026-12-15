@@ -1,8 +1,30 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {Box, Button, IconButton, Popover, Portal, Select, Text, createListCollection} from '@chakra-ui/react';
+import {
+  Box,
+  Button,
+  IconButton,
+  Popover,
+  Portal,
+  Select,
+  Text,
+  VStack,
+  chakra,
+  createListCollection,
+} from '@chakra-ui/react';
 import {LuSlidersHorizontal, LuX} from 'react-icons/lu';
 import {DEFAULT_CHART_SCALE, type ChartScale} from '../charts.ts';
+import type {MinimumKey} from '../measurements.ts';
+
+const FIELDS = [
+  {key: 'ratio', label: 'Compression ratio', unit: '×'},
+  {key: 'compressMBps', label: 'Compression speed', unit: 'MB/s'},
+  {key: 'decompressMBps', label: 'Decompression speed', unit: 'MB/s'},
+] as const satisfies readonly {key: MinimumKey; label: string; unit: string}[];
+
+export type MinimumsText = Readonly<Record<MinimumKey, string>>;
+
+export const NO_MINIMUMS_TEXT: MinimumsText = {ratio: '', compressMBps: '', decompressMBps: ''};
 
 const SCALES = createListCollection({
   items: [
@@ -12,12 +34,26 @@ const SCALES = createListCollection({
   ],
 });
 
+function SettingsSectionLabel({children}: {children: string}) {
+  return (
+    <Text fontSize="10px" fontWeight="semibold" color="pg.faint" textTransform="uppercase" m={0}>
+      {children}
+    </Text>
+  );
+}
+
 export default function ResultsSettings({
   scale,
   onScaleChange,
+  filters,
 }: {
   scale: ChartScale;
   onScaleChange: (scale: ChartScale) => void;
+  filters?: {
+    minimums: MinimumsText;
+    onMinimumChange: (key: MinimumKey, text: string) => void;
+    onReset: () => void;
+  };
 }) {
   return (
     <Popover.Root positioning={{placement: 'bottom-end', gutter: 4}}>
@@ -67,7 +103,10 @@ export default function ResultsSettings({
                 color="pg.faint"
                 fontSize="12px"
                 fontWeight="normal"
-                onClick={() => onScaleChange(DEFAULT_CHART_SCALE)}>
+                onClick={() => {
+                  onScaleChange(DEFAULT_CHART_SCALE);
+                  filters?.onReset();
+                }}>
                 Reset
               </Button>
               <Popover.CloseTrigger asChild>
@@ -76,10 +115,66 @@ export default function ResultsSettings({
                 </IconButton>
               </Popover.CloseTrigger>
             </Box>
-            <Box p="16px">
-              <Text fontSize="10px" fontWeight="semibold" color="pg.faint" m={0} mb="12px">
-                DISPLAY
-              </Text>
+            {filters && (
+              <VStack align="stretch" gap="12px" px="16px" pt="16px">
+                <SettingsSectionLabel>Filter</SettingsSectionLabel>
+                {FIELDS.map(({key, label, unit}) => (
+                  <chakra.label key={key} display="flex" alignItems="center" gap="6px" minH="34px">
+                    <Text
+                      as="span"
+                      flex="1"
+                      fontSize="13px"
+                      lineHeight="1.2"
+                      maxW={key === 'decompressMBps' ? '120px' : undefined}
+                      mr="auto">
+                      {label}
+                    </Text>
+                    <Text as="span" aria-hidden="true" color="pg.muted" fontSize="12px">
+                      ≥
+                    </Text>
+                    <Box
+                      display="flex"
+                      alignItems="center"
+                      gap="4px"
+                      w="88px"
+                      h="32px"
+                      flexShrink={0}
+                      px="8px"
+                      borderWidth="1px"
+                      borderColor="pg.border"
+                      borderRadius="4px"
+                      _focusWithin={{outline: '2px solid', outlineColor: 'pg.accent'}}>
+                      <chakra.input
+                        aria-label={`Minimum ${label.toLowerCase()} (${unit})`}
+                        type="number"
+                        inputMode="decimal"
+                        min={0}
+                        step="any"
+                        placeholder="-.-"
+                        fontSize="12px"
+                        minW={0}
+                        flex="1"
+                        outline="none"
+                        css={{
+                          appearance: 'textfield',
+                          '&::-webkit-inner-spin-button, &::-webkit-outer-spin-button': {appearance: 'none'},
+                        }}
+                        value={filters.minimums[key]}
+                        onChange={(event) => {
+                          filters.onMinimumChange(key, event.target.value);
+                        }}
+                      />
+                      <Text as="span" aria-hidden="true" color="pg.muted" fontSize="12px" flexShrink={0}>
+                        {unit}
+                      </Text>
+                    </Box>
+                  </chakra.label>
+                ))}
+                <Box borderTopWidth="1px" borderColor="pg.border" />
+              </VStack>
+            )}
+            <VStack align="stretch" gap="12px" p="16px">
+              <SettingsSectionLabel>Display</SettingsSectionLabel>
               <Box display="flex" alignItems="center" justifyContent="space-between" gap="12px" minH="36px">
                 <Select.Root
                   ids={{trigger: 'chart-axes-trigger'}}
@@ -144,7 +239,7 @@ export default function ResultsSettings({
                   </Select.Positioner>
                 </Select.Root>
               </Box>
-            </Box>
+            </VStack>
           </Popover.Content>
         </Popover.Positioner>
       </Portal>

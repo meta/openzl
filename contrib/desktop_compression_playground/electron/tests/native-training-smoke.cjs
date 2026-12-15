@@ -4,6 +4,8 @@
 
 'use strict';
 
+const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -76,6 +78,26 @@ async function main() {
       throw new Error('Native training returned an invalid result');
     }
 
+    const {serializedCompressor, job} = openZLResults[0];
+    assert.ok(serializedCompressor instanceof Uint8Array && serializedCompressor.length > 0);
+    const compressorPath = path.join(temporaryDirectory, 'serial-trained-1.zlc');
+    const framePath = path.join(temporaryDirectory, 'sample.zl');
+    const restoredPath = path.join(temporaryDirectory, 'restored.bin');
+    fs.writeFileSync(compressorPath, serializedCompressor);
+    execFileSync(zliPath, [
+      'compress',
+      inputPath,
+      '--compressor',
+      compressorPath,
+      '--level',
+      String(job.level),
+      '--output',
+      framePath,
+    ]);
+    execFileSync(zliPath, ['decompress', framePath, '--output', restoredPath]);
+    assert.ok(fs.readFileSync(restoredPath).equals(fs.readFileSync(inputPath)));
+    assert.ok(results.slice(openZLResults.length).every((result) => result.serializedCompressor === undefined));
+
     const untrained = await runAll({
       zliPath,
       zstdBenchmarkPath,
@@ -87,7 +109,10 @@ async function main() {
     });
     if (
       untrained.length !== 2 ||
-      untrained.some((result) => result.candidate !== null || result.srcSize !== SAMPLE_SIZE)
+      untrained.some(
+        (result) =>
+          result.candidate !== null || result.srcSize !== SAMPLE_SIZE || result.serializedCompressor !== undefined,
+      )
     ) {
       throw new Error('Native untrained benchmark returned an invalid result');
     }

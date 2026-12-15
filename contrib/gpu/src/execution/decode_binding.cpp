@@ -11,7 +11,6 @@
 
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
-#include "openzl/shared/utils.h"
 #include "openzl/zl_data.h"
 
 namespace openzl::gpu {
@@ -20,7 +19,7 @@ namespace {
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
  * codec run, with the shape and storage size of each of its streams, its codec
- * header, and its frame's format version.
+ * header, and its frame's format version and index in the original call.
  *
  * It reads no device memory and needs no addresses. So planning can choose a
  * kernel for every run before anything is allocated (binding, part 1). It also
@@ -59,6 +58,7 @@ Result<DecodeInfo> buildInfo(
         if (header == nullptr) {
             ZL_ERR(logicError, "Prepared chunk has no frame header");
         }
+        ZL_ERR_IF_GT(chunk.frameIndex, UINT32_MAX, parameter_invalid);
         formatVersions.push_back(header->formatVersion);
     }
 
@@ -98,6 +98,7 @@ Result<DecodeInfo> buildInfo(
                                         info.outputs }
                                         .subspan(
                                                 firstOutput, run.outputs.count),
+                        .frameIndex = static_cast<uint32_t>(chunk.frameIndex),
                 });
     }
     return info;
@@ -105,21 +106,21 @@ Result<DecodeInfo> buildInfo(
 
 /**
  * For each wave, gives the info of its runs to the device in plan order,
- * and turns the batches that the device chooses into plan indexes.
+ * and turns the shards that the device chooses into plan indexes.
  *
- * @c Device::chooseDecodeBatches returns positions in the list it received, so
+ * @c Device::chooseDecodeShards returns positions in the list it received, so
  * @c waveRuns keeps the plan index of each position.
  */
-Result<std::vector<PlannedDecodeBatch>> planBatches(
+Result<std::vector<PlannedShard>> planShards(
         const Device& device,
         const WorkSchedule& schedule,
         const DecodeInfo& info)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    std::vector<PlannedDecodeBatch> planned;
+    std::vector<PlannedShard> planned;
     std::vector<PlannedCodecRunIndex> waveRuns;
     std::vector<CodecRunInfo> waveInfo;
-    std::vector<CodecRunInfo> batchInfo;
+    std::vector<CodecRunInfo> shardInfo;
     for (size_t w = 0; w < schedule.waves.size(); ++w) {
         waveRuns.clear();
         waveInfo.clear();
@@ -128,30 +129,23 @@ Result<std::vector<PlannedDecodeBatch>> planBatches(
             waveRuns.push_back(index);
             waveInfo.push_back(info.codecRuns.at(index));
         }
-        std::vector<DecodeBatch> chosen;
-        ZL_ERR_IF_ERR(device.chooseDecodeBatches(waveInfo, chosen));
-        for (const DecodeBatch& batch : chosen) {
+        std::vector<DecodeShard> chosen;
+        ZL_ERR_IF_ERR(device.chooseDecodeShards(waveInfo, chosen));
+        for (const DecodeShard& shard : chosen) {
             // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because
             // that macro compares copies of its operands.
-            if (batch.kernel == nullptr) {
-                ZL_ERR(logicError, "The device chose a batch without a kernel");
+            if (shard.kernel == nullptr) {
+                ZL_ERR(logicError, "The device chose a shard without a kernel");
             }
-            const DecodeKernel& kernel = *batch.kernel;
-            PlannedDecodeBatch plannedBatch{ .wave = w, .kernel = &kernel };
-            batchInfo.clear();
-            for (const size_t i : batch.runs) {
-                plannedBatch.codecRuns.push_back(waveRuns.at(i));
-                batchInfo.push_back(waveInfo.at(i));
+            const DecodeKernel& kernel = *shard.kernel;
+            PlannedShard plannedShard{ .wave = w, .kernel = &kernel };
+            shardInfo.clear();
+            for (const size_t i : shard.runs) {
+                plannedShard.codecRuns.push_back(waveRuns.at(i));
+                shardInfo.push_back(waveInfo.at(i));
             }
-            ZL_ERR_IF_ERR(kernel.scratchSize(batchInfo, plannedBatch.scratch));
-            ZL_ERR_IF(
-                    plannedBatch.scratch.alignment == 0
-                            || !ZL_isPow2(plannedBatch.scratch.alignment),
-                    logicError,
-                    "%s reported a scratch alignment that is not a power of "
-                    "two",
-                    kernel.name);
-            planned.push_back(std::move(plannedBatch));
+            ZL_ERR_IF_ERR(kernel.measure(shardInfo, plannedShard.measure));
+            planned.push_back(std::move(plannedShard));
         }
     }
     return planned;
@@ -169,20 +163,20 @@ class Binder {
            const ExecutionRequirements& requirements,
            const ArenaAddresses& arenas,
            poly::span<const void* const> chunks_d,
-           poly::span<const PlannedDecodeBatch> batches)
+           poly::span<const PlannedShard> shards)
             : plan_(plan),
               info_(info),
               requirements_(requirements),
               arenas_(arenas),
               chunks_d_(chunks_d),
-              batches_(batches)
+              shards_(shards)
     {
     }
 
     BoundDecode bind()
     {
         resolveStreamData();
-        bindBatches();
+        bindShards();
         addTerminalCopies();
         return std::move(bound_);
     }
@@ -243,43 +237,29 @@ class Binder {
     }
 
     /**
-     * Builds one @c BoundBatch for each batch: its runs, in the batch's order,
-     * with the addresses of their streams, and its scratch address.
+     * Binds each shard's runs to their resolved stream device addresses,
+     * preserving run order within each shard.
      */
-    void bindBatches()
+    void bindShards()
     {
         size_t numRuns = 0;
-        for (const PlannedDecodeBatch& batch : batches_) {
-            numRuns += batch.codecRuns.size();
+        for (const PlannedShard& shard : shards_) {
+            numRuns += shard.codecRuns.size();
         }
         // The spans below point into these arrays, so they must not grow
-        // after this reservation. Each run is in at most one batch.
+        // after this reservation. Each run is in at most one shard.
         bound_.inputs.reserve(info_.inputs.size());
         bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
-        bound_.batches.reserve(batches_.size());
-        for (size_t b = 0; b < batches_.size(); ++b) {
-            const PlannedDecodeBatch& batch = batches_[b];
-            const size_t firstRun           = bound_.codecRuns.size();
-            for (const PlannedCodecRunIndex r : batch.codecRuns) {
+        bound_.shardRuns.reserve(shards_.size());
+        for (const PlannedShard& shard : shards_) {
+            const size_t firstRun = bound_.codecRuns.size();
+            for (const PlannedCodecRunIndex r : shard.codecRuns) {
                 bindCodecRun(r);
             }
-            const std::optional<size_t> scratch =
-                    requirements_.batchScratch.at(b);
-            bound_.batches.push_back(
-                    {
-                            .kernel = batch.kernel,
-                            .runs =
-                                    poly::span<const BoundCodecRun>{
-                                            bound_.codecRuns }
-                                            .subspan(
-                                                    firstRun,
-                                                    batch.codecRuns.size()),
-                            .scratch_d    = scratch.has_value()
-                                       ? arenas_.addressOf(*scratch)
-                                       : nullptr,
-                            .scratchBytes = batch.scratch.bytes,
-                    });
+            bound_.shardRuns.push_back(
+                    poly::span<const BoundCodecRun>{ bound_.codecRuns }.subspan(
+                            firstRun, shard.codecRuns.size()));
         }
     }
 
@@ -343,7 +323,7 @@ class Binder {
     const ExecutionRequirements& requirements_;
     const ArenaAddresses& arenas_;
     poly::span<const void* const> chunks_d_;
-    poly::span<const PlannedDecodeBatch> batches_;
+    poly::span<const PlannedShard> shards_;
 
     /// The device address of each stream, indexed by stream.
     std::vector<std::byte*> streamData_d_;
@@ -366,41 +346,16 @@ Result<DecodeInfo> buildDecodeInfo(
     }
 }
 
-Result<std::vector<PlannedDecodeBatch>> planDecodeBatches(
+Result<std::vector<PlannedShard>> planDecodeShards(
         const Device& device,
         const WorkSchedule& schedule,
         const DecodeInfo& info)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return planBatches(device, schedule, info);
+        return planShards(device, schedule, info);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
-    }
-}
-
-void addScratchRequirements(
-        poly::span<const PlannedDecodeBatch> batches,
-        ExecutionRequirements& requirements)
-{
-    requirements.batchScratch.assign(batches.size(), std::nullopt);
-    for (size_t i = 0; i < batches.size(); ++i) {
-        const ScratchSize& scratch = batches[i].scratch;
-        if (scratch.bytes == 0) {
-            continue;
-        }
-        requirements.batchScratch.at(i) = requirements.requirements.size();
-        requirements.requirements.push_back(
-                {
-                        .content   = StorageContent::BatchScratch,
-                        .arena     = ArenaClass::StreamArena,
-                        .lifetime  = { .firstUse = DecodeExecutionStage::
-                                               decodeStart(),
-                                       .lastUse = DecodeExecutionStage::
-                                               decodeEnd() },
-                        .size      = scratch.bytes,
-                        .alignment = scratch.alignment,
-                });
     }
 }
 
@@ -410,11 +365,11 @@ Result<BoundDecode> bindDecode(
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
         poly::span<const void* const> chunks_d,
-        poly::span<const PlannedDecodeBatch> batches)
+        poly::span<const PlannedShard> shards)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return Binder{ plan, info, requirements, arenas, chunks_d, batches }
+        return Binder{ plan, info, requirements, arenas, chunks_d, shards }
                 .bind();
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);

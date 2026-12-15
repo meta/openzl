@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "openzl/openzl.h"
+// Must stay the first include: this test checks the umbrella header compiles
+// on its own.
+#include "openzl/openzl.h" // IWYU pragma: keep
 
 #include <gtest/gtest.h>
 

@@ -31,11 +31,29 @@ std::vector<size_t> outputSizesOf(
         size_t numFinalOutputs);
 
 /**
+ * Checks @p outputs, one buffer for the data of each final output of
+ * @p layout, in final-output order, against the destination arenas of the
+ * layout.
+ *
+ * @returns Success; @c dstCapacity_tooSmall for a buffer smaller than its
+ * output, also an empty buffer whatever its address; @c parameter_invalid if
+ * @p outputs has no buffer for a final output of the layout, or if a nonempty
+ * buffer is null or not aligned as the layout requires; or
+ * @c temporaryLibraryLimitation if the layout puts the string lengths of a
+ * final output in a caller buffer, which one buffer per output cannot supply.
+ */
+ZL_Report checkOutputBuffers(
+        const AllocationLayout& layout,
+        poly::span<const poly::span<std::byte>> outputs);
+
+/**
  * Places @p size bytes at the first multiple of @p alignment, a power of two,
  * at or after @p end, and moves @p end past them.
  *
- * @returns The offset of the bytes, or @c integerOverflow if their end does
- * not fit in @c size_t, after which @p end is unchanged.
+ * @returns The offset of the bytes; @c logicError if @p alignment is not a
+ * power of two, which is a library bug because the alignments come from the
+ * decoder's allocation layouts; or @c integerOverflow if their end does not fit
+ * in @c size_t. After an error, @p end is unchanged.
  */
 ZL_Report placeAligned(size_t size, size_t alignment, size_t& end);
 
@@ -43,7 +61,8 @@ ZL_Report placeAligned(size_t size, size_t alignment, size_t& end);
  * Bytes of one buffer that holds every workspace arena of @p layout, in layout
  * order, each at the next offset that is a multiple of its alignment.
  *
- * @returns The size, 0 if the layout has no workspace arena, or
+ * @returns The size, 0 if the layout has no workspace arena; @c logicError if
+ * the alignment of a workspace arena is not a power of two; or
  * @c integerOverflow if the size does not fit in @c size_t.
  */
 ZL_Report workspaceSizeOf(const AllocationLayout& layout);
@@ -67,12 +86,11 @@ class DecodeResources {
      * arena.
      *
      * @param layout It must outlive the result.
-     * @returns The resources; @c dstCapacity_tooSmall; @c parameter_invalid
-     * if @p buffers has no buffer for a final output of the layout, if a
-     * buffer is null or not aligned as the layout requires, or if the
-     * workspace arenas do not fit in the workspace buffer; or
-     * @c temporaryLibraryLimitation if the layout puts the string lengths of a
-     * final output in a caller buffer, which @c DecodeBuffers cannot supply.
+     * @returns The resources; an error of @c checkOutputBuffers for the
+     * output buffers; @c parameter_invalid if the workspace buffer is null or
+     * the workspace arenas do not fit in it; @c logicError if the alignment of
+     * a workspace arena is not a power of two; or @c integerOverflow if the
+     * workspace size does not fit in @c size_t.
      */
     static Result<DecodeResources> create(
             const AllocationLayout& layout,

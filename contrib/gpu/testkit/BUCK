@@ -105,6 +105,16 @@ cpp_library(
     exported_deps = ["../src/device:device"],
 )
 
+# Runs one kernel over some runs as a single-shard batch, for kernel tests.
+cpp_library(
+    # @autodeps-skip
+    name = "launch_runs",
+    srcs = ["launch_runs.cpp"],
+    headers = relative_headers(["launch_runs.h"]),
+    header_namespace = "",
+    exported_deps = ["../src/device:device"],
+)
+
 # Parses a frame that has only a host copy, for the decompression tests.
 cpp_library(
     # @autodeps-skip

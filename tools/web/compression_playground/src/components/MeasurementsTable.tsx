@@ -9,7 +9,7 @@ import {
   formatBytes,
   formatRatio,
   formatSpeed,
-  frontierTag,
+  isBelowMinimums,
   measurementKey,
   peaksOf,
   rowDetail,
@@ -17,7 +17,8 @@ import {
   sortMeasurements,
   DEFAULT_SORT,
   FIRST_DIRECTION,
-  type FrontierTag,
+  NO_MINIMUMS,
+  type CandidateMinimums,
   type Peaks,
   type Sort,
   type SortDirection,
@@ -44,12 +45,6 @@ const COLUMNS = [
 
 // The frame's own columns come to 830px.
 const TABLE_MIN_WIDTH = '830px';
-
-const TAG_COLOR: Record<FrontierTag, {bg: string; fg: string}> = {
-  'max ratio': {bg: 'pg.tagRatioBg', fg: 'pg.tagRatioFg'},
-  balanced: {bg: 'pg.tagBalancedBg', fg: 'pg.tagBalancedFg'},
-  'max speed': {bg: 'pg.tagSpeedBg', fg: 'pg.tagSpeedFg'},
-};
 
 /**
  * The sorted column shows the one arrow it is sorted by, the rest both faintly,
@@ -108,32 +103,16 @@ function BarCell({
   );
 }
 
-/** Which of a trained frontier's compressors this is, and its tag if it has one. */
+/** Which of a trained frontier's compressors this is. */
 function CandidateRank({result}: {result: JobResult}) {
   const candidate = result.candidate;
   if (candidate === null) {
     return null;
   }
-  const tag = frontierTag(candidate.index, candidate.total);
   return (
-    <>
-      <Text fontSize="12px" color="pg.faint" m={0}>
-        #{candidate.index}
-      </Text>
-      {tag !== null && (
-        <Box
-          px="6px"
-          py="2px"
-          borderRadius="4px"
-          bg={TAG_COLOR[tag].bg}
-          color={TAG_COLOR[tag].fg}
-          fontSize="11px"
-          fontWeight="semibold"
-          whiteSpace="nowrap">
-          {tag}
-        </Box>
-      )}
-    </>
+    <Text fontSize="12px" color="pg.faint" m={0}>
+      #{candidate.index}
+    </Text>
   );
 }
 
@@ -234,18 +213,21 @@ const NONE_HIDDEN: ReadonlySet<CompressorName> = new Set();
 /**
  * `highlighted` picks out the row with that `measurementKey`. `onHighlight`
  * hears the key of the row under the pointer, or null once it leaves. Rows of
- * a `hidden` codec are left out; the bars still scale to the whole run.
+ * a `hidden` codec and measurements below `minimums` are left out;
+ * the bars still scale to the whole run.
  */
 export default function MeasurementsTable({
   runState,
   highlighted = null,
   onHighlight,
   hidden = NONE_HIDDEN,
+  minimums = NO_MINIMUMS,
 }: {
   runState: RunState;
   highlighted?: string | null;
   onHighlight?: (key: string | null) => void;
   hidden?: ReadonlySet<CompressorName>;
+  minimums?: CandidateMinimums;
 }) {
   const [sort, setSort] = useState<Sort>(DEFAULT_SORT);
 
@@ -254,7 +236,9 @@ export default function MeasurementsTable({
     return null;
   }
   const peaks: Peaks = peaksOf(results);
-  const rows = sortMeasurements(results, sort).filter((row) => !hidden.has(row.job.compressor));
+  const rows = sortMeasurements(results, sort).filter(
+    (row) => !hidden.has(row.job.compressor) && !isBelowMinimums(row, minimums),
+  );
 
   return (
     <Box display="flex" flexDirection="column" gap="16px" pt="12px">
