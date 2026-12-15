@@ -1,4 +1,4 @@
-// (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
+// Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #ifndef OPENZL_TESTS_DICT_TEST_HELPERS_H
 #define OPENZL_TESTS_DICT_TEST_HELPERS_H
