@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 """
 Generate CPP opcode definitions from sddl2_opcodes.def
 

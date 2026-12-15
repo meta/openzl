@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 """
 Generate the SDDL2 assembly opcode reference inside Assembly_opcodes.md.
 

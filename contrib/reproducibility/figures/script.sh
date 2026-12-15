@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
+# Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # These variables need to be set correctly to work
 export ZLI="../../zli"

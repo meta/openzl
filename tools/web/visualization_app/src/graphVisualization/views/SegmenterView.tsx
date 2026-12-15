@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 import {Box, Flex, HStack, IconButton, NumberInput, Pagination} from '@chakra-ui/react';
 import {Handle, Position} from '@xyflow/react';
 import {HiChevronLeft, HiChevronRight} from 'react-icons/hi';
