@@ -180,6 +180,31 @@ describe('buildSeries', () => {
   });
 });
 
+describe('buildSeries with minimums', () => {
+  it('marks the measurements below the minimum regardless of codec or training', () => {
+    const job = {id: 't', compressor: 'OpenZL', training: {paretoFrontier: true, candidates: 6}} as const;
+    const series = buildSeries(
+      [
+        result(job, {candidate: {index: 1, total: 2}, ratio: 20, compressMBps: 50}),
+        result(job, {candidate: {index: 2, total: 2}, ratio: 5, compressMBps: 400}),
+        result({compressor: 'zstd'}, {ratio: 3}),
+        result({compressor: 'gzip'}, {ratio: 10}),
+        result({compressor: 'OpenZL', id: 'untrained'}, {ratio: 8}),
+      ],
+      'compressMBps',
+      {ratio: 10, compressMBps: null, decompressMBps: null},
+    );
+    const marks = [...series.values()].flatMap((one) => one.points.map((point) => [point.label, point.belowMinimums]));
+    expect(marks).toEqual([
+      ['OpenZL serial #1', false],
+      ['OpenZL serial #2', true],
+      ['zstd Level 1', true],
+      ['gzip Level 1', false],
+      ['OpenZL serial', true],
+    ]);
+  });
+});
+
 describe('toggleCodec', () => {
   it('adds a codec that was shown and removes one that was hidden', () => {
     const hidden = toggleCodec(new Set(), 'zstd');
