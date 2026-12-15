@@ -2,13 +2,29 @@
 
 #include <gtest/gtest.h>
 
+#include <stdint.h>
+#include <array>
 #include <cstring>
 #include <map>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "openzl/dict/bundle.h"
 #include "openzl/dict/dict.h"
 #include "openzl/dict/dict_constants.h"
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_input.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_materializer.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_output.h"
+#include "openzl/zl_portability.h"
+#include "openzl/zl_public_nodes.h"
+#include "openzl/zl_version.h"
 
 #include "openzl/cpp/CCtx.hpp"
 #include "openzl/cpp/CParam.hpp"
