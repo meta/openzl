@@ -21,6 +21,8 @@ const {execFile, spawn} = require('node:child_process');
 const {z} = require('zod');
 const {assertReadableByNativeTools, windowsAnsiCodePage} = require('./ansi-path.cjs');
 
+// Default when no budget is requested; match OPENZL_WASM_TRAIN_DEFAULT_MAX_TIME_SECS.
+const TRAINING_MAX_TIME_SECS = 30;
 const TRAINING_THREADS = Math.min(4, Math.max(1, os.availableParallelism()));
 const csvCount = z.string().trim().regex(/^\d+$/, 'expected a whole number').transform(Number);
 const csvNumber = z.string().trim().min(1, 'expected a number').transform(Number).pipe(z.number().finite().min(0));
@@ -315,10 +317,11 @@ async function benchmark(zliPath, inputPath, compressorArgs, job, csvPath, conte
  * @param {string} inputPath
  * @param {OpenZlBenchmarkJob} job
  * @param {number} candidates
+ * @param {number | undefined} maxTimeSecs Training budget. As in WASM, zero or omitted uses the default.
  * @param {string} outputDirectory
  * @param {ZliContext & {onProgress?: (fraction: number) => void}} context
  */
-async function trainedCandidatePaths(zliPath, inputPath, job, candidates, outputDirectory, context) {
+async function trainedCandidatePaths(zliPath, inputPath, job, candidates, maxTimeSecs, outputDirectory, context) {
   await runZli(
     zliPath,
     [
@@ -334,6 +337,8 @@ async function trainedCandidatePaths(zliPath, inputPath, job, candidates, output
       '--threads',
       String(TRAINING_THREADS),
       '--use-all-samples',
+      '--max-time-secs',
+      String(maxTimeSecs || TRAINING_MAX_TIME_SECS),
     ],
     context,
   );
@@ -434,6 +439,7 @@ async function* measureOpenZL(
       input,
       job,
       job.training.candidates,
+      job.training.maxTimeSecs,
       path.join(workDirectory, 'candidates'),
       {...context, onProgress},
     );

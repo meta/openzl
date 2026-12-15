@@ -18,7 +18,9 @@ const candidateSchema = z
   .refine(({index, total}) => index <= total, {message: 'candidate index is past the total', path: ['index']})
   .nullable();
 
-const trainingSchema = z.object({paretoFrontier: z.literal(true), candidates: z.int().min(1)}).nullable();
+const trainingSchema = z
+  .object({paretoFrontier: z.literal(true), candidates: z.int().min(1), maxTimeSecs: z.int().min(0).optional()})
+  .nullable();
 
 const jobBase = {id: z.string(), rowId: z.int(), level: z.int(), iterations: z.int().min(1)};
 
