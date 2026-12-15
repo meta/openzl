@@ -2,8 +2,14 @@
 #ifndef ZS_COMMON_UTILS_H
 #define ZS_COMMON_UTILS_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

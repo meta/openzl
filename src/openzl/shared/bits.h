@@ -4,13 +4,17 @@
 #define ZSTRONG_COMMON_BITS_H
 
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 #ifdef _MSC_VER
 #    include <intrin.h> // For _byteswap_* intrinsics
 #endif
 
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 #if ZL_HAS_BMI2
 #    include <immintrin.h>
