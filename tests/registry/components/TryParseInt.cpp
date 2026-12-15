@@ -1,10 +1,21 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <stddef.h>
+#include <stdint.h>
+#include <initializer_list>
+#include <memory>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "openzl/codecs/zl_generic.h"
 #include "openzl/codecs/zl_parse_int.h"
 #include "openzl/codecs/zl_store.h"
+#include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/Exception.hpp"
+#include "tests/datagen/DataGen.h"
+#include "tests/registry/OpenZLComponent.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 
