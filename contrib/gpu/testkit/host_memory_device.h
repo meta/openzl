@@ -4,6 +4,7 @@
 
 #include <memory>
 
+#include "contrib/gpu/src/checksum/checksum_check.hpp"
 #include "contrib/gpu/src/device/device.hpp"
 
 namespace openzl::gpu::testkit {
@@ -17,13 +18,24 @@ namespace openzl::gpu::testkit {
  * rejects a copy with a null address, so tests catch callers that break the
  * contract.
  *
- * It decodes nothing: its kernel table is empty, so
+ * It decodes nothing: its codec table is empty, so
  * @c Device::chooseDecodeShards returns @c temporaryLibraryLimitation for
  * every run. Tests that check decoded bytes run on a GPU and compare with
- * core.
+ * core. Its utility kernels are the @c hostChecksumKernel of each checksum.
  *
  * @returns The device, or nullptr if allocation fails.
  */
 std::unique_ptr<Device> makeHostMemoryDevice();
+
+/**
+ * The utility kernel of the checks that report @p code, for a test device
+ * whose device memory is host memory: each check of a batch (see
+ * @c ChecksumDescriptor) hashes its bytes with core's `XXH3_64bits` and
+ * reports a mismatch as the CUDA kernel does, in the failure word only if it
+ * holds 0, and in the frame's entry only if it holds 0.
+ *
+ * @p code must be @c compressedChecksumWrong or @c contentChecksumWrong.
+ */
+const DecodeKernel& hostChecksumKernel(ZL_ErrorCode code);
 
 } // namespace openzl::gpu::testkit

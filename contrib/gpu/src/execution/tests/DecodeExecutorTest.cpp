@@ -317,7 +317,8 @@ DecodeKernelTable variantTable()
 class RecordingDevice final : public Device {
    public:
     explicit RecordingDevice(DecodeKernelTable table = tableOf(kRecorded))
-            : Device(std::move(table)), events(recordedEvents())
+            : Device(DeviceKernelTable{ .decode = std::move(table) }),
+              events(recordedEvents())
     {
         events.clear();
         recordingAnswers() = {};
