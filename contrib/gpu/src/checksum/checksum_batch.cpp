@@ -30,6 +30,7 @@ ZL_Report planChecksumBatch(
         runs[i].inputs =
                 poly::span<const InputStreamInfo>{ inputs }.subspan(2 * i, 2);
         runs[i].frameIndex     = check.frameIndex;
+        runs[i].reportRank     = check.reportRank;
         boundInputs[2 * i]     = { .data_d = check.data_d };
         boundInputs[2 * i + 1] = { .data_d = check.expected_d };
         boundRuns[i]           = {

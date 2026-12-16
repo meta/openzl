@@ -130,6 +130,7 @@ struct DeviceCheck {
     const uint8_t* expected;
     uint32_t frameIndex;
     uint32_t code;
+    uint64_t reportRank;
 };
 static_assert(sizeof(DeviceCheck) == sizeof(ChecksumDescriptor));
 
@@ -488,7 +489,8 @@ __device__ __forceinline__ void finishCheck(
         reportDecodeFailure(
                 failure,
                 static_cast<ZL_ErrorCode>(check.code),
-                check.frameIndex);
+                check.frameIndex,
+                check.reportRank);
     }
 }
 
@@ -930,6 +932,7 @@ struct ChecksumEngineKernel {
                 .expected   = static_cast<const uint8_t*>(run.inputs[1].data_d),
                 .frameIndex = run.info.frameIndex,
                 .code       = static_cast<uint32_t>(kCode),
+                .reportRank = run.info.reportRank,
             };
             std::copy_n(
                     reinterpret_cast<const std::byte*>(&check),

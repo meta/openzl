@@ -521,6 +521,7 @@ class CudaDevice final : public Device {
                 numFrames,
                 failure.word_d,
                 planningFailure,
+                failure.reports_d,
                 static_cast<cudaStream_t>(native));
         if (result != cudaSuccess) {
             if (cudaPeekAtLastError() != pending) {
@@ -528,6 +529,30 @@ class CudaDevice final : public Device {
             }
             ZL_ERR(GENERIC,
                    "Initializing CUDA decode statuses failed: %s",
+                   cudaGetErrorString(result));
+        }
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(
+            const FailureOutputs& failure,
+            void* native,
+            size_t numFrames) override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        const cudaError_t pending = cudaPeekAtLastError();
+        const cudaError_t result  = finishCudaDecodeStatuses(
+                failure.frameStatuses_d,
+                numFrames,
+                failure.word_d,
+                failure.reports_d,
+                static_cast<cudaStream_t>(native));
+        if (result != cudaSuccess) {
+            if (cudaPeekAtLastError() != pending) {
+                clearLastError();
+            }
+            ZL_ERR(GENERIC,
+                   "Finishing CUDA decode statuses failed: %s",
                    cudaGetErrorString(result));
         }
         return ZL_returnSuccess();

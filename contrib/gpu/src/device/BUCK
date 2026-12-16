@@ -70,6 +70,7 @@ cpp_library(
         "../checksum:cuda_checksum",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
         "../common:cuda_launch",
+        "../common:failure_report",
     ],
     exported_deps = [":device"],
     exported_external_deps = [("cuda", None, "cuda-lazy")],

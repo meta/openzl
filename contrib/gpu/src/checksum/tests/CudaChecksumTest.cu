@@ -16,6 +16,7 @@
 #include "contrib/gpu/src/checksum/host_xxh3.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "openzl/common/assertion.h"
 
 namespace openzl::gpu {
@@ -76,6 +77,10 @@ Reports runChecks(
     ZL_CUDA_CHECK(cudaMemset(word_d.get(), 0, sizeof(uint64_t)));
     ZL_CUDA_CHECK(
             cudaMemset(statuses_d.get(), 0, numFrames * sizeof(uint32_t)));
+    // Bytes of 0xFF clear the report state, as the start of a call does.
+    const size_t reportsBytes = reportsWordsOf(numFrames) * sizeof(uint64_t);
+    DevicePtr<uint64_t> reports_d = deviceAlloc<uint64_t>(reportsBytes / 8);
+    ZL_CUDA_CHECK(cudaMemset(reports_d.get(), 0xFF, reportsBytes));
     DevicePtr<std::byte> scratch_d =
             deviceAlloc<std::byte>(std::max<size_t>(batch.scratchBytes, 1));
     if (ZL_isError(kernel.launch(
@@ -83,10 +88,18 @@ Reports runChecks(
                 batch.descriptors_h,
                 scratch_d.get(),
                 batch.scratchBytes,
-                { .word_d = word_d.get(), .frameStatuses_d = statuses_d.get() },
+                { .word_d          = word_d.get(),
+                  .frameStatuses_d = statuses_d.get(),
+                  .reports_d       = reports_d.get() },
                 nullptr))) {
         throw std::runtime_error("launching the checks failed");
     }
+    ZL_CUDA_CHECK(finishCudaDecodeStatuses(
+            statuses_d.get(),
+            numFrames,
+            word_d.get(),
+            reports_d.get(),
+            nullptr));
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     Reports reports;
     reports.statuses.resize(numFrames);
@@ -249,10 +262,7 @@ TEST(CudaChecksumTest, ReportsEachMismatchWithTheCodeOfItsKernel)
             uint32_t(code), 0, uint32_t(code), 0, uint32_t(code), 0,
         };
         EXPECT_EQ(reports.statuses, expected);
-        const auto wordFrame = static_cast<uint32_t>(reports.word);
-        ASSERT_LT(wordFrame, expected.size());
-        EXPECT_EQ(reports.word >> 32, expected[wordFrame]);
-        EXPECT_EQ(reports.word >> 32, uint64_t(code));
+        EXPECT_EQ(reports.word, uint64_t(code) << 32);
     }
 }
 
@@ -277,13 +287,16 @@ TEST(CudaChecksumTest, RejectsScratchThatIsTooSmall)
     DevicePtr<std::byte> scratch_d = deviceAlloc<std::byte>(batch.scratchBytes);
     DevicePtr<uint64_t> word_d     = deviceAlloc<uint64_t>(1);
     DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    DevicePtr<uint64_t> reports_d  = deviceAlloc<uint64_t>(reportsWordsOf(1));
     const auto launchShort         = [&] {
         return kernel.launch(
                 batch.choices,
                 batch.descriptors_h,
                 scratch_d.get(),
                 batch.scratchBytes - 1,
-                { .word_d = word_d.get(), .frameStatuses_d = statuses_d.get() },
+                { .word_d          = word_d.get(),
+                          .frameStatuses_d = statuses_d.get(),
+                          .reports_d       = reports_d.get() },
                 nullptr);
     };
 #if ZL_ENABLE_ASSERT
@@ -471,12 +484,15 @@ TEST(CudaChecksumTest, RejectsMeasureAndChooseOverflowAndNoOpsOnEmptyLaunch)
     ASSERT_FALSE(ZL_isError(kernel.choose({}, emptyChoices)));
     DevicePtr<uint64_t> word_d     = deviceAlloc<uint64_t>(1);
     DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    DevicePtr<uint64_t> reports_d  = deviceAlloc<uint64_t>(reportsWordsOf(1));
     EXPECT_FALSE(ZL_isError(kernel.launch(
             emptyChoices,
             {},
             nullptr,
             0,
-            { .word_d = word_d.get(), .frameStatuses_d = statuses_d.get() },
+            { .word_d          = word_d.get(),
+              .frameStatuses_d = statuses_d.get(),
+              .reports_d       = reports_d.get() },
             nullptr)));
 }
 

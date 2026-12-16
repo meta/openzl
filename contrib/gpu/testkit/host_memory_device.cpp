@@ -8,26 +8,13 @@
 #include <memory>
 #include <new>
 
+#include "contrib/gpu/src/common/failure_report.hpp"
 #include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/xxhash.h"
 
 namespace openzl::gpu::testkit {
 namespace {
-
-/// Sets @p value to @p desired only if it holds 0, as the kernels' CAS does.
-template <typename T>
-void setIfClear(T& value, T desired)
-{
-    T expected = 0;
-    __atomic_compare_exchange_n(
-            &value,
-            &expected,
-            desired,
-            false,
-            __ATOMIC_RELAXED,
-            __ATOMIC_RELAXED);
-}
 
 /// The checks of @c hostChecksumKernel, which report @p kCode.
 template <ZL_ErrorCode kCode>
@@ -80,6 +67,7 @@ struct HostChecksumKernel {
                         static_cast<const std::byte*>(run.inputs[1].data_d),
                 .frameIndex = run.info.frameIndex,
                 .code       = static_cast<uint32_t>(kCode),
+                .reportRank = run.info.reportRank,
             };
             std::memcpy(
                     descriptors_h.subspan(i * sizeof(check), sizeof(check))
@@ -116,10 +104,11 @@ struct HostChecksumKernel {
                 == stored) {
                 continue;
             }
-            setIfClear(
-                    *failure.word_d,
-                    (uint64_t{ check.code } << 32) | check.frameIndex);
-            setIfClear(failure.frameStatuses_d[check.frameIndex], check.code);
+            reportDecodeFailureOnHost(
+                    failure,
+                    static_cast<ZL_ErrorCode>(check.code),
+                    check.frameIndex,
+                    check.reportRank);
         }
         return ZL_returnSuccess();
     }
@@ -158,21 +147,20 @@ class HostMemoryDevice final : public Device {
             void*,
             size_t numFrames) override
     {
-        for (size_t f = 0; f < numFrames; ++f) {
-            failure.frameStatuses_d[f] =
-                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
-        }
-        if (planningFailure != 0) {
-            // Only the first failure stays, as with the kernels' CAS.
-            uint64_t expected = 0;
-            __atomic_compare_exchange_n(
-                    failure.word_d,
-                    &expected,
-                    planningFailure,
-                    false,
-                    __ATOMIC_RELAXED,
-                    __ATOMIC_RELAXED);
-        }
+        initializeStatusesOnHost(
+                failure,
+                frameStatuses_h.empty() ? nullptr : frameStatuses_h.data(),
+                numFrames,
+                planningFailure);
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(
+            const FailureOutputs& failure,
+            void*,
+            size_t numFrames) override
+    {
+        finishStatusesOnHost(failure, numFrames);
         return ZL_returnSuccess();
     }
 

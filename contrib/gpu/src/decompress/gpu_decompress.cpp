@@ -50,7 +50,7 @@ ZL_Report checkFailureOutputs(const FailureOutputs& failure, size_t numFrames)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(
-            !hasValidFailureOutputs(failure),
+            !hasValidStatusOutputs(failure),
             parameter_invalid,
             "The failure word or the frame status array is null or "
             "unaligned");
@@ -1552,8 +1552,9 @@ ZL_Report buffersOfTask(
  * into @c dsts_d[i].
  *
  * Each task binds and describes its shards in parallel on @p executor. Task
- * workspaces, merged batch scratch, and frame uploads share a single block
- * from @p deviceMemory, placed in that order.
+ * workspaces, merged batch scratch, frame uploads, and the report state of
+ * the call's kernels share a single block from @p deviceMemory, placed in that
+ * order.
  *
  * @param dstSizes Receives each frame's decompressed byte size on success (0
  * for a rejected frame), or is empty if the caller does not need per-frame
@@ -1572,6 +1573,7 @@ ZL_Report launchDecompress(
         const Executor& executor)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ASSERT_NULL(failure.reports_d);
     std::vector<ByteRange> workspaces;
     size_t alignment = 1;
     ZL_TRY_LET_CONST(
@@ -1589,6 +1591,18 @@ ZL_Report launchDecompress(
             placeAligned(scratch.bytes, scratch.alignment, blockSize));
     ZL_TRY_LET_CONST(
             size_t, uploadOffset, placeAligned(uploadSize, 1, blockSize));
+    // Only a kernel reports, so a call without batches keeps no report state.
+    const size_t reportsBytes = plan.merged.batches.empty()
+            ? 0
+            : reportsWordsOf(frames.frames.size()) * sizeof(uint64_t);
+    size_t reportsOffset      = 0;
+    if (reportsBytes != 0) {
+        alignment = std::max(alignment, alignof(uint64_t));
+        ZL_TRY_SET(
+                size_t,
+                reportsOffset,
+                placeAligned(reportsBytes, alignof(uint64_t), blockSize));
+    }
     std::byte* block_d = nullptr;
     std::optional<ReleaseOnExit> releaseBlock;
     if (blockSize != 0) {
@@ -1601,6 +1615,10 @@ ZL_Report launchDecompress(
                 ? poly::span<std::byte>{}
                 : poly::span<std::byte>{ block_d + offset, size };
     };
+    if (reportsBytes != 0) {
+        failure.reports_d = reinterpret_cast<uint64_t*>(
+                blockSlice(reportsOffset, reportsBytes).data());
+    }
     ZL_ERR_IF_ERR(stream.initializeDecodeStatuses(
             failure,
             plan.frameStatuses_h,
@@ -1633,6 +1651,7 @@ ZL_Report launchDecompress(
             failure,
             executor);
     ZL_ERR_IF_ERR(report);
+    ZL_ERR_IF_ERR(stream.finishDecodeStatuses(failure, frames.frames.size()));
     if (!dstSizes.empty()) {
         std::fill(dstSizes.begin(), dstSizes.end(), size_t{ 0 });
         for (const PlannedDecode& decode : plan.decodes) {

@@ -10,57 +10,54 @@
 
 #include <cuda_runtime.h>
 
-#if defined(__CUDACC__)
-#    include <cuda/atomic>
-#endif
-
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/failure_report.hpp"
 #include "openzl/zl_errors.h"
 
 namespace openzl::gpu {
 
-/**
- * The failure word value that reports bad data with @p code in frame
- * @p frameIndex of a call: the code in the high 32 bits, and the frame index
- * in the low 32 bits. A @p code of `ZL_ErrorCode_no_error` becomes
- * `ZL_ErrorCode_GENERIC`, so a report is never 0.
- */
-__host__ __device__ constexpr uint64_t failureWordValue(
-        ZL_ErrorCode code,
-        uint32_t frameIndex)
-{
-    const auto reported = static_cast<uint32_t>(
-            code == ZL_ErrorCode_no_error ? ZL_ErrorCode_GENERIC : code);
-    return (static_cast<uint64_t>(reported) << 32) | frameIndex;
-}
-
 #if defined(__CUDACC__)
 /**
- * Reports bad data with @p code in frame @p frameIndex to @p failure. One
- * device-scope compare-and-swap sets the word only if it holds 0, so the first
- * report stays, also a report of an earlier call that shares the word. A
- * second compare-and-swap sets the frame's entry to the code only if it holds
- * 0. Any thread can call this function any number of times. The kernel does not
- * read the word or the statuses in other ways, and does not stop when they are
- * set.
+ * Lowers the 64-bit word at @p p, an address in global memory, to @p value
+ * with one relaxed reduction at device scope. A generic atomic minimum would
+ * also emit, at each call site, a path for shared memory that emulates the
+ * minimum with a compare-and-swap loop.
+ */
+__device__ inline void minimumInGlobalMemory(uint64_t* p, uint64_t value)
+{
+    asm volatile(
+            "{\n\t.reg .u64 g;\n\tcvta.to.global.u64 g, %0;\n\t"
+            "red.relaxed.gpu.global.min.u64 [g], %1;\n\t}"
+            :
+            : "l"(p), "l"(value)
+            : "memory");
+}
+
+/**
+ * Reports bad data with @p code in frame @p frameIndex to @p failure, from the
+ * run of rank @p rank (see @c CodecRunInfo::reportRank). Any thread can call
+ * this function any number of times. The kernel does not read the word or the
+ * statuses, and does not stop when it reports.
+ *
+ * The report is one atomic minimum on the frame's word of the call's report
+ * state, and the end of the call writes the statuses and the word from that
+ * state (see @c common/failure_report.hpp). So the frame's entry ends with the
+ * code of the frame's report of the lowest rank, the lower code among reports
+ * of one rank, and the failure word ends with the code of the lowest frame
+ * that failed, unless the word holds a report of an earlier call that shares
+ * it. Neither depends on the order of the reports. One atomic keeps the code
+ * of the kernels that report small, so their registers and their speed stay
+ * the same.
  */
 __device__ inline void reportDecodeFailure(
         const FailureOutputs& failure,
         ZL_ErrorCode code,
-        uint32_t frameIndex)
+        uint32_t frameIndex,
+        uint64_t rank)
 {
-    const uint64_t value = failureWordValue(code, frameIndex);
-    uint64_t clearWord   = 0;
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(*failure.word_d)
-            .compare_exchange_strong(
-                    clearWord, value, cuda::memory_order_relaxed);
-    uint32_t clearStatus = 0;
-    cuda::atomic_ref<uint32_t, cuda::thread_scope_device>(
-            failure.frameStatuses_d[frameIndex])
-            .compare_exchange_strong(
-                    clearStatus,
-                    static_cast<uint32_t>(value >> 32),
-                    cuda::memory_order_relaxed);
+    minimumInGlobalMemory(
+            failure.reports_d + failure_report::kFirstReportWord + frameIndex,
+            failure_report::reportOf(rank, failure_report::reportedCode(code)));
 }
 #endif // defined(__CUDACC__)
 
