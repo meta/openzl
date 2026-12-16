@@ -12,7 +12,8 @@ load("../../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
 
-# The runtime-neutral parts of tokenize_numeric: element range, binding.
+# The runtime-neutral parts of tokenize_numeric and tokenize_fixed: element
+# range, binding.
 cpp_library(
     # @autodeps-skip
     name = "tokenize_codec",
@@ -37,6 +38,18 @@ cpp_library(
     exported_deps = ["../../common:codec_decode_planning"],
 )
 
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_tokenize_output_test",
+    srcs = ["tests/PlanTokenizeOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":plan_tokenize_output",
+    ],
+)
+
 cpp_library(
     # @autodeps-skip
     name = "decode_tokenize_cuda",
@@ -55,6 +68,68 @@ cpp_library(
         "../../common:codec_decode_execution",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_tokenize_cuda_test",
+    srcs = ["tests/DecodeTokenizeCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../testkit:launch_runs",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../common:unread_frame_statuses",
+        "../../device:cuda_device",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_tokenize_cuda",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "tokenize_fixed_end_to_end_test",
+    srcs = ["tests/TokenizeFixedEndToEndTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "../../decompress:decompress_on_gpu",
+        "fbsource//third-party/googletest:gtest",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
