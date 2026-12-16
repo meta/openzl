@@ -25,6 +25,15 @@ size_t descriptorBytes(size_t numFrames)
     return roundUp(numFrames * sizeof(ZstdFrame), kZstdScratchAlignment);
 }
 
+size_t maxDstSizeOf(poly::span<const ZstdFrame> frames_h)
+{
+    size_t m = 0;
+    for (const ZstdFrame& f : frames_h) {
+        m = std::max(m, f.dstSize);
+    }
+    return m;
+}
+
 ZstdScratchBudget budgetOf(poly::span<const ZstdFrame> frames_h)
 {
     ZstdScratchBudget budget;
@@ -57,6 +66,7 @@ ZstdScratchBudget zstdFrameScratchBudget(size_t dstSize)
 ZL_Report decodeZstdFramesDeviceCuda(
         const ZstdFrame* frames_d,
         size_t numFrames,
+        size_t maxDstSize,
         const ZstdScratchBudget& budget,
         ZstdFrameStatus* statuses_d,
         FailureOutputs failure,
@@ -96,6 +106,7 @@ ZL_Report decodeZstdFramesDeviceCuda(
     const cudaError_t err = zstd::launchDecodeFrames(
             frames_d,
             static_cast<uint32_t>(numFrames),
+            maxDstSize,
             budget,
             reinterpret_cast<uint32_t*>(statuses_d),
             failure,
@@ -163,6 +174,7 @@ ZL_Report decodeZstdFramesCuda(
     return decodeZstdFramesDeviceCuda(
             frames_d,
             frames_h.size(),
+            maxDstSizeOf(frames_h),
             budget,
             statuses_d,
             failure,

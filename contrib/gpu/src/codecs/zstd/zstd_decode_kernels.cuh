@@ -17,14 +17,38 @@ namespace openzl::gpu::zstd {
 
 /// Decode paths of launchDecodeFrames.
 enum class DecodePath {
+    /// Two warps per frame for small batches of frames of one block or
+    /// less, the block pipeline for the other batches.
+    automatic,
     /// The block pipeline for every batch.
     pipeline,
+    /// Two warps per frame for every batch: one decodes sequences, the
+    /// other executes them.
+    twoWarp,
     /// The warp-per-frame kernel for every batch.
     warpPerFrame,
 };
 
-/// Testing aid: every launch takes @p path. The default is the pipeline.
+/// Testing aid: every launch takes @p path.
 void setDecodePathForTesting(DecodePath path);
+
+/// Testing aid: dynamic shared memory bytes that one two-warp CTA requires.
+size_t twoWarpSmemBytesForTesting();
+
+/// Testing aid: whether @p path selects the two-warp kernel on a device with
+/// @p numSMs, compute capability @p ccMajor, and @p smemOptin opt-in shared
+/// memory bytes.
+bool shouldUseTwoWarpForTesting(
+        DecodePath path,
+        uint32_t numFrames,
+        size_t maxDstSize,
+        int numSMs,
+        int ccMajor,
+        int smemOptin);
+
+/// Testing aid: the attributes of the two-warp kernel on the current device.
+cudaError_t getTwoWarpKernelAttributesForTesting(
+        cudaFuncAttributes& attributes);
 
 /// Device scratch bytes for @p numFrames frames whose budgets add up to
 /// @p budget.
@@ -37,13 +61,15 @@ ZstdScratchBudget frameScratchBudget(size_t dstSize);
  * Enqueues the decode of @p numFrames frames whose descriptors are already in
  * device memory at @p frames_d. Writes one ZstdFrameStatus per frame to
  * @p statuses_d, and reports each frame whose final status is not ok to
- * @p failure. @p budget is the sum of frameScratchBudget of every frame,
+ * @p failure. @p maxDstSize bounds every frame's dstSize and chooses the
+ * decode path. @p budget is the sum of frameScratchBudget of every frame,
  * and @p scratch_d holds at least decodeScratchBytes(numFrames, budget)
  * bytes.
  */
 cudaError_t launchDecodeFrames(
         const ZstdFrame* frames_d,
         uint32_t numFrames,
+        size_t maxDstSize,
         const ZstdScratchBudget& budget,
         uint32_t* statuses_d,
         FailureOutputs failure,
