@@ -200,6 +200,9 @@ class CountingDevice final : public gpu::Device {
         ZL_ERR_IF_LT(padded, size, allocation);
         void* const allocated_d = std::aligned_alloc(alignment, padded);
         ZL_ERR_IF_NULL(allocated_d, allocation);
+        // A content check can hash an output that a stub kernel does not
+        // write. Zeroed memory makes that hash the same in every run.
+        std::memset(allocated_d, 0, padded);
         ptr_d = allocated_d;
         return ZL_returnSuccess();
     }
