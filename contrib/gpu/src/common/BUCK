@@ -113,6 +113,15 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Warp primitives parameterized on the warp width.
+cpp_library(
+    # @autodeps-skip
+    name = "warp_ops",
+    headers = relative_headers(["warp_ops.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Splits element ranges into equal slices on the host and stages the slice
 # descriptors on the device, for element-wise decode kernels. Codec-agnostic:
 # templated on the element range descriptor.
