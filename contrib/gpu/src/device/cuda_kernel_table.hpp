@@ -6,7 +6,8 @@
 
 namespace openzl::gpu {
 
-/// The CUDA runtime's kernels for each standard codec.
-DecodeKernelTable cudaKernelTable();
+/// The CUDA runtime's kernels for each standard codec, and its utility
+/// kernels.
+DeviceKernelTable cudaKernelTable();
 
 } // namespace openzl::gpu

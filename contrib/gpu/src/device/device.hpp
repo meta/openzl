@@ -74,7 +74,8 @@ class Stream {
      * Enqueues a batch decode with @p kernel on this stream and returns
      * without waiting for the device. Empty @p descriptors_h is a no-op.
      *
-     * @p kernel must come from this device's @c chooseDecodeShards.
+     * @p kernel must come from this device's @c chooseDecodeShards or
+     * @c utilityKernel.
      * @p scratch_d must hold @p scratchBytes bytes laid out per
      * @c BatchChoices, and @p failure holds the failure word and the frame
      * status array, as @c DecodeKernel::launch describes. @p descriptors_h may
@@ -263,10 +264,16 @@ class Device {
             poly::span<const CodecRunInfo> runs,
             std::vector<DecodeShard>& shards) const;
 
+    /**
+     * This device's utility kernel of @p kind, or null if the device does not
+     * have it. The pointer remains valid for the lifetime of this @c Device.
+     */
+    const DecodeKernel* utilityKernel(UtilityKernel kind) const;
+
    protected:
-    /// @p decodeKernels lists this runtime's kernels for each codec. It does
-    /// not change after construction.
-    explicit Device(DecodeKernelTable decodeKernels) noexcept;
+    /// @p kernels lists this runtime's kernels for each codec and its utility
+    /// kernels. It does not change after construction.
+    explicit Device(DeviceKernelTable kernels) noexcept;
 
     /**
      * Checks that @p native, a non-null native stream, belongs to this device.
@@ -319,6 +326,7 @@ class Device {
     friend class Stream;
 
     DecodeKernelTable decodeKernels_;
+    UtilityKernelTable utilityKernels_;
 };
 
 } // namespace openzl::gpu
