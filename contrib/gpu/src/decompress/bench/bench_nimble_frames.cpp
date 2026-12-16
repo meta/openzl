@@ -17,11 +17,14 @@
 // workloads and sizes. --pivco huffman, fse, or both writes pivco_huffman in
 // place of the graph's Huffman codecs, FSE codecs, or both, and adds
 // "+pivco-<item>" to the workload name of its rows. --pivco none keeps the
-// graph and the name. Each thread decodes a run of frames that holds about the
-// same number of decoded bytes. Thread t always runs on the same CPU and writes
-// its own buffers before the timed runs, so on a host with several sockets
-// their pages sit in that CPU's local memory, as a reader's buffers would.
-// Every timed run checks its output against the input.
+// graph and the name. With --profile, a row decodes --mixed-copies copies of
+// the frames that testkit's makeProfileFrames() makes from a profile file (a
+// table of decode graphs and frame sizes), and --profile-report writes the
+// result of each profile row as a TSV file. Each thread decodes a run of frames
+// that holds about the same number of decoded bytes. Thread t always runs on
+// the same CPU and writes its own buffers before the timed runs, so on a host
+// with several sockets their pages sit in that CPU's local memory, as a
+// reader's buffers would. Every timed run checks its output against the input.
 
 #include <pthread.h>
 #include <sched.h>
@@ -32,6 +35,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -50,8 +54,10 @@
 #include <vector>
 
 #include "contrib/gpu/testkit/f32_ladder.h"
+#include "contrib/gpu/testkit/graph_text.h"
 #include "contrib/gpu/testkit/mixed_workload.h"
 #include "contrib/gpu/testkit/nimble_workloads.h"
+#include "contrib/gpu/testkit/profile_workload.h"
 #include "openzl/openzl.hpp"
 #include "tools/arg/arg_parser.h"
 
@@ -89,8 +95,11 @@ struct Options {
     std::vector<EntropyChoice> entropy = { {} };
     // With a mixed workload, the rows decode it instead of single workloads.
     const testkit::MixedWorkload* mixed = nullptr;
-    // Copies of the mixed workload per row.
+    // Copies of the mixed workload or the profile frames per row.
     size_t mixedCopies = 1;
+    // With a profile, the rows decode its frames instead of single workloads.
+    std::optional<std::string> profile;
+    std::optional<std::string> profileReport;
 };
 
 // Parses a positive decimal integer. std::stoull would accept "4x" and "-1".
@@ -238,7 +247,23 @@ Options parseOptions(int argc, char** argv)
             "mixed-copies",
             'n',
             true,
-            "Copies of the mixed workload that each row decodes");
+            "Copies of the mixed workload or the profile frames that each row "
+            "decodes");
+    parser.addGlobalFlag(
+            "profile",
+            'r',
+            true,
+            "Decode the frames of this profile file instead of single "
+            "workloads: a TSV or CSV table with the columns graph and "
+            "decoded_bytes, and optionally frame_bytes, count, workload, and "
+            "the hint columns (see profile_workload.h)");
+    parser.addGlobalFlag(
+            "profile-report",
+            'o',
+            true,
+            "Write the result of each profile row to this TSV file. With "
+            "--pivco, each choice adds its suffix (such as +pivco-both) to "
+            "the path");
     const arg::ParsedArgs args = parser.parse(argc, argv);
 
     Options options;
@@ -280,6 +305,14 @@ Options parseOptions(int argc, char** argv)
     }
     if (const auto value = args.globalFlag("mixed-copies")) {
         options.mixedCopies = parseSize(*value);
+    }
+    options.profile       = args.globalFlag("profile");
+    options.profileReport = args.globalFlag("profile-report");
+    if (options.profile && options.mixed) {
+        throw std::invalid_argument("--profile and --mixed exclude each other");
+    }
+    if (options.profileReport && !options.profile) {
+        throw std::invalid_argument("--profile-report needs --profile");
     }
     const size_t last =
             *std::max_element(options.steps.begin(), options.steps.end());
@@ -778,6 +811,33 @@ void runStep(
     }
 }
 
+// The frames of `frames`, repeated `copies` times. Throws
+// std::invalid_argument if the frame count or the decoded or compressed
+// bytes of all copies overflow size_t.
+template <typename Frames>
+FrameSet repeatedFrames(Frames& frames, size_t copies)
+{
+    const auto bytes = [](const auto& list) {
+        size_t sum = 0;
+        for (const auto& f : list) {
+            sum += f.size();
+        }
+        return sum;
+    };
+    const size_t rawBytes        = bytes(frames.raw);
+    const size_t compressedBytes = bytes(frames.compressed);
+    if (copies > (SIZE_MAX - 1) / frames.raw.size()
+        || (rawBytes > 0 && copies > SIZE_MAX / rawBytes)
+        || (compressedBytes > 0 && copies > SIZE_MAX / compressedBytes)) {
+        throw std::invalid_argument("--mixed-copies is too large");
+    }
+    FrameSet set;
+    set.count      = frames.raw.size() * copies;
+    set.raw        = std::move(frames.raw);
+    set.compressed = std::move(frames.compressed);
+    return set;
+}
+
 // Builds the frames of a mixed workload and times --mixed-copies copies of
 // them for every thread count.
 void runMixed(
@@ -788,12 +848,104 @@ void runMixed(
 {
     testkit::MixedFrames frames = testkit::makeMixedFrames(
             mix, /* seed */ 1, maxThreads, entropy.codecs);
-    FrameSet set;
-    set.count      = frames.raw.size() * options.mixedCopies;
-    set.raw        = std::move(frames.raw);
-    set.compressed = std::move(frames.compressed);
+    FrameSet set = repeatedFrames(frames, options.mixedCopies);
     for (const size_t threads : options.threads) {
         timeRows(options, mix.name + entropy.suffix, set, threads);
+    }
+}
+
+// Errors from OpenZL span several lines, and a TSV field cannot.
+std::string oneLine(std::string text)
+{
+    std::replace_if(
+            text.begin(),
+            text.end(),
+            [](char c) { return c == '\n' || c == '\t' || c == '\r'; },
+            ' ');
+    return text;
+}
+
+// Writes one line for each profile row: its graph and sizes, the frames it
+// got, and its error if it has none. total_frame_bytes adds up the row's
+// frames, and target_frame_bytes is the size of one frame.
+void writeProfileReport(
+        const std::string& path,
+        const std::vector<testkit::ProfileRow>& rows,
+        const std::vector<testkit::ProfileRowResult>& results)
+{
+    std::ofstream out{ path };
+    out << "row\tgraph\tdecoded_bytes\ttarget_frame_bytes\tframes\t"
+           "total_frame_bytes\tentropy\tother_entropy_frames\t"
+           "hint_fallback_frames\terror\n";
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const testkit::ProfileRowResult& r = results.at(i);
+        out << i << '\t' << oneLine(rows[i].graph) << '\t'
+            << rows[i].decodedBytes << '\t'
+            << (rows[i].frameBytes ? std::to_string(*rows[i].frameBytes) : "")
+            << '\t' << r.frames << '\t' << r.frameBytes << '\t' << r.entropy
+            << '\t' << r.otherEntropyFrames << '\t' << r.hintFallbackFrames
+            << '\t' << oneLine(r.error) << '\n';
+    }
+    out.close();
+    if (!out) {
+        throw std::runtime_error("cannot write " + path);
+    }
+}
+
+// Builds the frames of the profile and times --mixed-copies copies of them
+// for every thread count. A row whose graph text does not parse, or whose
+// root stream is typed, gets no frames and its reason in the report.
+void runProfile(
+        const Options& options,
+        const std::vector<testkit::ProfileRow>& rows,
+        const EntropyChoice& entropy,
+        size_t maxThreads)
+{
+    std::vector<testkit::ProfileRowResult> results(rows.size());
+    std::vector<testkit::ProfileRow> kept;
+    std::vector<size_t> keptIndex;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        try {
+            // The timing loop decodes serial roots only.
+            if (testkit::parseGraphText(rows[i].graph).type != 'b') {
+                results[i].error =
+                        "the root stream is typed; the benchmark decodes "
+                        "serial roots only";
+                continue;
+            }
+        } catch (const std::invalid_argument& e) {
+            results[i].error = e.what();
+            continue;
+        }
+        kept.push_back(rows[i]);
+        keptIndex.push_back(i);
+    }
+    testkit::ProfileFrames frames = testkit::makeProfileFrames(
+            kept, { .threads = maxThreads, .codecs = entropy.codecs });
+    for (size_t k = 0; k < kept.size(); ++k) {
+        results[keptIndex[k]] = frames.rows.at(k);
+    }
+    size_t failed = 0;
+    for (const testkit::ProfileRowResult& r : results) {
+        failed += r.error.empty() ? 0 : 1;
+    }
+    std::fprintf(
+            stderr,
+            "note: profile%s: %zu frames from %zu of %zu profile rows\n",
+            entropy.suffix.c_str(),
+            frames.compressed.size(),
+            rows.size() - failed,
+            rows.size());
+    if (options.profileReport) {
+        writeProfileReport(
+                *options.profileReport + entropy.suffix, rows, results);
+    }
+    if (frames.compressed.empty()) {
+        throw std::runtime_error("the profile has no frames");
+    }
+    FrameSet set = repeatedFrames(frames, options.mixedCopies);
+    for (const size_t threads : options.threads) {
+        timeRows(options, "profile" + entropy.suffix, set, threads);
     }
 }
 
@@ -807,6 +959,14 @@ int run(const Options& options)
     if (options.mixed) {
         for (const EntropyChoice& entropy : options.entropy) {
             runMixed(options, *options.mixed, entropy, maxThreads);
+        }
+        return 0;
+    }
+    if (options.profile) {
+        const std::vector<testkit::ProfileRow> rows =
+                testkit::readProfile(*options.profile);
+        for (const EntropyChoice& entropy : options.entropy) {
+            runProfile(options, rows, entropy, maxThreads);
         }
         return 0;
     }
