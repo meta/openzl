@@ -264,6 +264,23 @@ ZL_Report launchSmall(
             "small", choices, descriptors_h, scratch_d, scratchBytes, stream);
 }
 
+ZL_Report launchChecksum(
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
+        void* scratch_d,
+        size_t scratchBytes,
+        FailureOutputs,
+        void* stream)
+{
+    return record(
+            "checksum",
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            stream);
+}
+
 constexpr DecodeKernel kRecorded{
     .name     = "recorded",
     .accepts  = acceptsRecorded,
@@ -271,6 +288,15 @@ constexpr DecodeKernel kRecorded{
     .choose   = chooseRecorded,
     .describe = describeRecorded,
     .launch   = launchRecorded,
+};
+/// A compressed-checksum kernel that records its checks, each with codec 0.
+constexpr DecodeKernel kChecksum{
+    .name     = "checksum",
+    .accepts  = acceptsRecorded,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchChecksum,
 };
 constexpr DecodeKernel kSmall{
     .name     = "small",
@@ -317,14 +343,21 @@ DecodeKernelTable variantTable()
 class RecordingDevice final : public Device {
    public:
     explicit RecordingDevice(DecodeKernelTable table = tableOf(kRecorded))
-            : Device(DeviceKernelTable{ .decode = std::move(table) }),
-              events(recordedEvents())
+            : Device(kernelTable(std::move(table))), events(recordedEvents())
     {
         events.clear();
         recordingAnswers() = {};
     }
 
     std::vector<std::string>& events;
+
+    /// @p decode, with @c kChecksum for compressed checksums.
+    static DeviceKernelTable kernelTable(DecodeKernelTable decode)
+    {
+        DeviceKernelTable kernels{ .decode = std::move(decode) };
+        kernels[UtilityKernel::compressedChecksum] = kChecksum;
+        return kernels;
+    }
 
    protected:
     ZL_Report doFork(void*, size_t count, std::vector<void*>& branches) override
@@ -670,6 +703,46 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
         scratch.span().data() + 2560,
     };
     EXPECT_EQ(recordingAnswers().scratch_d, scratch_d);
+}
+
+TEST(DecodeExecutorTest, LaunchesTheCompressedChecksFirstInWaveZero)
+{
+    // Only the second decode checks its compressed checksums. Its checks still
+    // launch before the codec batch of wave 0, so the code that a corrupt frame
+    // reports first does not depend on the order of the decodes. This fails if
+    // the batches of a wave follow the order in which the first decode lists
+    // its kernels.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+    RecordingDevice device;
+    const DecodeWithBuffers unchecked{
+        frame, valueOf(planDecodeExecution(device, frame.views()))
+    };
+    // The recording kernel reads no bytes, so any chunk with room for its
+    // checksum does.
+    const std::vector<ChunkChecksums> checksums(
+            frame.views().size(), { .compressed = true, .chunkSize = 4 });
+    const DecodeWithBuffers checked{
+        frame, valueOf(planDecodeExecution(device, frame.views(), checksums))
+    };
+    device.events.clear();
+
+    ZL_Report const result =
+            mergeAndLaunch(device.defaultStream(), { &unchecked, &checked });
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    const std::vector<std::string> expected{
+        "fork 2",
+        "checksum" + tridsOf(0, static_cast<int>(frame.views().size()))
+                + " on branch 0",
+        "recorded" + tridsOf(ZL_StandardTransformID_constant_serial, 4)
+                + " on branch 1",
+        "join 2",
+        "recorded" + tridsOf(ZL_StandardTransformID_float_deconstruct, 4),
+        "copy 0",
+    };
+    EXPECT_EQ(device.events, expected);
 }
 
 TEST(DecodeExecutorTest, BindsTheDecodesOnTheExecutor)

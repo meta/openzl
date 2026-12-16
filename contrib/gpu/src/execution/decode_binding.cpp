@@ -163,13 +163,17 @@ class Binder {
            const ExecutionRequirements& requirements,
            const ArenaAddresses& arenas,
            poly::span<const void* const> chunks_d,
-           poly::span<const PlannedShard> shards)
+           poly::span<const PlannedShard> shards,
+           poly::span<const PlannedCheck> checks,
+           poly::span<const CodecRunInfo> checkRuns)
             : plan_(plan),
               info_(info),
               requirements_(requirements),
               arenas_(arenas),
               chunks_d_(chunks_d),
-              shards_(shards)
+              shards_(shards),
+              checks_(checks),
+              checkRuns_(checkRuns)
     {
     }
 
@@ -248,7 +252,7 @@ class Binder {
         }
         // The spans below point into these arrays, so they must not grow
         // after this reservation. Each run is in at most one shard.
-        bound_.inputs.reserve(info_.inputs.size());
+        bound_.inputs.reserve(info_.inputs.size() + 2 * checks_.size());
         bound_.outputs.reserve(info_.outputs.size());
         bound_.codecRuns.reserve(numRuns);
         bound_.shardRuns.reserve(shards_.size());
@@ -267,6 +271,10 @@ class Binder {
     /// @c BoundDecode::codecRuns.
     void bindCodecRun(PlannedCodecRunIndex r)
     {
+        if (r >= plan_.codecRuns.size()) {
+            bindCheck(r - plan_.codecRuns.size());
+            return;
+        }
         const PlannedCodecRun& run = plan_.codecRuns.at(r);
         const size_t firstInput    = bound_.inputs.size();
         for (const PlannedStreamIndex s : plan_.inputsOf(run)) {
@@ -284,6 +292,32 @@ class Binder {
                         .inputs = inputs.subspan(firstInput, run.inputs.count),
                         .outputs =
                                 outputs.subspan(firstOutput, run.outputs.count),
+                });
+    }
+
+    /**
+     * Appends check @p k: input 0 is the bytes that it checks, and input 1
+     * the checksum that its chunk stores.
+     */
+    void bindCheck(size_t k)
+    {
+        ZL_ASSERT_LT(k, checks_.size());
+        ZL_ASSERT_EQ(checks_.size(), checkRuns_.size());
+        const PlannedCheck& check = checks_[k];
+        ZL_ASSERT_LT(check.chunk, chunks_d_.size());
+        const auto* const chunk_d =
+                static_cast<const std::byte*>(chunks_d_[check.chunk]);
+        const size_t firstInput = bound_.inputs.size();
+        bound_.inputs.push_back({ .data_d = chunk_d });
+        bound_.inputs.push_back({ .data_d = chunk_d + check.expectedOffset });
+        bound_.codecRuns.push_back(
+                {
+                        .info = checkRuns_[k],
+                        .inputs =
+                                poly::span<const BoundInputStream>{
+                                        bound_.inputs }
+                                        .subspan(firstInput, 2),
+                        .outputs = {},
                 });
     }
 
@@ -324,6 +358,8 @@ class Binder {
     const ArenaAddresses& arenas_;
     poly::span<const void* const> chunks_d_;
     poly::span<const PlannedShard> shards_;
+    poly::span<const PlannedCheck> checks_;
+    poly::span<const CodecRunInfo> checkRuns_;
 
     /// The device address of each stream, indexed by stream.
     std::vector<std::byte*> streamData_d_;
@@ -365,11 +401,14 @@ Result<BoundDecode> bindDecode(
         const ExecutionRequirements& requirements,
         const ArenaAddresses& arenas,
         poly::span<const void* const> chunks_d,
-        poly::span<const PlannedShard> shards)
+        poly::span<const PlannedShard> shards,
+        poly::span<const PlannedCheck> checks,
+        poly::span<const CodecRunInfo> checkRuns)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return Binder{ plan, info, requirements, arenas, chunks_d, shards }
+        return Binder{ plan,     info,   requirements, arenas,
+                       chunks_d, shards, checks,       checkRuns }
                 .bind();
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);

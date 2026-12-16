@@ -29,6 +29,8 @@
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/openzl.hpp"
+#include "openzl/shared/mem.h"
+#include "openzl/shared/xxhash.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_version.h"
 
@@ -73,14 +75,67 @@ ZL_GPU_DecodeStatus statusOutputs()
     return { .failure_d = failureWord(), .frameStatuses_d = frameStatuses() };
 }
 
+/// The checksum kernel of a device whose uploads move no bytes: its device
+/// copies are unset, so it checks nothing.
+gpu::DecodeKernel skippedChecksumKernel()
+{
+    return {
+        .name    = "checksum.skipped",
+        .accepts = [](const gpu::CodecRunInfo&) { return false; },
+        .measure =
+                [](poly::span<const gpu::CodecRunInfo> runs,
+                   gpu::ShardMeasure& measure) {
+                    measure         = {};
+                    measure.scratch = { .numDescriptors = runs.size() };
+                    return ZL_returnSuccess();
+                },
+        .choose =
+                [](poly::span<const gpu::ShardMeasure>,
+                   gpu::BatchChoices& choices) {
+                    choices                = {};
+                    choices.descriptorSize = sizeof(gpu::ChecksumDescriptor);
+                    choices.alignment      = alignof(gpu::ChecksumDescriptor);
+                    return ZL_returnSuccess();
+                },
+        .describe = [](const gpu::BatchChoices&,
+                       poly::span<const gpu::BoundCodecRun>,
+                       poly::span<std::byte>) { return ZL_returnSuccess(); },
+        .launch = [](const gpu::BatchChoices&,
+                     poly::span<const std::byte>,
+                     void*,
+                     size_t,
+                     gpu::FailureOutputs,
+                     void*) { return ZL_returnSuccess(); },
+    };
+}
+
 /// A device over host memory that counts its allocations, frees, uploads, and
 /// downloads, and keeps the native stream of its last free.
 class CountingDevice final : public gpu::Device {
    public:
-    explicit CountingDevice(gpu::DecodeKernelTable kernels = {})
-            : gpu::Device(
-                      gpu::DeviceKernelTable{ .decode = std::move(kernels) })
+    explicit CountingDevice(
+            gpu::DecodeKernelTable kernels = {},
+            bool movesBytes                = false)
+            : gpu::Device(kernelTable(std::move(kernels), movesBytes)),
+              movesBytes(movesBytes)
     {
+    }
+
+    /// A device that moves bytes checks checksums in host memory.
+    static gpu::DeviceKernelTable kernelTable(
+            gpu::DecodeKernelTable decode,
+            bool movesBytes)
+    {
+        gpu::DeviceKernelTable kernels{ .decode = std::move(decode) };
+        for (const auto [kind, code] :
+             { std::pair{ gpu::UtilityKernel::compressedChecksum,
+                          ZL_ErrorCode_compressedChecksumWrong },
+               std::pair{ gpu::UtilityKernel::contentChecksum,
+                          ZL_ErrorCode_contentChecksumWrong } }) {
+            kernels[kind] = movesBytes ? gpu::testkit::hostChecksumKernel(code)
+                                       : skippedChecksumKernel();
+        }
+        return kernels;
     }
 
     size_t allocations           = 0;
@@ -92,7 +147,7 @@ class CountingDevice final : public gpu::Device {
     void* lastFreeStream         = nullptr;
     /// Whether uploads and device copies move bytes. The device memory of
     /// this device is host memory, so a test can read the outputs.
-    bool movesBytes = false;
+    const bool movesBytes;
 
    protected:
     ZL_Report doInitializeDecodeStatuses(
@@ -766,10 +821,16 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
 }
 
 /// A frame that stores @p values without a codec, so the host device can
-/// decode it.
-std::string makeStoredFrame(const std::string& values)
+/// decode it. With @p checksums false, the frame stores no checksum.
+std::string makeStoredFrame(const std::string& values, bool checksums = true)
 {
     Compressor compressor;
+    if (!checksums) {
+        compressor.setParameter(
+                CParam::CompressedChecksum, ZL_TernaryParam_disable);
+        compressor.setParameter(
+                CParam::ContentChecksum, ZL_TernaryParam_disable);
+    }
     return gpu::testkit::makeFrameWithGraph(
             compressor,
             graphs::Store{}(),
@@ -999,8 +1060,7 @@ TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
     uint32_t statuses[]     = { 0, 0 };
     uint32_t hostStatuses[] = { 9, 9 };
     uint64_t failure        = 3;
-    CountingDevice device;
-    device.movesBytes = true;
+    CountingDevice device{ {}, true };
     gpu::DCtx dctx;
     dctx.refDevice(device);
 
@@ -1394,10 +1454,11 @@ TEST(GPUDecompressTest, DCtxTakesDeviceMemoryFromTheProviderThatItReferences)
 
 TEST(GPUDecompressTest, DCtxCallsNoProviderWhenACallNeedsNoDeviceMemory)
 {
-    // The frame has a device copy, and the decode of a stored frame needs no
-    // workspace, so the call needs 0 bytes of device memory.
+    // The frame has a device copy, the decode of a stored frame needs no
+    // workspace, and the frame stores no checksum to check, so the call needs
+    // 0 bytes of device memory.
     const std::string values = patternOf(3000, 7);
-    const std::string frame  = makeStoredFrame(values);
+    const std::string frame  = makeStoredFrame(values, false);
     const ZL_GPU_Frame source{ .src_d   = frame.data(),
                                .src_h   = frame.data(),
                                .srcSize = frame.size() };
@@ -2788,6 +2849,303 @@ ZL_Report launchAndReportFrames2And4(
     return ZL_returnSuccess();
 }
 
+/**
+ * The status that @p frame gets from a call with @p device, which decodes
+ * into a buffer of @p capacity bytes, and the call's failure word.
+ */
+std::pair<uint32_t, uint64_t>
+statusOfCall(gpu::Device& device, const std::string& frame, size_t capacity)
+{
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    std::string output(capacity, 'z');
+    const poly::span<std::byte> dst_d{
+        reinterpret_cast<std::byte*>(output.data()), output.size()
+    };
+    uint64_t failure     = 0;
+    uint32_t frameStatus = 0;
+    ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                .frameStatuses_d = &frameStatus };
+    const ZL_Report result =
+            dctx.decompress({ &dst_d, 1 }, {}, status, { &source, 1 }, nullptr);
+    EXPECT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    return { frameStatus, failure };
+}
+
+/// Whether the parser of the GPU call rejects @p frame, before any planning.
+bool parsingRejects(const std::string& frame)
+{
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    gpu::ParsedFrames parsed;
+    EXPECT_FALSE(
+            ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
+    return parsed.frames.size() != 1 || parsed.frames[0].status != 0;
+}
+
+/// The code of the CPU decoder @p cpu for @p frame and a buffer of
+/// @p capacity bytes, or @c no_error.
+ZL_ErrorCode cpuCodeOf(ZL_DCtx* cpu, const std::string& frame, size_t capacity)
+{
+    std::string output(capacity, '\0');
+    const ZL_Report result = ZL_DCtx_decompress(
+            cpu, output.data(), output.size(), frame.data(), frame.size());
+    return ZL_isError(result) ? ZL_errorCode(result) : ZL_ErrorCode_no_error;
+}
+
+TEST(GPUDecompressTest, PlanningReportsAWrongCompressedChecksumAsCoreDoes)
+{
+    // A frame whose bytes changed can fail in the GPU planners, which repeat
+    // checks of core's decoders. Core checks the compressed checksum before
+    // its decoders run, so it reports compressedChecksumWrong for such a
+    // frame. Each fixture changes one byte of a frame with checksums. The
+    // CPU decoder checks the checksums, as the GPU call does by default. This
+    // fails if parsing or planning reports the code of a parser or a planner
+    // where core reports a wrong checksum, if it reports a wrong checksum
+    // where core does not, if the failure word does not name the frame's
+    // code, or if no fixture reaches the parser or no fixture reaches a
+    // planner with a wrong checksum.
+    const std::string frame = makeBf16DeconstructFrame(patternOf(200, 5));
+    CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    ASSERT_NE(cpu, nullptr);
+    size_t parsingWithWrongChecksum  = 0;
+    size_t planningWithWrongChecksum = 0;
+
+    for (size_t at = 0; at < frame.size(); ++at) {
+        for (const unsigned char mask : { 0x01, 0x80 }) {
+            std::string changed = frame;
+            changed[at]         = static_cast<char>(changed[at] ^ mask);
+            std::string cpuOutput(200, '\0');
+            const ZL_Report cpuResult = ZL_DCtx_decompress(
+                    cpu.get(),
+                    cpuOutput.data(),
+                    cpuOutput.size(),
+                    changed.data(),
+                    changed.size());
+            const ZL_ErrorCode cpuCode = ZL_isError(cpuResult)
+                    ? ZL_errorCode(cpuResult)
+                    : ZL_ErrorCode_no_error;
+
+            const auto [status, failure] = statusOfCall(device, changed, 200);
+
+            if (status == 0 || !gpu::isBrokenFrameCode(status)) {
+                continue;
+            }
+            EXPECT_EQ(
+                    status == ZL_ErrorCode_compressedChecksumWrong,
+                    cpuCode == ZL_ErrorCode_compressedChecksumWrong)
+                    << "byte " << at << " mask " << int{ mask } << ": GPU "
+                    << ZL_ErrorCode_toString(static_cast<ZL_ErrorCode>(status))
+                    << ", CPU " << ZL_ErrorCode_toString(cpuCode);
+            EXPECT_EQ(failure, uint64_t{ status } << 32)
+                    << "byte " << at << " mask " << int{ mask };
+            if (status == ZL_ErrorCode_compressedChecksumWrong) {
+                ++(parsingRejects(changed) ? parsingWithWrongChecksum
+                                           : planningWithWrongChecksum);
+            }
+        }
+    }
+    EXPECT_GT(parsingWithWrongChecksum, 0u);
+    EXPECT_GT(planningWithWrongChecksum, 0u);
+}
+
+TEST(GPUDecompressTest, AShortBufferKeepsItsCodeOverAWrongCompressedChecksum)
+{
+    // Core checks each output buffer at the start of a frame, before the
+    // compressed checksum of any chunk. Each fixture changes one byte of a
+    // frame with checksums that the parser and the planners accept, so only
+    // its compressed checksum is wrong, and decodes it into a buffer one byte
+    // short. This fails if planning reports compressedChecksumWrong where
+    // core reports dstCapacity_tooSmall, or if no fixture has both failures.
+    const std::string frame = makeBf16DeconstructFrame(patternOf(200, 5));
+    // The device skips its checks, so a frame that plans reports nothing.
+    CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    ASSERT_NE(cpu, nullptr);
+    size_t shortWithWrongChecksum = 0;
+
+    for (size_t at = 0; at < frame.size(); ++at) {
+        std::string changed = frame;
+        changed[at]         = static_cast<char>(changed[at] ^ 0x01);
+        if (cpuCodeOf(cpu.get(), changed, 200)
+                    != ZL_ErrorCode_compressedChecksumWrong
+            || statusOfCall(device, changed, 200).first != 0) {
+            continue;
+        }
+
+        const ZL_ErrorCode cpuCode   = cpuCodeOf(cpu.get(), changed, 199);
+        const auto [status, failure] = statusOfCall(device, changed, 199);
+
+        EXPECT_EQ(cpuCode, ZL_ErrorCode_dstCapacity_tooSmall) << "byte " << at;
+        EXPECT_EQ(status, uint32_t{ cpuCode }) << "byte " << at;
+        EXPECT_EQ(failure, uint64_t{ cpuCode } << 32) << "byte " << at;
+        ++shortWithWrongChecksum;
+    }
+    EXPECT_GT(shortWithWrongChecksum, 0u);
+}
+
+TEST(GPUDecompressTest,
+     PrepareRejectsHandBuiltChunkWhoseSizeDisagreesWithStreamsAndChecksums)
+{
+    // Direct decompressChunks callers supply chunk boundaries without running
+    // parseFrames. Protects prepareChunk's exact size check (headers + stored
+    // streams + checksum bytes). Fails if a short chunkSize overlaps stored
+    // stream bytes with checksum bytes or a long chunkSize includes trailing
+    // bytes.
+    const std::string base = makeStoredFrame(patternOf(200, 11));
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(base), parsed)));
+    ASSERT_EQ(parsed.chunks.size(), 1u);
+    ASSERT_TRUE(parsed.frames[0].hasCompressedChecksum);
+
+    {
+        gpu::ParsedFrames tooShort;
+        tooShort.frames.push_back(parsed.frames[0]);
+        tooShort.chunks.push_back(parsed.chunks[0]);
+        tooShort.chunks[0].chunkSize -= 1;
+        gpu::DCtxPool pool;
+        const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+                gpu::prepareChunksForPlanning(tooShort, pool);
+        EXPECT_EQ(
+                ZL_errorCode(prepared.report()), ZL_ErrorCode_srcSize_tooSmall);
+    }
+
+    {
+        const std::string extended = base + '\x00';
+        gpu::ParsedFrames tooLong;
+        gpu::ParsedFrame frame = parsed.frames[0];
+        frame.frameSize        = extended.size();
+        frame.ranges_h = { { .offset = 0, .bytes_h = bytes(extended) } };
+        tooLong.frames.push_back(std::move(frame));
+        tooLong.chunks.push_back(parsed.chunks[0]);
+        tooLong.chunks[0].chunkSize += 1;
+        gpu::DCtxPool pool;
+        const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+                gpu::prepareChunksForPlanning(tooLong, pool);
+        EXPECT_EQ(ZL_errorCode(prepared.report()), ZL_ErrorCode_corruption);
+    }
+}
+
+TEST(GPUDecompressTest, PrepareRejectsHandBuiltLegacyFormatVersion)
+{
+    // Format versions below ZL_CHUNK_VERSION_MIN put checksum flags in the
+    // chunk header and hash from frame offset 0. Protects prepareTask's version
+    // guard for direct decompressChunks callers; fails if a legacy frame slips
+    // past prepareTask or returns parameter_invalid instead of
+    // formatVersion_unsupported.
+    const std::string legacy   = makeLegacyFrame();
+    const ZL_Report headerSize = ZL_getHeaderSize(legacy.data(), legacy.size());
+    ASSERT_FALSE(ZL_isError(headerSize));
+    const size_t fhSize = ZL_validResult(headerSize);
+    for (const bool hasCompressed : { false, true }) {
+        gpu::ParsedFrames handBuilt;
+        handBuilt.frames.push_back(
+                { .frameHeaderSize = fhSize,
+                  .frameSize       = legacy.size(),
+                  .src_d           = nullptr,
+                  .ranges_h = { { .offset = 0, .bytes_h = bytes(legacy) } },
+                  .hasCompressedChecksum = hasCompressed });
+        handBuilt.chunks.push_back(
+                { .frameIdx        = 0,
+                  .chunkOffset     = fhSize,
+                  .chunkSize       = legacy.size() - fhSize,
+                  .chunkHeaderSize = 1 });
+        gpu::DCtxPool pool;
+
+        const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+                gpu::prepareChunksForPlanning(handBuilt, pool);
+
+        EXPECT_EQ(
+                ZL_errorCode(prepared.report()),
+                ZL_ErrorCode_formatVersion_unsupported)
+                << "hasCompressed=" << hasCompressed;
+    }
+}
+
+TEST(GPUDecompressTest, PlanningRejectionDoesNotHashChunksAfterTheFailingChunk)
+{
+    // Core decodes chunks in order and rejects chunk 0's decoder error before
+    // checking chunk 1's compressed checksum. Protects failedChunk scoping in
+    // decodePlanningRejectionOf: fails if a planner failure in intact chunk 0
+    // is masked as compressedChecksumWrong by a corrupt later chunk, or if a
+    // wrong checksum in chunk 0 itself fails to report compressedChecksumWrong.
+    const std::string values = patternOf(200, 7);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID bf16 = compressor.buildStaticGraph(
+            nodes::BFloat16Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    const GraphID graph     = nodes::ConvertSerialToNumLE16{}(compressor, bf16);
+    const std::string frame = gpu::testkit::makeMultiChunkFrame(
+            compressor,
+            { gpu::testkit::ChunkSpec{ 100, graph },
+              gpu::testkit::ChunkSpec{ 100, graph } },
+            Input::refSerial(values.data(), values.size()));
+
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
+    ASSERT_EQ(parsed.chunks.size(), 2u);
+    const gpu::GPUChunk chunk0 = parsed.chunks[0];
+    const gpu::GPUChunk chunk1 = parsed.chunks[1];
+
+    CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+        ZL_DCtx_create(), ZL_DCtx_free
+    };
+    ASSERT_NE(cpu, nullptr);
+
+    size_t tested = 0;
+    for (size_t offset = 0; offset + 4 < chunk0.chunkSize; ++offset) {
+        std::string changed = frame;
+        changed[chunk0.chunkOffset + offset] ^= 0x01;
+        // Recompute chunk 0's compressed checksum so chunk 0 has a valid
+        // compressed checksum, then corrupt chunk 1's compressed checksum.
+        const uint32_t newHash = static_cast<uint32_t>(XXH3_64bits(
+                changed.data() + chunk0.chunkOffset, chunk0.chunkSize - 4));
+        ZL_writeLE32(
+                changed.data() + chunk0.chunkOffset + chunk0.chunkSize - 4,
+                newHash);
+        changed[chunk1.chunkOffset + chunk1.chunkSize - 1] ^= 0x01;
+
+        if (parsingRejects(changed)) {
+            continue;
+        }
+        const ZL_ErrorCode cpuCode   = cpuCodeOf(cpu.get(), changed, 200);
+        const auto [status, failure] = statusOfCall(device, changed, 200);
+        if (status == 0 || !gpu::isBrokenFrameCode(status)) {
+            continue;
+        }
+        ASSERT_NE(cpuCode, ZL_ErrorCode_no_error);
+        EXPECT_NE(cpuCode, ZL_ErrorCode_compressedChecksumWrong)
+                << "offset " << offset;
+        EXPECT_NE(status, ZL_ErrorCode_compressedChecksumWrong)
+                << "offset " << offset;
+        EXPECT_EQ(failure, uint64_t{ status } << 32) << "offset " << offset;
+
+        // Flipping chunk 0's own compressed checksum must report
+        // compressedChecksumWrong on both CPU and GPU.
+        changed[chunk0.chunkOffset + chunk0.chunkSize - 1] ^= 0x01;
+        EXPECT_EQ(
+                cpuCodeOf(cpu.get(), changed, 200),
+                ZL_ErrorCode_compressedChecksumWrong)
+                << "offset " << offset;
+        EXPECT_EQ(
+                statusOfCall(device, changed, 200).first,
+                ZL_ErrorCode_compressedChecksumWrong)
+                << "offset " << offset;
+        ++tested;
+    }
+    EXPECT_GT(tested, 0u);
+}
+
 TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
 {
     // Planning rejects frame 0, and the kernel reports frames 2 and 4. All
@@ -2817,9 +3175,9 @@ TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
         gpu::testkit::hostFrame(bytes(storedFrames[2])),
     };
     const std::vector<size_t> capacities = { 50, 300, 100, 200, 100, 400 };
-    CountingDevice device{ floatDeconstructTestKernels(
-            launchAndReportFrames2And4) };
-    device.movesBytes = true;
+    CountingDevice device{
+        floatDeconstructTestKernels(launchAndReportFrames2And4), true
+    };
     gpu::DCtx dctx;
     dctx.refDevice(device);
     std::vector<std::string> decoded;
