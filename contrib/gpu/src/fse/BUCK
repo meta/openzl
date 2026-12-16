@@ -1,0 +1,25 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+# Device decoders of FSE and Huffman bitstreams, like OpenZL's fse/ library:
+# bit readers, FSE and Huffman decoding tables, and Huffman stream decoding.
+cpp_library(
+    # @autodeps-skip
+    name = "fse",
+    headers = relative_headers([
+        "bitstream.cuh",
+        "fse_decode.cuh",
+        "huf_decode.cuh",
+    ]),
+    header_namespace = "",
+    exported_deps = [
+        "../common:bits",
+        "../common:mem",
+        "../common:warp_ops",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
