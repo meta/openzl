@@ -76,6 +76,7 @@ size_t zstdDecodeDeviceScratchBytes(
 /**
  * Like decodeZstdFramesCuda, but the @p numFrames descriptors are already in
  * device memory at @p frames_d, so the call enqueues only kernels.
+ * @p maxDstSize must bound every frame's @c dstSize.
  * @p budget must be the sum of zstdFrameScratchBudget of every frame's
  * @c dstSize. If it is smaller, the frames past it decode with the slower
  * warp-per-frame kernel.
@@ -83,6 +84,7 @@ size_t zstdDecodeDeviceScratchBytes(
 ZL_Report decodeZstdFramesDeviceCuda(
         const ZstdFrame* frames_d,
         size_t numFrames,
+        size_t maxDstSize,
         const ZstdScratchBudget& budget,
         ZstdFrameStatus* statuses_d,
         FailureOutputs failure,

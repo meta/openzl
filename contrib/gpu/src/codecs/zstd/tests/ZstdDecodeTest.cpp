@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "contrib/gpu/src/codecs/zstd/tests/zstd_corpus.h"
@@ -154,11 +155,8 @@ GpuResult decodeOnGpuWith(
     return r;
 }
 
-/**
- * Decodes with the block pipeline and with the warp-per-frame kernel, and
- * expects the same statuses and outputs from both. @returns the pipeline's
- * result.
- */
+/// Decodes with all three decode paths and expects the same results.
+/// @returns the pipeline's result.
 GpuResult decodeOnGpu(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
@@ -166,17 +164,24 @@ GpuResult decodeOnGpu(
 {
     zstd::setDecodePathForTesting(zstd::DecodePath::warpPerFrame);
     const GpuResult warp = decodeOnGpuWith(frames, dstSizes, unaligned);
+    zstd::setDecodePathForTesting(zstd::DecodePath::twoWarp);
+    const GpuResult twoWarp = decodeOnGpuWith(frames, dstSizes, unaligned);
     zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
     GpuResult pipe = decodeOnGpuWith(frames, dstSizes, unaligned);
-    EXPECT_EQ(ZL_isError(warp.report), ZL_isError(pipe.report));
-    for (size_t i = 0; i < frames.size(); ++i) {
-        EXPECT_EQ(pipe.statuses[i], warp.statuses[i])
-                << "frame " << i << ": pipeline "
-                << zstdFrameStatusName(pipe.statuses[i]) << ", warp kernel "
-                << zstdFrameStatusName(warp.statuses[i]);
-        if (pipe.statuses[i] == ZstdFrameStatus::ok
-            && warp.statuses[i] == ZstdFrameStatus::ok) {
-            EXPECT_TRUE(pipe.outputs[i] == warp.outputs[i]) << "frame " << i;
+    zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
+    for (const auto& [name, other] : { std::pair{ "two-warp kernel", &twoWarp },
+                                       std::pair{ "warp kernel", &warp } }) {
+        EXPECT_EQ(ZL_isError(other->report), ZL_isError(pipe.report)) << name;
+        for (size_t i = 0; i < frames.size(); ++i) {
+            EXPECT_EQ(pipe.statuses[i], other->statuses[i])
+                    << "frame " << i << ": pipeline "
+                    << zstdFrameStatusName(pipe.statuses[i]) << ", " << name
+                    << " " << zstdFrameStatusName(other->statuses[i]);
+            if (pipe.statuses[i] == ZstdFrameStatus::ok
+                && other->statuses[i] == ZstdFrameStatus::ok) {
+                EXPECT_TRUE(pipe.outputs[i] == other->outputs[i])
+                        << "frame " << i << ", " << name;
+            }
         }
     }
     return pipe;
@@ -1213,6 +1218,62 @@ TEST(ZstdDecodeApiTest, SmallScratchIsRejected)
             frames, statuses_d.get(), failure, scratch_d.get(), 8, 0);
     ASSERT_TRUE(ZL_isError(r));
     EXPECT_EQ(ZL_errorCode(r), ZL_ErrorCode_internalBuffer_tooSmall);
+}
+
+TEST(ZstdDecodeTwoWarpTest,
+     AutomaticPathFallsBackWhenDeviceSharedMemoryIsTooSmall)
+{
+    // Protects automatic two-warp dispatch on devices whose opt-in dynamic
+    // shared memory cannot hold TwoWarpSmem, while keeping explicit forced
+    // two-warp selection unchanged. Fails if automatic picks two-warp below
+    // the shared-memory requirement or if forced two-warp silently falls back.
+    const int needed = static_cast<int>(zstd::twoWarpSmemBytesForTesting());
+    ASSERT_GT(needed, 0);
+    EXPECT_TRUE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::automatic, 1, 1024, 108, 8, needed));
+    EXPECT_FALSE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::automatic, 1, 1024, 108, 8, needed - 1));
+    EXPECT_FALSE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::automatic, 1, 1024, 108, 8, 0));
+    EXPECT_TRUE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::twoWarp, 1, 1024, 108, 8, needed - 1));
+    EXPECT_FALSE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::pipeline, 1, 1024, 108, 8, needed));
+    EXPECT_FALSE(
+            zstd::shouldUseTwoWarpForTesting(
+                    zstd::DecodePath::warpPerFrame, 1, 1024, 108, 8, needed));
+}
+
+TEST(ZstdDecodeTwoWarpTest, LaunchesKeepTheSharedMemoryLimitOfTheDevice)
+{
+    // The shared-memory limit applies to every launch: see launchTwoWarp.
+    int device = 0;
+    int optin  = 0;
+    ZL_CUDA_CHECK(cudaGetDevice(&device));
+    ZL_CUDA_CHECK(cudaDeviceGetAttribute(
+            &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    const HostFrame frame =
+            libzstdFrame(makeData(DataKind::text, 1000, 3), LibzstdParams{});
+    std::vector<int> limits;
+
+    zstd::setDecodePathForTesting(zstd::DecodePath::twoWarp);
+    for (const size_t numFrames : { 1, 300 }) {
+        const std::vector<HostFrame> frames(numFrames, frame);
+        const GpuResult result =
+                decodeOnGpuWith(frames, contentSizes(frames), false);
+        EXPECT_FALSE(ZL_isError(result.report)) << numFrames << " frames";
+        cudaFuncAttributes attributes{};
+        ZL_CUDA_CHECK(zstd::getTwoWarpKernelAttributesForTesting(attributes));
+        limits.push_back(attributes.maxDynamicSharedSizeBytes);
+    }
+    zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
+
+    EXPECT_EQ(limits, (std::vector<int>{ optin, optin }));
 }
 
 void CUDART_CB holdStream(void*)
