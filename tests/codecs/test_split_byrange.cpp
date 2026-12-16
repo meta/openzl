@@ -1,5 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -26,6 +27,70 @@ class SplitByRangeTest : public CodecTest {
         testRoundTrip(numericInput);
     }
 };
+
+// =============================================================================
+// Min segment size parameter
+// =============================================================================
+
+/// Two well-separated ranges of 500 elements each.
+static std::vector<uint32_t> twoRanges()
+{
+    std::vector<uint32_t> input;
+    for (uint32_t i = 0; i < 1000; i++) {
+        input.push_back(i < 500 ? 100 + (i % 11) : 500 + (i % 11));
+    }
+    return input;
+}
+
+/// Selects a split_byrange graph whose min segment size is @p minSegmentSize.
+static void selectSplitByRangeGraph(Compressor& compressor, int minSegmentSize)
+{
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    LocalParams params;
+    params.addIntParam(ZL_SPLIT_BYRANGE_MIN_SEGMENT_SIZE_PID, minSegmentSize);
+    const auto node = compressor.parameterizeNode(
+            ZL_NODE_SPLIT_BYRANGE,
+            NodeParameters{ .localParams = std::move(params) });
+    compressor.selectStartingGraph(
+            compressor.buildStaticGraph(node, { graphs::Compress{}() }));
+}
+
+TEST_F(SplitByRangeTest, NonPositiveMinSegmentSizeIsRejected)
+{
+    // The param can come from a serialized compressor, so a value the codec
+    // can't use must be rejected with an error. This fails if it is only
+    // asserted, which aborts debug builds.
+    const auto input = twoRanges();
+    const Input numericInput =
+            Input::refNumeric(poly::span<const uint32_t>{ input });
+    for (const int minSegmentSize : { 0, -1, INT_MIN }) {
+        SCOPED_TRACE(minSegmentSize);
+        Compressor compressor;
+        selectSplitByRangeGraph(compressor, minSegmentSize);
+        CCtx cctx;
+        cctx.refCompressor(compressor);
+        std::string compressed(
+                ZL_COMPRESSBOUND_UNGUARDED(input.size() * 4), '\0');
+        try {
+            cctx.compress(compressed, { &numericInput, 1 });
+            ADD_FAILURE() << "Compression succeeded";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ZL_ErrorCode_nodeParameter_invalidValue);
+        }
+    }
+}
+
+TEST_F(SplitByRangeTest, PositiveMinSegmentSizeRoundTrips)
+{
+    // Rejecting non-positive values must still accept any positive one. This
+    // fails if the check rejects valid sizes.
+    const auto input = twoRanges();
+    for (const int minSegmentSize : { 1, 64 }) {
+        SCOPED_TRACE(minSegmentSize);
+        selectSplitByRangeGraph(compressor_, minSegmentSize);
+        testRoundTrip(Input::refNumeric(poly::span<const uint32_t>{ input }));
+    }
+}
 
 // =============================================================================
 // Basic: Two well-separated ranges
