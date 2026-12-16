@@ -87,7 +87,7 @@ class OpenZLComponent {
      * Standard components do not need to implement this method, since there is
      * nothing to register.
      */
-    void registerComponent(Compressor& compressor) const
+    virtual void registerComponent(Compressor& compressor) const
     {
         (void)compressor;
     }

@@ -126,6 +126,52 @@ UntrustedParam generateUntrustedParam(
     return param;
 }
 
+/**
+ * @returns The standard node @p node was built from, or `ZL_NODE_ILLEGAL` if it
+ * wasn't built from one.
+ */
+NodeID standardBaseNode(const Compressor& compressor, NodeID node)
+{
+    for (auto base = ZL_Compressor_Node_getBaseNodeID(compressor.get(), node);
+         ZL_NodeID_isValid(base);
+         base = ZL_Compressor_Node_getBaseNodeID(compressor.get(), base)) {
+        node = base;
+    }
+    return ZL_Compressor_Node_isStandard(compressor.get(), node)
+            ? node
+            : ZL_NODE_ILLEGAL;
+}
+
+/**
+ * @returns The targets of @p component that a serialized compressor can
+ * contain. A component that doesn't support serialization registers nodes that
+ * would make @p compressor unserializable, such as ones carrying a callback, so
+ * its targets are found on a scratch compressor and replaced by the standard
+ * nodes they were built from: those are what a serialized compressor can put
+ * untrusted parameters on, and they are valid in any compressor.
+ */
+std::vector<OpenZLComponent::ParamTarget> serializableParamTargets(
+        const OpenZLComponent& component,
+        Compressor& compressor)
+{
+    if (component.supportsSerialization()) {
+        return component.paramTargets(compressor);
+    }
+    Compressor scratch;
+    std::vector<OpenZLComponent::ParamTarget> targets;
+    for (auto& target : component.paramTargets(scratch)) {
+        const auto* node = std::get_if<NodeID>(&target.target);
+        if (node == nullptr) {
+            continue;
+        }
+        const auto base = standardBaseNode(scratch, *node);
+        if (ZL_NodeID_isValid(base)) {
+            targets.push_back({ base, std::move(target.paramIds) });
+        }
+    }
+    return targets;
+}
+
 } // namespace
 
 std::vector<GraphID> generateUntrustedParamGraphs(
@@ -134,10 +180,7 @@ std::vector<GraphID> generateUntrustedParamGraphs(
         datagen::DataGen& gen,
         size_t num)
 {
-    if (!component.supportsSerialization()) {
-        return {};
-    }
-    const auto targets = component.paramTargets(compressor);
+    const auto targets = serializableParamTargets(component, compressor);
     std::vector<GraphID> graphs;
     if (targets.empty()) {
         return graphs;
