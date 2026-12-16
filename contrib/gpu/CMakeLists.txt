@@ -76,7 +76,7 @@ if (OPENZL_BUILD_BENCHMARKS AND TARGET openzl_test_support AND TARGET arg)
         ${testkit_library_sources}
     )
     target_link_libraries(bench_nimble_frames
-        PRIVATE openzl_gpu openzl openzl_cpp openzl_test_support arg
+        PRIVATE openzl_gpu openzl openzl_cpp openzl_test_support arg libzstd
             Threads::Threads
     )
     apply_openzl_compile_options_to_target(bench_nimble_frames)
@@ -120,7 +120,7 @@ if (OPENZL_BUILD_TESTS)
         ${gpu_core_test_sources} ${gpu_shared_test_sources}
         ${testkit_sources} ${testkit_test_sources})
     target_link_libraries(test_openzl_gpu
-        PRIVATE openzl_gpu openzl_test_support GTest::gtest_main
+        PRIVATE openzl_gpu openzl_test_support libzstd GTest::gtest_main
     )
     apply_openzl_compile_options_to_target(test_openzl_gpu)
     gtest_discover_tests(test_openzl_gpu)
@@ -130,7 +130,7 @@ if (OPENZL_BUILD_TESTS)
             ${gpu_cuda_test_sources} ${gpu_shared_test_sources}
             ${testkit_sources})
         target_link_libraries(test_openzl_gpu_cuda
-            PRIVATE openzl_gpu_cuda openzl_test_support GTest::gtest_main
+            PRIVATE openzl_gpu_cuda openzl_test_support libzstd GTest::gtest_main
         )
         apply_openzl_compile_options_to_target(test_openzl_gpu_cuda)
         # These tests need a GPU, so the label lets a machine without one skip

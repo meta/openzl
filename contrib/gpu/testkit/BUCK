@@ -18,6 +18,7 @@ cpp_library(
         "f32_ladder.cpp",
         "float_parses.cpp",
         "frame_factory.cpp",
+        "frame_profile.cpp",
         "frame_verifier.cpp",
         "graph_builders.cpp",
         "graph_data.cpp",
@@ -38,6 +39,7 @@ cpp_library(
         "f32_ladder.h",
         "float_parses.h",
         "frame_factory.h",
+        "frame_profile.h",
         "frame_verifier.h",
         "graph_builders.h",
         "graph_data.h",
@@ -60,6 +62,7 @@ cpp_library(
             "f32_ladder.h",
             "float_parses.h",
             "frame_factory.h",
+            "frame_profile.h",
             "frame_verifier.h",
             "graph_builders.h",
             "graph_data.h",
@@ -77,6 +80,9 @@ cpp_library(
         ]
     },
     header_namespace = "",
+    deps = [
+        "fbsource//third-party/zstd:zstd",
+    ],
     exported_deps = [
         "../../..:zstronglib",
         "../../../cpp:openzl_cpp",
@@ -91,6 +97,7 @@ cpp_library(
         "f32_ladder.h",
         "float_parses.h",
         "frame_factory.h",
+        "frame_profile.h",
         "frame_verifier.h",
         "graph_builders.h",
         "graph_data.h",
