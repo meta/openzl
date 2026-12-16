@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/zstd/tests/zstd_test_frames.h"
 #include "contrib/gpu/src/common/failure_report.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
@@ -621,6 +622,34 @@ TEST(GPUDecompressTest, ParseFramesKeepsTheHostCopyOfADeviceFrame)
     EXPECT_EQ(
             std::vector<std::byte>(copy_h.begin(), copy_h.end()),
             std::vector<std::byte>(bytes(frame).begin(), bytes(frame).end()));
+}
+
+TEST(GPUDecompressTest, PlansZstdFromTheStagedFrameHeader)
+{
+    // The zstd output size is in the zstd frame header inside the stored
+    // input.
+    const std::string values = gpu::test::makeCompressibleBytes(50000, 5);
+    const std::string frame  = gpu::test::makeZstdFrame(values);
+    gpu::ParsedFrames parsed;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), parsed)));
+    gpu::DCtxPool pool;
+    gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+            gpu::prepareChunksForPlanning(parsed, pool);
+    ASSERT_FALSE(prepared.isError());
+    std::vector<gpu::PreparedGpuChunkView> views;
+    for (gpu::PreparedGPUChunk& chunk : prepared.value()) {
+        views.push_back(gpu::viewOf(chunk));
+    }
+
+    gpu::Result<gpu::DecodePlan> const plan = gpu::planDecode(views);
+
+    ASSERT_FALSE(plan.isError());
+    const gpu::DecodePlan& decodePlan = plan.value();
+    EXPECT_EQ(
+            decodePlan.streams.at(decodePlan.finalOutputOf(0, 0))
+                    .storageSize.dataBytes,
+            values.size());
 }
 
 TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
