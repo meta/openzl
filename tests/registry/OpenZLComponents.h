@@ -2,6 +2,10 @@
 
 #pragma once
 
+#include <memory>
+#include <span>
+#include <stdexcept>
+
 #include "tests/registry/OpenZLComponent.h"
 
 /**
