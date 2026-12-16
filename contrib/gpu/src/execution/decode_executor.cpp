@@ -21,13 +21,108 @@
 namespace openzl::gpu {
 namespace {
 
-Result<PlannedDecode> planExecution(
+/**
+ * Appends a check of @p size bytes of chunk @p chunk, with the checksum at
+ * @p expectedOffset of the chunk, to @p decode, and returns its run index.
+ */
+PlannedCodecRunIndex addCheck(
+        poly::span<const PreparedGpuChunkView> chunks,
+        size_t chunk,
+        size_t size,
+        size_t expectedOffset,
+        PlannedDecode& decode)
+{
+    ZL_ASSERT_LT(chunk, chunks.size());
+    const size_t firstInput = decode.checkInputs.size();
+    decode.checkInputs.push_back({ .availableStorage = { .dataBytes = size } });
+    decode.checkInputs.push_back({ .availableStorage = { .dataBytes = 4 } });
+    CodecRunInfo run;
+    run.inputs =
+            poly::span<const InputStreamInfo>{ decode.checkInputs }.subspan(
+                    firstInput, 2);
+    // A call has at most UINT32_MAX frames.
+    run.frameIndex = static_cast<uint32_t>(chunks[chunk].frameIndex);
+    decode.checkRuns.push_back(run);
+    decode.checks.push_back(
+            { .chunk = chunk, .expectedOffset = expectedOffset });
+    return decode.plan.codecRuns.size() + decode.checks.size() - 1;
+}
+
+/**
+ * Adds a check of each compressed checksum of @p checksums to @p decode, in one
+ * shard of the device's utility kernel that wave 0 launches before its other
+ * batches (@c PlannedShard::launchFirst). Core checks a chunk's compressed
+ * checksum before it decodes the chunk. The batches of one wave can run on
+ * parallel branches, so a codec kernel of wave 0 can still report bad data in
+ * the same bytes first. A corrupt chunk therefore usually, but not always,
+ * reports `compressedChecksumWrong`. Both codes mark the frame broken.
+ */
+ZL_Report addCheckShards(
         const Device& device,
-        poly::span<const PreparedGpuChunkView> chunks)
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums,
+        PlannedDecode& decode,
+        size_t* failedChunk)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NE(
+            checksums.size(),
+            decode.plan.chunks.size(),
+            logicError,
+            "A decode needs the checksums of each planned chunk");
+    ZL_ERR_IF_NE(chunks.size(), decode.plan.chunks.size(), logicError);
+    size_t numChecks = 0;
+    for (const ChunkChecksums& chunk : checksums) {
+        numChecks += size_t{ chunk.compressed };
+    }
+    if (numChecks == 0) {
+        return ZL_returnSuccess();
+    }
+    const DecodeKernel* const kernel =
+            device.utilityKernel(UtilityKernel::compressedChecksum);
+    ZL_ERR_IF_NULL(
+            kernel,
+            temporaryLibraryLimitation,
+            "The device has no kernel for compressed checksums");
+    // The spans of checkRuns point into checkInputs, which must not grow
+    // after this reservation.
+    decode.checks.reserve(numChecks);
+    decode.checkRuns.reserve(numChecks);
+    decode.checkInputs.reserve(2 * numChecks);
+    PlannedShard shard{ .wave = 0, .kernel = kernel, .launchFirst = true };
+    for (size_t c = 0; c < checksums.size(); ++c) {
+        const ChunkChecksums& chunk = checksums[c];
+        if (!chunk.compressed) {
+            continue;
+        }
+        if (chunk.chunkSize < 4 && failedChunk != nullptr) {
+            *failedChunk = c;
+        }
+        ZL_ERR_IF_LT(
+                chunk.chunkSize,
+                4,
+                srcSize_tooSmall,
+                "A chunk is shorter than its checksum");
+        shard.codecRuns.push_back(addCheck(
+                chunks, c, chunk.chunkSize - 4, chunk.chunkSize - 4, decode));
+    }
+    ZL_ERR_IF_ERR(kernel->measure(decode.checkRuns, shard.measure));
+    decode.shards.insert(decode.shards.begin(), std::move(shard));
+    return ZL_returnSuccess();
+}
+
+Result<PlannedDecode> planExecution(
+        const Device& device,
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums,
+        size_t* failedChunk)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (failedChunk != nullptr) {
+        *failedChunk = chunks.size();
+    }
     PlannedDecode decode;
-    Result<DecodePlan> plan = planDecode(chunks);
+    Result<DecodePlan> plan = planDecode(chunks, failedChunk);
     ZL_ERR_IF_ERR(plan.report());
     decode.plan = std::move(plan).value();
 
@@ -41,6 +136,10 @@ Result<PlannedDecode> planExecution(
             planDecodeShards(device, schedule.value(), decode.info);
     ZL_ERR_IF_ERR(shards.report());
     decode.shards = std::move(shards).value();
+    if (!checksums.empty()) {
+        ZL_ERR_IF_ERR(
+                addCheckShards(device, chunks, checksums, decode, failedChunk));
+    }
     for (size_t begin = 0; begin < decode.shards.size();) {
         const size_t wave = decode.shards.at(begin).wave;
         size_t end        = begin + 1;
@@ -126,6 +225,47 @@ size_t paddingTo(size_t offset, size_t alignment)
 }
 
 /**
+ * Adds the shards of wave @p w of @p decodes whose @c PlannedShard::launchFirst
+ * is @p launchFirst to the batches of the wave, which start at index @p first,
+ * and records each shard's batch index in @c MergedBatches::shardPlacements.
+ */
+void mergeShardsOfWave(
+        poly::span<const PlannedDecode* const> decodes,
+        size_t w,
+        bool launchFirst,
+        size_t first,
+        MergedBatches& merged)
+{
+    for (size_t d = 0; d < decodes.size(); ++d) {
+        const PlannedDecode& decode = *decodes[d];
+        if (w >= decode.waves.size()) {
+            continue;
+        }
+        const IndexRange wave = decode.waves[w];
+        for (size_t s = wave.begin; s < wave.begin + wave.count; ++s) {
+            const PlannedShard& shard = decode.shards.at(s);
+            if (shard.launchFirst != launchFirst) {
+                continue;
+            }
+            auto mergedBatch = std::find_if(
+                    merged.batches.begin() + first,
+                    merged.batches.end(),
+                    [&](const MergedBatch& m) {
+                        return m.kernel == shard.kernel;
+                    });
+            if (mergedBatch == merged.batches.end()) {
+                merged.batches.push_back({ .kernel = shard.kernel });
+                mergedBatch = merged.batches.end() - 1;
+            }
+            mergedBatch->shards.push_back(
+                    { .decodeIndex = d, .shardIndex = s });
+            merged.shardPlacements.at(d).at(s).batchIndex =
+                    static_cast<size_t>(mergedBatch - merged.batches.begin());
+        }
+    }
+}
+
+/**
  * Groups shards from @p decodes into one @c MergedBatch per (wave, kernel)
  * and records each shard's batch index in @c MergedBatches::shardPlacements.
  */
@@ -146,31 +286,8 @@ ZL_Report mergeByWaveAndKernel(
     }
     for (size_t w = 0; w < numWaves; ++w) {
         const size_t first = merged.batches.size();
-        for (size_t d = 0; d < decodes.size(); ++d) {
-            const PlannedDecode& decode = *decodes[d];
-            if (w >= decode.waves.size()) {
-                continue;
-            }
-            const IndexRange wave = decode.waves[w];
-            for (size_t s = wave.begin; s < wave.begin + wave.count; ++s) {
-                const DecodeKernel* const kernel = decode.shards.at(s).kernel;
-                auto mergedBatch                 = std::find_if(
-                        merged.batches.begin() + first,
-                        merged.batches.end(),
-                        [&](const MergedBatch& m) {
-                            return m.kernel == kernel;
-                        });
-                if (mergedBatch == merged.batches.end()) {
-                    merged.batches.push_back({ .kernel = kernel });
-                    mergedBatch = merged.batches.end() - 1;
-                }
-                mergedBatch->shards.push_back(
-                        { .decodeIndex = d, .shardIndex = s });
-                merged.shardPlacements.at(d).at(s).batchIndex =
-                        static_cast<size_t>(
-                                mergedBatch - merged.batches.begin());
-            }
-        }
+        mergeShardsOfWave(decodes, w, true, first, merged);
+        mergeShardsOfWave(decodes, w, false, first, merged);
         merged.waves.push_back(
                 { .begin = first, .count = merged.batches.size() - first });
     }
@@ -415,7 +532,9 @@ ZL_Report bindDecodeShards(
                 decode.requirements,
                 resources.value().addresses(),
                 launch.chunks_d,
-                decode.shards);
+                decode.shards,
+                decode.checks,
+                decode.checkRuns);
         ZL_ERR_IF_ERR(boundResult.report());
         bound = std::move(boundResult).value();
 
@@ -515,11 +634,13 @@ ZL_Report launchMerged(
 
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,
-        poly::span<const PreparedGpuChunkView> chunks)
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums,
+        size_t* failedChunk)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return planExecution(device, chunks);
+        return planExecution(device, chunks, checksums, failedChunk);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }

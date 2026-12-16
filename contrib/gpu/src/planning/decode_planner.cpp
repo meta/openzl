@@ -720,83 +720,114 @@ void planFrames(DecodePlan& plan, poly::span<const PreparedGpuChunkView> chunks)
 }
 
 /**
- * Checks every final output of @p frame against its frame header, as core
- * does when it appends each chunk's output.
+ * Checks one planned chunk's final outputs against its frame header, as core
+ * does when it appends that chunk's output.
  *
  * Every chunk of the frame must have the same number of final outputs. Each
  * chunk's contribution must have the frame's output type and the same element
  * width as the first chunk's, a numeric output must have a width that core
- * accepts, and the contributions must add up to the frame's declared size.
+ * accepts, and the contributions must not overflow @c size_t.
  */
-ZL_Report checkFinalOutputsAgainstFrame(
-        const DecodePlan& plan,
-        const PlannedFrame& frame,
-        const ZL_FrameInfo* frameInfo)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const size_t first      = frame.chunks.begin;
-    const size_t numOutputs = plan.numFinalOutputsOf(first);
-    for (size_t outputIndex = 0; outputIndex < numOutputs; ++outputIndex) {
-        const int outputId = static_cast<int>(outputIndex);
-        ZL_TRY_LET_CONST(
-                size_t,
-                expectedType,
-                ZL_FrameInfo_getOutputType(frameInfo, outputId));
-        ZL_TRY_LET_CONST(
-                size_t,
-                declaredSize,
-                ZL_FrameInfo_getDecompressedSize(frameInfo, outputId));
-        const size_t eltWidth =
-                plan.streams.at(plan.finalOutputOf(first, outputIndex))
-                        .shape.eltWidth;
-        size_t totalSize = 0;
-        for (size_t chunkIndex = first; chunkIndex < first + frame.chunks.count;
-             ++chunkIndex) {
-            ZL_ERR_IF_NE(
-                    plan.chunks.at(chunkIndex).numOutputs,
-                    numOutputs,
-                    corruption,
-                    "Chunks disagree on the number of final outputs");
-            const PlannedStream& output = plan.streams.at(
-                    plan.finalOutputOf(chunkIndex, outputIndex));
+struct FrameOutputValidator {
+    size_t first      = 0;
+    size_t numOutputs = 0;
+    std::vector<size_t> expectedTypes;
+    std::vector<size_t> declaredSizes;
+    std::vector<size_t> eltWidths;
+    std::vector<size_t> totalSizes;
+
+    ZL_Report initFromFirstChunk(
+            const DecodePlan& plan,
+            size_t firstChunk,
+            const ZL_FrameInfo* frameInfo)
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        first      = firstChunk;
+        numOutputs = plan.numFinalOutputsOf(firstChunk);
+        expectedTypes.resize(numOutputs);
+        declaredSizes.resize(numOutputs);
+        eltWidths.resize(numOutputs);
+        totalSizes.assign(numOutputs, 0);
+        for (size_t o = 0; o < numOutputs; ++o) {
+            const int outputId = static_cast<int>(o);
+            ZL_TRY_LET_CONST(
+                    size_t,
+                    expectedType,
+                    ZL_FrameInfo_getOutputType(frameInfo, outputId));
+            ZL_TRY_LET_CONST(
+                    size_t,
+                    declaredSize,
+                    ZL_FrameInfo_getDecompressedSize(frameInfo, outputId));
+            expectedTypes[o] = expectedType;
+            declaredSizes[o] = declaredSize;
+            eltWidths[o] = plan.streams.at(plan.finalOutputOf(firstChunk, o))
+                                   .shape.eltWidth;
+        }
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report checkChunk(const DecodePlan& plan, size_t chunkIndex)
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR_IF_NE(
+                plan.chunks.at(chunkIndex).numOutputs,
+                numOutputs,
+                corruption,
+                "Chunks disagree on the number of final outputs");
+        for (size_t o = 0; o < numOutputs; ++o) {
+            const PlannedStream& output =
+                    plan.streams.at(plan.finalOutputOf(chunkIndex, o));
             ZL_ERR_IF_NE(
                     output.shape.type,
-                    expectedType,
+                    expectedTypes[o],
                     corruption,
                     "Final stream type mismatch");
             // Core checks the type of a final stream before its width, and
             // accepts only these widths for numeric streams.
             ZL_ERR_IF(
-                    chunkIndex == first && expectedType == ZL_Type_numeric
-                            && eltWidth != 1 && eltWidth != 2 && eltWidth != 4
-                            && eltWidth != 8,
+                    chunkIndex == first && expectedTypes[o] == ZL_Type_numeric
+                            && eltWidths[o] != 1 && eltWidths[o] != 2
+                            && eltWidths[o] != 4 && eltWidths[o] != 8,
                     streamParameter_invalid,
                     "Numeric must be width 1, 2, 4, or 8");
             ZL_ERR_IF_NE(
                     output.shape.eltWidth,
-                    eltWidth,
+                    eltWidths[o],
                     corruption,
                     "Final stream element width mismatch");
             ZL_ERR_IF(
                     ZL_overflowAddST(
-                            totalSize,
+                            totalSizes[o],
                             output.storageSize.dataBytes,
-                            &totalSize),
+                            &totalSizes[o]),
                     integerOverflow);
         }
-        ZL_ERR_IF_NE(
-                totalSize,
-                declaredSize,
-                corruption,
-                "Regenerated size for an output is incorrect");
+        return ZL_returnSuccess();
     }
-    return ZL_returnSuccess();
-}
+
+    ZL_Report checkFinalSizes() const
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        for (size_t o = 0; o < numOutputs; ++o) {
+            ZL_ERR_IF_NE(
+                    totalSizes[o],
+                    declaredSizes[o],
+                    corruption,
+                    "Regenerated size for an output is incorrect");
+        }
+        return ZL_returnSuccess();
+    }
+};
 
 } // namespace
 
-Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
+Result<DecodePlan> planDecode(
+        poly::span<const PreparedGpuChunkView> chunks,
+        size_t* failedChunk)
 {
+    if (failedChunk != nullptr) {
+        *failedChunk = chunks.size();
+    }
     ZL_DCtx* const dctx = chunks.empty() ? nullptr : chunks.front().dctx;
     ZL_RESULT_DECLARE_SCOPE_REPORT(dctx);
     ZL_ERR_IF(
@@ -816,25 +847,61 @@ Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks)
         DecodePlan result;
         result.chunks.reserve(chunks.size());
 
-        for (size_t chunkIndex = 0; chunkIndex < chunks.size(); ++chunkIndex) {
-            ChunkPlanner planner{ chunkIndex, chunks[chunkIndex], result };
-            ZL_ERR_IF_ERR(planner.planChunk());
-        }
-        planFrames(result, chunks);
-        for (const PlannedFrame& frame : result.frames) {
+        // Plan and validate each frame in chunk order, matching core's
+        // per-chunk decode-then-append sequence so failedChunk names the first
+        // chunk where core would fail.
+        for (size_t first = 0; first < chunks.size();) {
+            size_t end = first + 1;
+            while (end < chunks.size()
+                   && chunks[end].frameIndex == chunks[first].frameIndex) {
+                ++end;
+            }
             const DFH_Struct* const header =
-                    DCtx_getFrameHeader(chunks[frame.chunks.begin].dctx);
+                    DCtx_getFrameHeader(chunks[first].dctx);
             if (header == nullptr) {
                 ZL_ERR(logicError);
             }
-            const ZL_Report frameCheck = checkFinalOutputsAgainstFrame(
-                    result, frame, header->frameinfo);
-            if (ZL_isError(frameCheck)) {
-                return frameCheck;
+            FrameOutputValidator validator;
+            for (size_t chunkIndex = first; chunkIndex < end; ++chunkIndex) {
+                ChunkPlanner planner{ chunkIndex, chunks[chunkIndex], result };
+                const ZL_Report chunkPlan = planner.planChunk();
+                if (ZL_isError(chunkPlan)) {
+                    if (failedChunk != nullptr) {
+                        *failedChunk = chunkIndex;
+                    }
+                    return chunkPlan;
+                }
+                if (chunkIndex == first) {
+                    const ZL_Report initRes = validator.initFromFirstChunk(
+                            result, first, header->frameinfo);
+                    if (ZL_isError(initRes)) {
+                        return initRes;
+                    }
+                }
+                const ZL_Report chunkOut =
+                        validator.checkChunk(result, chunkIndex);
+                if (ZL_isError(chunkOut)) {
+                    if (failedChunk != nullptr) {
+                        *failedChunk = chunkIndex;
+                    }
+                    return chunkOut;
+                }
             }
+            const ZL_Report finalSizes = validator.checkFinalSizes();
+            if (ZL_isError(finalSizes)) {
+                if (failedChunk != nullptr) {
+                    *failedChunk = end - 1;
+                }
+                return finalSizes;
+            }
+            first = end;
         }
+        planFrames(result, chunks);
         return result;
     } catch (const std::bad_alloc&) {
+        if (failedChunk != nullptr) {
+            *failedChunk = chunks.size();
+        }
         ZL_ERR(allocation);
     }
 }
