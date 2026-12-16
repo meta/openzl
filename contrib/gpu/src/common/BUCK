@@ -89,6 +89,14 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Device loads and stores of one value whose width is a run parameter.
+cpp_library(
+    name = "width_access",
+    headers = relative_headers(["width_access.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Kernel launch/occupancy helpers (grid sizing, occupancy metadata) for GPU host
 # code; kernel-agnostic.
 cpp_library(
