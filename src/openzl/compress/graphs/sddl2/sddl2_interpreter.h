@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "openzl/compress/graphs/sddl2/sddl2_error.h"
 #include "openzl/compress/graphs/sddl2/sddl2_vm.h"
 
 #if defined(__cplusplus)

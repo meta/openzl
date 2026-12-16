@@ -3,10 +3,18 @@
 #ifndef OPENZL_GRAPHS_SIMPLE_DATA_DESCRIPTION_LANGUAGE_H
 #define OPENZL_GRAPHS_SIMPLE_DATA_DESCRIPTION_LANGUAGE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "openzl/codecs/zl_dispatch.h"
 #include "openzl/codecs/zl_sddl.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_portability.h"
 
 #include "openzl/shared/portability.h"
 #include "openzl/shared/string_view.h"
