@@ -122,6 +122,25 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Device bit operations, like OpenZL's shared/bits.h.
+cpp_library(
+    # @autodeps-skip
+    name = "bits",
+    headers = relative_headers(["bits.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Device reads of little-endian values through the read-only data cache, like
+# OpenZL's shared/mem.h.
+cpp_library(
+    # @autodeps-skip
+    name = "mem",
+    headers = relative_headers(["mem.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Splits element ranges into equal slices on the host and stages the slice
 # descriptors on the device, for element-wise decode kernels. Codec-agnostic:
 # templated on the element range descriptor.
