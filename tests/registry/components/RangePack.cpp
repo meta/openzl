@@ -1,6 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "openzl/cpp/codecs/RangePack.hpp"
+#include "openzl/codecs/zl_range_pack.h"
 #include "tests/registry/OpenZLComponents.h"
 #include "tests/registry/OpenZLInput.h"
 
@@ -21,6 +22,14 @@ class RangePackComponent : public OpenZLComponent {
     std::vector<NodeID> predefinedNodes(Compressor& compressor) const override
     {
         return { nodes::RangePack{}.parameterize(compressor) };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // Only nodes from ZL_Compressor_registerRangePackNode() carry the
+        // bound.
+        return { { predefinedNodes(compressor)[0],
+                   { ZL_RANGE_PACK_MAX_SUBTRACTED_PID } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override

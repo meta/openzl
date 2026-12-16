@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "openzl/codecs/parse_int/encode_parse_int_binding.h"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/Input.hpp"
 #include "openzl/cpp/codecs/ParseInt.hpp"
@@ -55,6 +56,14 @@ class ParseIntComponent : public OpenZLComponent {
     std::vector<NodeID> predefinedNodes(Compressor& compressor) const override
     {
         return { nodes::ParseInt{}.parameterize(compressor) };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // The try-parse-int graph hands the node its pre-parsed values at
+        // runtime.
+        return { { predefinedNodes(compressor)[0],
+                   { ZL_PARSE_INT_PREPARSED_PARAMS } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override

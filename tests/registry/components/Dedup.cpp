@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "openzl/codecs/dedup/encode_dedup_binding.h"
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/codecs/Dedup.hpp"
 #include "tests/datagen/DataGen.h"
@@ -31,6 +32,14 @@ class DedupNumericComponent : public OpenZLComponent {
     std::vector<NodeID> predefinedNodes(Compressor& compressor) const override
     {
         return { nodes::DedupNumeric{}.parameterize(compressor) };
+    }
+
+    std::vector<ParamTarget> paramTargets(Compressor& compressor) const override
+    {
+        // The trust flag isn't part of the public API, so no predefined node
+        // sets it.
+        return { { predefinedNodes(compressor)[0],
+                   { ZL_DEDUP_TRUST_IDENTICAL } } };
     }
 
     std::vector<std::unique_ptr<OpenZLInput>> predefinedInputs() const override
