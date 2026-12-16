@@ -1,0 +1,88 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+NVCC_FLAGS = get_nvcc_arch_args() + ["-lineinfo"]
+
+# The runtime-neutral parts of transpose_split: element range and binding.
+cpp_library(
+    # @autodeps-skip
+    name = "transpose_codec",
+    headers = relative_headers(["transpose_codec.hpp"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../..:zstronglib",
+        "../../common:codec_decode_execution",
+    ],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_transpose_output",
+    srcs = ["plan_transpose_output.cpp"],
+    headers = relative_headers(["plan_transpose_output.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_transpose_cuda",
+    srcs = ["decode_transpose_cuda.cu"],
+    headers = relative_headers(["decode_transpose_cuda.hpp"]),
+    header_namespace = "",
+    nvcc_flags = NVCC_FLAGS,
+    deps = [
+        "../../common:cuda_kernel",
+        "../../common:elementwise_kernel",
+        ":transpose_codec",
+    ],
+    exported_deps = [
+        "../../../../../cpp:openzl_cpp",
+        "../../common:codec_decode_execution",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "transpose_split_end_to_end_test",
+    srcs = ["tests/TransposeSplitEndToEndTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = NVCC_FLAGS,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../testkit:testkit",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../decompress:decompress_on_gpu",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_transpose_cuda",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
