@@ -330,14 +330,14 @@ std::string makeTwoChunkFrameWithMultiCodecChunk()
     const Input input =
             Input::refNumeric<int32_t>(values.data(), values.size());
     Compressor compressor;
-    const GraphID bitpack      = graphs::Bitpack{}();
-    const GraphID deltaToStore = ZL_Compressor_registerStaticGraph_fromNode1o(
-            compressor.get(), nodes::DeltaInt::node, graphs::Store{}());
+    const GraphID bitpack       = graphs::Bitpack{}();
+    const GraphID zigzagToStore = ZL_Compressor_registerStaticGraph_fromNode1o(
+            compressor.get(), nodes::Zigzag::node, graphs::Store{}());
     return gpu::testkit::makeMultiChunkFrame(
             compressor,
             {
                     gpu::testkit::ChunkSpec{ kEltsPerChunk, bitpack },
-                    gpu::testkit::ChunkSpec{ kEltsPerChunk, deltaToStore },
+                    gpu::testkit::ChunkSpec{ kEltsPerChunk, zigzagToStore },
             },
             input);
 }

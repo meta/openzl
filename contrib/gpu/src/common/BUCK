@@ -140,6 +140,44 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Warp primitives by warp width, which kernels that are templates on the
+# width call.
+cpp_library(
+    # @autodeps-skip
+    name = "warp_ops",
+    headers = relative_headers(["warp_ops.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Decoupled look-back, which chains the tiles of a run in one pass, for kernels
+# whose tiles depend on the earlier tiles of their run.
+cpp_library(
+    # @autodeps-skip
+    name = "look_back",
+    headers = relative_headers(["look_back.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The scan execution shape: tiles of each run, a prefix sum in each tile, and a
+# look-back across the tiles of a run, as a mixin for kernels such as delta_int.
+cpp_library(
+    # @autodeps-skip
+    name = "scan_kernel",
+    headers = relative_headers(["scan_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
+        ":cuda_error",
+        ":cuda_launch",
+        ":look_back",
+        ":warp_ops",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # The CUDA runtime mixin: builds a kernel's DecodeKernel entry and turns what
 # the kernel throws into a ZL_Report.
 cpp_library(
