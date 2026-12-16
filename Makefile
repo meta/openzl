@@ -313,13 +313,15 @@ GTEST_VERSION ?= 1.17.0
 GTEST_SHA256 ?= 65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
 $(eval $(call fetch_dependency,googletest,googletest/include/gtest/gtest.h,v$(GTEST_VERSION),https://github.com/google/googletest/releases/download/v$(GTEST_VERSION)/googletest-$(GTEST_VERSION).tar.gz,$(GTEST_SHA256)))
 
-GTEST_SRCS := $(call dep_srcs,$(addprefix deps/googletest/googletest/,src include/gtest include/gtest/internal include/gtest/internal/custom),cc h)
+GTEST_DIR := deps/googletest/googletest
+GTEST_SRCS := $(call dep_srcs,$(addprefix $(GTEST_DIR)/,src include/gtest include/gtest/internal include/gtest/internal/custom),cc h)
 
-$(LIBGTEST_A) : MAKEOVERRIDES=
+# Built without CMake, from the single translation unit googletest provides for other build systems
 $(LIBGTEST_A) : $(GTEST_HEADERS) $(GTEST_SRCS)
-	cd deps/googletest && cmake .
-	$(MAKE) -C deps/googletest
-	touch $@
+	$(MKDIR) -p $(@D)
+	$(CXX) -std=c++17 -I$(GTEST_DIR)/include -I$(GTEST_DIR) -c $(GTEST_DIR)/src/gtest-all.cc -o $(@D)/gtest-all.o
+	$(RM) $@
+	$(AR) rcs $@ $(@D)/gtest-all.o
 
 # build-scripts/cmake/openzl-deps.cmake and CMakeLists.txt must pin the same tarballs
 check-dependency-pins: check-cmake-pins
