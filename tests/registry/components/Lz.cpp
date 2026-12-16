@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -147,14 +148,7 @@ class LzComponent : public OpenZLComponent {
     {
         std::vector<NodeID> nodes;
         nodes.push_back(ZL_NODE_LZ);
-        {
-            LocalParams params;
-            params.addIntParam(ZL_LzParam_compressionLevel, -2);
-            nodes.push_back(compressor.parameterizeNode(
-                    ZL_NODE_LZ,
-                    NodeParameters{ .localParams = std::move(params) }));
-        }
-        for (int level : { 3, 5, 7 }) {
+        for (int level : { -2, 3, 5, 7, INT_MIN }) {
             LocalParams params;
             params.addIntParam(ZL_LzParam_compressionLevel, level);
             nodes.push_back(compressor.parameterizeNode(
