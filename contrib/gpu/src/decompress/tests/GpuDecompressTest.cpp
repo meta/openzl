@@ -78,7 +78,8 @@ ZL_GPU_DecodeStatus statusOutputs()
 class CountingDevice final : public gpu::Device {
    public:
     explicit CountingDevice(gpu::DecodeKernelTable kernels = {})
-            : gpu::Device(std::move(kernels))
+            : gpu::Device(
+                      gpu::DeviceKernelTable{ .decode = std::move(kernels) })
     {
     }
 

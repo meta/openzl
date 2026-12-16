@@ -102,7 +102,11 @@ cpp_library(
     srcs = ["host_memory_device.cpp"],
     headers = relative_headers(["host_memory_device.h"]),
     header_namespace = "",
-    exported_deps = ["../src/device:device"],
+    deps = ["../../..:zstronglib"],
+    exported_deps = [
+        "../src/checksum:checksum_check",
+        "../src/device:device",
+    ],
 )
 
 # Runs one kernel over some runs as a single-shard batch, for kernel tests.

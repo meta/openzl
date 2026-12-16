@@ -141,8 +141,9 @@ ZL_Report Stream::join(poly::span<const Stream> branches) const noexcept
     return device().doJoin(native_, branches);
 }
 
-Device::Device(DecodeKernelTable decodeKernels) noexcept
-        : decodeKernels_{ std::move(decodeKernels) }
+Device::Device(DeviceKernelTable kernels) noexcept
+        : decodeKernels_{ std::move(kernels.decode) },
+          utilityKernels_{ std::move(kernels.utility) }
 {
 }
 
@@ -161,6 +162,13 @@ ZL_Report Device::chooseDecodeShards(
         std::vector<DecodeShard>& shards) const
 {
     return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
+}
+
+const DecodeKernel* Device::utilityKernel(UtilityKernel kind) const
+{
+    const std::optional<DecodeKernel>& kernel =
+            utilityKernels_.at(static_cast<size_t>(kind));
+    return kernel.has_value() ? &*kernel : nullptr;
 }
 
 ZL_Report Device::doCheckStream(void*)
