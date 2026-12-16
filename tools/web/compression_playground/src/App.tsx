@@ -203,7 +203,11 @@ function Playground({backend}: {backend: Backend}) {
         settings={backend.settings}
         loadProfiles={backend.loadProfiles}
       />
-      <ResultsPanel runState={runState} showWasmNotice={backend.settings.showWasmNotice} />
+      <ResultsPanel
+        runState={runState}
+        showWasmNotice={backend.settings.showWasmNotice}
+        showDesktopCallout={backend.settings.showDesktopCallout}
+      />
     </Flex>
   );
 }

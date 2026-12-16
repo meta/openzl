@@ -61,9 +61,18 @@ const ZSTD_RESULT = {
 afterEach(cleanup);
 
 describe('SetupColumn', () => {
-  it('does not mention the desktop app once there are results', () => {
+  it('links to the desktop build instructions once there are results', () => {
     renderColumn({status: 'completed', results: [ZSTD_RESULT], failures: []});
 
-    expect(screen.queryByText(/desktop app/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', {name: 'Build the desktop app locally'})).toHaveAttribute(
+      'href',
+      'https://github.com/meta/openzl/blob/dev/contrib/desktop_compression_playground/README.md#getting-started',
+    );
+  });
+
+  it('leaves the callout to the results panel before the first measurement', () => {
+    renderColumn({status: 'running', completedJobs: 0, totalJobs: 1, results: [], failures: [], step: null});
+
+    expect(screen.queryByRole('complementary', {name: 'Desktop app recommendation'})).not.toBeInTheDocument();
   });
 });

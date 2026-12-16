@@ -18,6 +18,8 @@ export interface BackendSettings {
   readonly unavailableHeading?: string;
   /** Whether to say that the measurements come from WASM. Defaults to true. */
   readonly showWasmNotice?: boolean;
+  /** Whether to offer the desktop build instructions. Defaults to true. */
+  readonly showDesktopCallout?: boolean;
   /** Whether to check that the browser can run the WASM module. Defaults to true. */
   readonly checkEngineSupport?: boolean;
   /** Where the header's site links point, when they cannot be relative. */
