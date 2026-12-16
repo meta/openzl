@@ -68,6 +68,8 @@ cpp_library(
     deps = [
         "../../../..:zstronglib",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
+        "../codecs/tokenize:decode_tokenize_cuda",
+        "../codecs/transpose:decode_transpose_cuda",
         "../common:cuda_launch",
     ],
     exported_deps = [":device"],
