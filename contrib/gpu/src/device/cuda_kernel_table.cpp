@@ -2,6 +2,7 @@
 
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
+#include "contrib/gpu/src/checksum/cuda_checksum.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -17,13 +18,18 @@ void setKernels(
 
 } // namespace
 
-DecodeKernelTable cudaKernelTable()
+DeviceKernelTable cudaKernelTable()
 {
-    DecodeKernelTable table{};
+    DeviceKernelTable kernels{};
+    kernels[UtilityKernel::compressedChecksum] =
+            cudaChecksumKernel(ZL_ErrorCode_compressedChecksumWrong);
+    kernels[UtilityKernel::contentChecksum] =
+            cudaChecksumKernel(ZL_ErrorCode_contentChecksumWrong);
+    DecodeKernelTable& table = kernels.decode;
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
-    return table;
+    return kernels;
 }
 
 } // namespace openzl::gpu

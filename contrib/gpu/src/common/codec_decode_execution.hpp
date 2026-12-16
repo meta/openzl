@@ -5,9 +5,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/common/codec_decode_planning.hpp"
+#include "openzl/common/assertion.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/zl_errors.h"
@@ -284,5 +286,41 @@ struct DecodeShard {
  */
 using DecodeKernelTable =
         std::array<std::vector<DecodeKernel>, ZL_StandardTransformID_end>;
+
+/**
+ * The kinds of a device's kernels that run no codec. The engine plans the runs
+ * of such a kernel itself, so it never asks @c DecodeKernel::accepts.
+ */
+enum class UtilityKernel : size_t {
+    /// Checks each chunk's compressed checksum and reports
+    /// @c ZL_ErrorCode_compressedChecksumWrong. See @c ChecksumDescriptor in
+    /// @c checksum/checksum_check.hpp.
+    compressedChecksum,
+    /// Checks each chunk's content checksum and reports
+    /// @c ZL_ErrorCode_contentChecksumWrong.
+    contentChecksum,
+    count,
+};
+
+/**
+ * One device's utility kernels, indexed by @c UtilityKernel. An empty entry
+ * means that the device does not have that kernel.
+ */
+using UtilityKernelTable = std::array<
+        std::optional<DecodeKernel>,
+        static_cast<size_t>(UtilityKernel::count)>;
+
+/// Every kernel of one device runtime.
+struct DeviceKernelTable {
+    DecodeKernelTable decode{};
+    UtilityKernelTable utility{};
+
+    /// The entry of @p kind in @c utility.
+    std::optional<DecodeKernel>& operator[](UtilityKernel kind)
+    {
+        ZL_ASSERT_LT(static_cast<size_t>(kind), utility.size());
+        return utility[static_cast<size_t>(kind)];
+    }
+};
 
 } // namespace openzl::gpu
