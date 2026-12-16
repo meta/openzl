@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
 load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
@@ -229,6 +230,23 @@ cpp_unittest(
         "../../common:failure_word",
         "../../common:unread_frame_statuses",
         "fbsource//third-party/googletest:gtest",
+        ":zstd_corpus",
+        ":zstd_decode_cuda",
+        ":zstd_decode_kernels",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Throughput and latency of the CUDA zstd decoder.
+cpp_binary(
+    # @autodeps-skip
+    name = "bench_zstd",
+    srcs = ["bench/bench_zstd.cu"],
+    keep_gpu_sections = True,
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
         ":zstd_corpus",
         ":zstd_decode_cuda",
         ":zstd_decode_kernels",
