@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/poly/Span.hpp"
+#include "openzl/decompress/gdparams.h"
 #include "openzl/zl_errors.h"
 
 namespace openzl::gpu {
@@ -430,6 +431,15 @@ class DCtx {
         memory_ = memory;
     }
 
+    /// Same as @c ZL_GPU_DCtx_setParameter.
+    ZL_Report setParameter(DParam param, int value);
+
+    /// Same as @c ZL_GPU_DCtx_getParameter.
+    int getParameter(DParam param) const;
+
+    /// Same as @c ZL_GPU_DCtx_resetParameters.
+    void resetParameters() noexcept;
+
     /**
      * Same as @c ZL_GPU_DCtx_decompress, with an empty span for no sizes,
      * except that it throws std::bad_alloc or openzl::Exception if an
@@ -451,6 +461,9 @@ class DCtx {
     DeviceMemoryProvider* memory_ = nullptr;
     PerCallDeviceMemoryProvider perCallMemory_;
     DCtxPool dctxPool_;
+    /// The parameters that the caller set, with 0 for a default, as in
+    /// core's @c ZL_DCtx.
+    GDParams params_{};
 };
 
 } // namespace openzl::gpu
