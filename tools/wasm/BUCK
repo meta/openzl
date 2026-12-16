@@ -121,5 +121,9 @@ cxx_genrule(
     ),
     compatible_with = ["ovr_config//os:emscripten"],
     default_target_platform = ":emcc_wasm64",
+    # The emsdk toolchain ships only x86_64 Linux binaries (its clang fails
+    # with "Exec format error" on an arm64 executor), so this WASM build cannot
+    # run in the package's linux aarch64 CI job.
+    labels = ci.labels(ci.remove(ci.linux(ci.aarch64()))),
     visibility = ["PUBLIC"],
 )
