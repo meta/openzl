@@ -31,6 +31,9 @@ DecodeKernelTable cudaKernelTable()
     setKernels(
             table[ZL_StandardTransformID_tokenize_numeric],
             tokenizeNumericCudaKernels());
+    setKernels(
+            table[ZL_StandardTransformID_tokenize_fixed],
+            tokenizeFixedCudaKernels());
     return table;
 }
 

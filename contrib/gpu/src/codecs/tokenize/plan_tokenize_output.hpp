@@ -13,4 +13,11 @@ ZL_Report planTokenizeNumericOutputs(
         poly::span<CodecDecodeOutputPlan> outputs,
         ZL_OperationContext* opCtx);
 
+/// Plans one struct output element, of the alphabet's width, per index.
+ZL_Report planTokenizeFixedOutputs(
+        const CodecDecodePlanningContext& codec,
+        poly::span<const StreamPlanningInput> inputs,
+        poly::span<CodecDecodeOutputPlan> outputs,
+        ZL_OperationContext* opCtx);
+
 } // namespace openzl::gpu

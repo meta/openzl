@@ -10,4 +10,7 @@ namespace openzl::gpu {
 /// The CUDA kernels of tokenize_numeric, in order of preference.
 poly::span<const DecodeKernel> tokenizeNumericCudaKernels();
 
+/// The CUDA kernels of tokenize_fixed, in order of preference.
+poly::span<const DecodeKernel> tokenizeFixedCudaKernels();
+
 } // namespace openzl::gpu

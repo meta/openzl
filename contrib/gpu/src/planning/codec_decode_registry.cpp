@@ -54,6 +54,9 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_tokenize_numeric] = {
         8, planTokenizeNumericOutputs
     };
+    registry[ZL_StandardTransformID_tokenize_fixed] = {
+        8, planTokenizeFixedOutputs
+    };
     return registry;
 }();
 
