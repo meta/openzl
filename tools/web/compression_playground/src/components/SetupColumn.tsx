@@ -4,10 +4,12 @@ import {VStack} from '@chakra-ui/react';
 import {useState} from 'react';
 import {getOpenZlProfiles} from '../compressors.ts';
 import ConfigureRunCard from './ConfigureRunCard.tsx';
+import DesktopCallout from './DesktopCallout.tsx';
 import RunBenchmarkCard from './RunBenchmarkCard.tsx';
 import UploadCard from './UploadCard.tsx';
 import {isRunInProgress, type RunConfig, type RunState} from '../benchmarkTypes.ts';
 import type {BackendSettings} from '../backend.ts';
+import {resultsOf} from '../measurements.ts';
 import type {CompressorRows} from '../useCompressorRows.ts';
 
 interface SetupColumnProps {
@@ -47,6 +49,7 @@ export default function SetupColumn({
   loadProfiles,
 }: SetupColumnProps) {
   const [profilesReady, setProfilesReady] = useState(getOpenZlProfiles().length > 0);
+  const {showDesktopCallout = true} = settings;
   return (
     <VStack gap="20px" width={{base: '100%', lg: '520px'}} flexShrink={0} align="stretch">
       <UploadCard
@@ -72,6 +75,7 @@ export default function SetupColumn({
         runBlockers={runBlockers}
         sampleLoading={showSampleLoading}
       />
+      {showDesktopCallout && resultsOf(runState).length > 0 && <DesktopCallout compact />}
     </VStack>
   );
 }

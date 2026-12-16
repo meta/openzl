@@ -22,6 +22,7 @@ export function desktopBackend(bridge: OpenZLDesktopBridge): Backend {
       unavailableHeading: 'Not available in the desktop app',
       // The measurements come from native `zli`.
       showWasmNotice: false,
+      showDesktopCallout: false,
       // None of the browser's engine gates apply: the module is never loaded,
       // and they would fail anyway, since app:// cannot host the isolation
       // worker and `threads` always reads false.

@@ -237,7 +237,12 @@ describe('Compression Playground', () => {
     expect(screen.getByRole('heading', {level: 3, name: 'Reading the results'})).toBeInTheDocument();
     expect(screen.getByText(/What the charts say/)).toBeInTheDocument();
     expect(screen.getByText(/Train an OpenZL compressor/)).toBeInTheDocument();
-    expect(screen.queryByText(/desktop app/i)).not.toBeInTheDocument();
+    const callout = within(screen.getByRole('complementary', {name: 'Desktop app recommendation'}));
+    expect(callout.getByRole('heading', {name: 'Got large files? Use the desktop app.'})).toBeInTheDocument();
+    expect(callout.getByRole('link', {name: 'Build the desktop app locally'})).toHaveAttribute(
+      'href',
+      'https://github.com/meta/openzl/blob/dev/contrib/desktop_compression_playground/README.md#getting-started',
+    );
   });
 
   it('waits for profiles before running and preserves the training request', async () => {
@@ -469,6 +474,7 @@ describe('Compression Playground in the desktop app', () => {
     // would be wrong beside them.
     expect(screen.getByRole('table', {name: 'Measurements'})).toBeInTheDocument();
     expect(screen.queryByText(/WebAssembly/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('complementary', {name: 'Desktop app recommendation'})).not.toBeInTheDocument();
     expect(startBenchmark).toHaveBeenCalledTimes(1);
     const [config] = startBenchmark.mock.calls[0];
     // The browser's RunConfig, with the input named by its path: OpenZL, zstd
@@ -571,7 +577,7 @@ describe('Compression Playground in the desktop app', () => {
     answeringBridge();
     await renderDesktop();
 
-    expect(screen.queryByText(/Use the desktop app/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('complementary', {name: 'Desktop app recommendation'})).not.toBeInTheDocument();
   });
 });
 

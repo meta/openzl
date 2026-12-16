@@ -7,6 +7,7 @@ import {isRunInProgress, type BenchmarkJob, type Candidate, type JobResult, type
 import {DEFAULT_CHART_SCALE, toggleCodec, type ChartScale} from '../charts.ts';
 import type {CompressorName} from '../compressors.ts';
 import {measurementKey, parseMinimum, resultsOf, type CandidateMinimums, type MinimumKey} from '../measurements.ts';
+import DesktopCallout from './DesktopCallout.tsx';
 import MeasurementsTable from './MeasurementsTable.tsx';
 import RatioSpeedCharts from './RatioSpeedCharts.tsx';
 import ResultsSettings, {NO_MINIMUMS_TEXT, type MinimumsText} from './ResultsSettings.tsx';
@@ -17,6 +18,7 @@ interface ResultsPanelProps {
   runState: RunState;
   /** Whether to say that the measurements come from WASM; false where they come from native `zli`. */
   showWasmNotice?: boolean;
+  showDesktopCallout?: boolean;
 }
 
 /** `idle` and `loading` carry no outcome, so there is nothing to list yet. */
@@ -58,7 +60,7 @@ function FailureList({runState}: ResultsPanelProps) {
   );
 }
 
-export default function ResultsPanel({runState, showWasmNotice = true}: ResultsPanelProps) {
+export default function ResultsPanel({runState, showWasmNotice = true, showDesktopCallout = true}: ResultsPanelProps) {
   const [scale, setScale] = useState<ChartScale>(DEFAULT_CHART_SCALE);
   const results = resultsOf(runState);
   const hasResults = results.length > 0;
@@ -316,6 +318,7 @@ export default function ResultsPanel({runState, showWasmNotice = true}: ResultsP
                 </Box>
               </VStack>
             </VStack>
+            {showDesktopCallout && <DesktopCallout />}
           </>
         )}
       </VStack>
