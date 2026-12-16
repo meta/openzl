@@ -25,7 +25,10 @@
 #include "openzl/cpp/Exception.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
+#include "openzl/decompress/decode_frameheader.h"
+#include "openzl/shared/mem.h"
 #include "openzl/shared/overflow.h"
+#include "openzl/shared/xxhash.h"
 #include "openzl/zl_data.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_version.h"
@@ -81,13 +84,15 @@ FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
  * @c graph_invalid as @c corruption (see graphInvalidError()), and give a code
  * of this list to the other rejections of core's parsers that no decoder
  * setting can change (see coreFrameHeaderError() and coreChunkHeaderError()).
- * So the code alone gives the kind of a frame.
+ * So the code alone gives the kind of a frame. A checksum that the decode
+ * verifies and finds wrong gives @c compressedChecksumWrong: the CPU decoder
+ * with the same checksum setting rejects the frame with the same code.
  */
 constexpr uint32_t kBrokenFrameCodes[] = {
     ZL_ErrorCode_srcSize_tooSmall,         ZL_ErrorCode_srcSize_tooLarge,
     ZL_ErrorCode_header_unknown,           ZL_ErrorCode_corruption,
     ZL_ErrorCode_nodeRegen_countIncorrect, ZL_ErrorCode_internalBuffer_tooSmall,
-    ZL_ErrorCode_dstCapacity_tooSmall,
+    ZL_ErrorCode_dstCapacity_tooSmall,     ZL_ErrorCode_compressedChecksumWrong,
 };
 
 /**
@@ -101,6 +106,21 @@ uint32_t frameStatusOf(ZL_Report report)
 {
     const ZL_ErrorCode code = ZL_errorCode(report);
     return code == ZL_ErrorCode_GENERIC ? ZL_ErrorCode_corruption : code;
+}
+
+/**
+ * Whether the compressed checksum at the end of @p chunk_h, the bytes of one
+ * chunk, does not match the bytes before it, hashed on the host as core
+ * hashes them. A chunk shorter than a checksum has no wrong checksum.
+ */
+bool compressedChecksumIsWrong(poly::span<const std::byte> chunk_h)
+{
+    if (chunk_h.size() < 4) {
+        return false;
+    }
+    const size_t hashed = chunk_h.size() - 4;
+    return static_cast<uint32_t>(XXH3_64bits(chunk_h.data(), hashed))
+            != ZL_readLE32(chunk_h.data() + hashed);
 }
 
 } // namespace
@@ -601,10 +621,33 @@ ZL_Report prepareChunk(
 
     const DFH_Struct* const frameHeader = DCtx_getFrameHeader(dctx);
     ZL_ERR_IF_NULL(frameHeader, logicError);
-    ZL_ERR_IF_GT(
-            frameHeader->totalTHSize,
-            chunk.chunkSize - chunk.chunkHeaderSize,
+    // A chunk of a frame with checksums ends with 4 bytes for each of them,
+    // after the transform headers and stored streams, which the device checks
+    // read there.
+    const size_t checksumBytes = 4
+            * (size_t{ FrameInfo_hasCompressedChecksum(&frameInfo) != 0 }
+               + size_t{ FrameInfo_hasContentChecksum(&frameInfo) != 0 });
+    size_t expectedChunkSize = chunk.chunkHeaderSize;
+    ZL_ERR_IF(
+            ZL_overflowAddST(
+                    expectedChunkSize,
+                    frameHeader->totalTHSize,
+                    &expectedChunkSize),
             srcSize_tooSmall);
+    for (uint32_t s = 0; s < frameHeader->nbStoredStreams; ++s) {
+        ZL_ERR_IF(
+                ZL_overflowAddST(
+                        expectedChunkSize,
+                        VECTOR_AT(frameHeader->storedStreamSizes, s),
+                        &expectedChunkSize),
+                srcSize_tooSmall);
+    }
+    ZL_ERR_IF(
+            ZL_overflowAddST(
+                    expectedChunkSize, checksumBytes, &expectedChunkSize),
+            srcSize_tooSmall);
+    ZL_ERR_IF_LT(chunk.chunkSize, expectedChunkSize, srcSize_tooSmall);
+    ZL_ERR_IF_GT(chunk.chunkSize, expectedChunkSize, corruption);
     prepared.transformHeaders_h.resize(frameHeader->totalTHSize);
     ZL_ERR_IF_ERR(reader.read(
             prepared.transformHeaders_h,
@@ -639,6 +682,24 @@ ZL_Report prepareTask(
             readFrameInfos(stagedHeaders.value(), frames.headersDecoded);
     if (frameInfos.isError()) {
         return frameInfos.report();
+    }
+    // Check format version and checksum flags against the frame header; a
+    // hand-built batch sets these fields itself.
+    for (size_t i = 0; i < frameInfos.value().size(); ++i) {
+        const ZL_FrameInfo* const info = frameInfos.value()[i].get();
+        if (info == nullptr) {
+            continue;
+        }
+        ZL_TRY_LET_CONST(
+                size_t, formatVersion, ZL_FrameInfo_getFormatVersion(info));
+        ZL_ERR_IF_LT(
+                formatVersion, ZL_CHUNK_VERSION_MIN, formatVersion_unsupported);
+        const ParsedFrame& frame = frames.frames.at(task.firstFrame + i);
+        ZL_ERR_IF(
+                frame.hasCompressedChecksum
+                        != (FrameInfo_hasCompressedChecksum(info) != 0),
+                parameter_invalid,
+                "The checksum flags of a frame differ from its header");
     }
     for (size_t i = 0; i < chunks.size(); ++i) {
         // planningTasksOf puts every chunk in the task of its frame.
@@ -911,12 +972,80 @@ void outputsOf(
 }
 
 /**
- * Plans the decode of @p chunks, the prepared chunks of one planning task, and
+ * Whether a chunk of @p chunks has a compressed checksum that does not match
+ * its bytes, hashed on the host. A chunk whose bytes no single host range of
+ * its frame holds is not checked.
+ */
+bool hasWrongCompressedChecksum(
+        const ParsedFrames& frames,
+        poly::span<const PreparedGPUChunk> chunks)
+{
+    const FrameReader reader{ frames };
+    return std::any_of(
+            chunks.begin(), chunks.end(), [&](const PreparedGPUChunk& c) {
+                return compressedChecksumIsWrong(reader.find(
+                        c.chunk.frameIdx,
+                        c.chunk.chunkOffset,
+                        c.chunk.chunkSize));
+            });
+}
+
+/**
+ * The error that rejects @p chunks, the chunks of one planning task, when the
+ * planning of their decode fails with @p report at @p failedChunk (or
+ * @c chunks.size() if no single chunk failed).
+ *
+ * The planners repeat checks of core's decoders, which core runs after it
+ * checks a chunk's compressed checksum and before it parses later chunks. So if
+ * the chunks belong to one broken frame and any chunk up through @p failedChunk
+ * has a wrong compressed checksum, core reports @c compressedChecksumWrong, and
+ * so does this function. Only this failure path hashes on the host. The chunks
+ * of several frames keep @p report, because each of those frames then plans
+ * alone.
+ */
+ZL_Report decodePlanningRejectionOf(
+        const ParsedFrames& frames,
+        const ChecksumChecks& checksums,
+        poly::span<const PreparedGPUChunk> chunks,
+        size_t failedChunk,
+        ZL_Report report)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ASSERT(!chunks.empty());
+    const size_t frame = chunks.front().chunk.frameIdx;
+    ZL_ASSERT_LT(frame, frames.frames.size());
+    const bool oneFrame = std::all_of(
+            chunks.begin(), chunks.end(), [&](const PreparedGPUChunk& c) {
+                return c.chunk.frameIdx == frame;
+            });
+    const size_t checkedCount =
+            failedChunk < chunks.size() ? failedChunk + 1 : chunks.size();
+    ZL_ERR_IF(
+            oneFrame && checksums.compressed
+                    && frames.frames[frame].hasCompressedChecksum
+                    && isBrokenFrameCode(frameStatusOf(report))
+                    && hasWrongCompressedChecksum(
+                            frames, chunks.subspan(0, checkedCount)),
+            compressedChecksumWrong,
+            "A chunk of the frame fails its compressed checksum");
+    return report;
+}
+
+/**
+ * Plans the decode of @p chunks, the prepared chunks of one planning task,
+ * with the checks of @p checksums that their frames in @p frames store, and
  * checks the buffer of each of its frames in @p dsts_d before any work uses
  * the buffer.
+ *
+ * A failure of the decode planning returns as @c decodePlanningRejectionOf
+ * describes. When planning succeeds, a buffer that is too small gives
+ * @c dstCapacity_tooSmall also for a chunk with a wrong compressed checksum,
+ * because core checks the buffers at the start of a frame, before any checksum.
  */
 ZL_Report planTask(
         const Device& device,
+        const ParsedFrames& frames,
+        const ChecksumChecks& checksums,
         poly::span<PreparedGPUChunk> chunks,
         poly::span<const poly::span<std::byte>> dsts_d,
         PlannedDecode& decode)
@@ -924,11 +1053,24 @@ ZL_Report planTask(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     std::vector<PreparedGpuChunkView> views;
     views.reserve(chunks.size());
+    std::vector<ChunkChecksums> chunkChecksums;
+    chunkChecksums.reserve(chunks.size());
     for (PreparedGPUChunk& chunk : chunks) {
         views.push_back(viewOf(chunk));
+        ZL_ASSERT_LT(chunk.chunk.frameIdx, frames.frames.size());
+        const ParsedFrame& frame = frames.frames[chunk.chunk.frameIdx];
+        chunkChecksums.push_back(
+                { .compressed =
+                          checksums.compressed && frame.hasCompressedChecksum,
+                  .chunkSize = chunk.chunk.chunkSize });
     }
-    Result<PlannedDecode> planned = planDecodeExecution(device, views);
-    ZL_ERR_IF_ERR(planned.report());
+    size_t failedChunk = views.size();
+    Result<PlannedDecode> planned =
+            planDecodeExecution(device, views, chunkChecksums, &failedChunk);
+    if (planned.isError()) {
+        return decodePlanningRejectionOf(
+                frames, checksums, chunks, failedChunk, planned.report());
+    }
     ZL_ERR_IF_ERR(requireOneSerialOutputPerFrame(planned.value().plan));
     std::vector<poly::span<std::byte>> outputs;
     outputsOf(planned.value(), dsts_d, outputs);
@@ -1024,13 +1166,16 @@ void rejectFrames(
  * the call. A call without a failed task pays nothing extra.
  *
  * @param dsts_d The buffer of each frame, which @c planTask checks.
+ * @param checksums The checksums that the decodes check, as @c planTask adds
+ * them.
  */
 Result<DecompressPlan> planDecompress(
         const Device& device,
         const ParsedFrames& frames,
         poly::span<const poly::span<std::byte>> dsts_d,
         DCtxPool& pool,
-        const Executor& executor)
+        const Executor& executor,
+        const ChecksumChecks& checksums)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF_ERR(checkBatch(frames));
@@ -1078,7 +1223,13 @@ Result<DecompressPlan> planDecompress(
             plan.chunks,
             executor,
             [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
-                return planTask(device, taskChunks, dsts_d, taskDecodes[t]);
+                return planTask(
+                        device,
+                        frames,
+                        checksums,
+                        taskChunks,
+                        dsts_d,
+                        taskDecodes[t]);
             });
     std::vector<PlanningTask> alone;
     for (size_t t = 0; t < tasks.size(); ++t) {
@@ -1125,7 +1276,12 @@ Result<DecompressPlan> planDecompress(
                 executor,
                 [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
                     return planTask(
-                            device, taskChunks, dsts_d, aloneDecodes[t]);
+                            device,
+                            frames,
+                            checksums,
+                            taskChunks,
+                            dsts_d,
+                            aloneDecodes[t]);
                 });
         for (size_t t = 0; t < alone.size(); ++t) {
             if (!ZL_isError(aloneReports[t])) {
@@ -1492,7 +1648,8 @@ ZL_Report decompressChunks(
         const ParsedFrames& frames,
         DCtxPool& pool,
         DeviceMemoryProvider& deviceMemory,
-        const Executor& executor)
+        const Executor& executor,
+        const ChecksumChecks& checksums)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     const size_t numFrames       = frames.frames.size();
@@ -1509,8 +1666,8 @@ ZL_Report decompressChunks(
             "decompressChunks: one output size per frame");
     // An upload can still read its host copy after this function returns, so
     // planning must reject a corrupt frame before any upload starts.
-    Result<DecompressPlan> plan =
-            planDecompress(stream.device(), frames, dsts_d, pool, executor);
+    Result<DecompressPlan> plan = planDecompress(
+            stream.device(), frames, dsts_d, pool, executor, checksums);
     ZL_ERR_IF_ERR(plan.report());
     ZL_Report launched = ZL_returnValue(0);
     if (plan.value().decodes.empty()) {
@@ -1547,15 +1704,17 @@ ZL_Report decompressChunks(
 namespace {
 
 /**
- * Returns the chunks of a frame whose header ends at @p frameHeaderSize. It
- * parses each chunk with @p dctx, which can have parsed other frames.
+ * Appends to @p parsedChunks the chunks of a frame whose header ends at
+ * @p frameHeaderSize, up to the first error. It parses each chunk with
+ * @p dctx, which can have parsed other frames.
  */
-Result<std::vector<GPUChunk>> parseChunkDirectory(
+ZL_Report parseChunks(
         openzl::DCtx& dctx,
         const ZL_FrameInfo* frameInfo,
         poly::span<const std::byte> src_h,
         size_t frameHeaderSize,
-        size_t frameIdx)
+        size_t frameIdx,
+        std::vector<GPUChunk>& parsedChunks)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     // The GPU decoder checks no checksum on the host. The check belongs on
@@ -1566,7 +1725,6 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
             ZL_TernaryParam_disable));
     ZL_ERR_IF_ERR(DCTX_initFromFrameInfo(dctx.get(), frameInfo));
 
-    std::vector<GPUChunk> parsedChunks;
     // look for first chunk after frame header ends
     size_t chunkOffset = frameHeaderSize;
     while (true) {
@@ -1604,6 +1762,40 @@ Result<std::vector<GPUChunk>> parseChunkDirectory(
         chunkOffset += chunkInfo.chunkSize;
     }
     ZL_ERR_IF_NE(chunkOffset, src_h.size(), srcSize_tooLarge);
+    return ZL_returnSuccess();
+}
+
+/**
+ * Returns the chunks of a frame whose header ends at @p frameHeaderSize, as
+ * @c parseChunks parses them. Core checks the compressed checksum of a chunk
+ * before it parses the next chunk. So if @p checkCompressed and the frame
+ * fails after some chunks parsed, a wrong compressed checksum of one of those
+ * chunks is the error of the frame.
+ */
+Result<std::vector<GPUChunk>> parseChunkDirectory(
+        openzl::DCtx& dctx,
+        const ZL_FrameInfo* frameInfo,
+        poly::span<const std::byte> src_h,
+        size_t frameHeaderSize,
+        size_t frameIdx,
+        bool checkCompressed)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    std::vector<GPUChunk> parsedChunks;
+    const ZL_Report report = parseChunks(
+            dctx, frameInfo, src_h, frameHeaderSize, frameIdx, parsedChunks);
+    ZL_ERR_IF(
+            ZL_isError(report) && isFrameError(report) && checkCompressed
+                    && std::any_of(
+                            parsedChunks.begin(),
+                            parsedChunks.end(),
+                            [&](const GPUChunk& chunk) {
+                                return compressedChecksumIsWrong(src_h.subspan(
+                                        chunk.chunkOffset, chunk.chunkSize));
+                            }),
+            compressedChecksumWrong,
+            "A chunk of the frame fails its compressed checksum");
+    ZL_ERR_IF_ERR(report);
     return parsedChunks;
 }
 
@@ -1674,6 +1866,7 @@ ZL_Report parseFrame(
         const std::byte* src_d,
         poly::span<const std::byte> src_h,
         size_t frameIdx,
+        const ChecksumChecks& checksums,
         ParsedFrame& frame,
         std::vector<GPUChunk>& chunks)
 {
@@ -1698,7 +1891,13 @@ ZL_Report parseFrame(
             formatVersion, ZL_CHUNK_VERSION_MIN, formatVersion_unsupported);
 
     Result<std::vector<GPUChunk>> parsed = parseChunkDirectory(
-            dctx, frameInfo.get(), src_h, frameHeaderSize, frameIdx);
+            dctx,
+            frameInfo.get(),
+            src_h,
+            frameHeaderSize,
+            frameIdx,
+            checksums.compressed
+                    && FrameInfo_hasCompressedChecksum(frameInfo.get()) != 0);
     ZL_ERR_IF_ERR(parsed.report());
     if (parsed.value().empty()) {
         ZL_ERR_IF_ERR(frameWithoutChunksError(frameInfo.get()));
@@ -1707,7 +1906,9 @@ ZL_Report parseFrame(
     frame  = { .frameHeaderSize = frameHeaderSize,
                .frameSize       = src_h.size(),
                .src_d           = src_d,
-               .ranges_h        = { { .offset = 0, .bytes_h = src_h } } };
+               .ranges_h        = { { .offset = 0, .bytes_h = src_h } },
+               .hasCompressedChecksum =
+                       FrameInfo_hasCompressedChecksum(frameInfo.get()) != 0 };
     chunks = std::move(parsed).value();
     return ZL_returnValue(src_h.size());
 }
@@ -1732,7 +1933,8 @@ ZL_Report parseFrames(
         poly::span<const ZL_GPU_Frame> frames,
         ParsedFrames& parsed,
         DCtxPool& pool,
-        const Executor& executor)
+        const Executor& executor,
+        const ChecksumChecks& checksums)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(frames.empty(), parameter_invalid, "No frames to decompress");
@@ -1791,6 +1993,7 @@ ZL_Report parseFrames(
                     static_cast<const std::byte*>(frames[f].src_d),
                     { frames_h[f], frames[f].srcSize },
                     firstIdx + f,
+                    checksums,
                     newFrames[f],
                     newChunks[f]);
             if (ZL_isError(reports[f])) {

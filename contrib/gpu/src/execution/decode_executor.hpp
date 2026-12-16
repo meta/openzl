@@ -62,6 +62,21 @@ struct PlannedDecode {
     AllocationLayout layout;
     /// Decompressed byte size of each final output, in final-output order.
     std::vector<size_t> outputSizes;
+    /**
+     * The checksum checks, which @c shards names after the plan's codec runs:
+     * run @c plan.codecRuns.size() + k is check k. @c checkRuns holds the run
+     * info of each check, whose input spans point into @c checkInputs.
+     */
+    std::vector<PlannedCheck> checks;
+    std::vector<CodecRunInfo> checkRuns;
+    std::vector<InputStreamInfo> checkInputs;
+
+    PlannedDecode()                                    = default;
+    PlannedDecode(const PlannedDecode&)                = delete;
+    PlannedDecode& operator=(const PlannedDecode&)     = delete;
+    PlannedDecode(PlannedDecode&&) noexcept            = default;
+    PlannedDecode& operator=(PlannedDecode&&) noexcept = default;
+    ~PlannedDecode()                                   = default;
 
     /// Total decompressed bytes across all final outputs.
     size_t decompressedSize() const
@@ -74,6 +89,14 @@ struct PlannedDecode {
     }
 };
 
+/** The checksums of one chunk that its decode checks, as core checks them. */
+struct ChunkChecksums {
+    /// Check the chunk's bytes before its last 4 bytes, which hold the
+    /// compressed checksum.
+    bool compressed  = false;
+    size_t chunkSize = 0;
+};
+
 /**
  * Plans, schedules, and lays out stream storage for @p chunks on @p device.
  *
@@ -83,13 +106,25 @@ struct PlannedDecode {
  *
  * @param device Target device; must outlive the returned @c PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
+ * @param checksums Empty, or the checksums of each chunk. The compressed
+ * checks run in wave 0, which launches them before its codec batches. The
+ * batches of a wave can run at the same time, so a codec kernel usually, but
+ * not always, reports bad data in a chunk after the chunk's compressed check.
+ * @param failedChunk Optional output set to the failing chunk index in
+ * @p chunks when planning fails on a specific chunk, or @c chunks.size()
+ * otherwise.
  * @returns The planned decode, @c temporaryLibraryLimitation if no kernel
- * accepts a run, @c allocation on host OOM, or the first planning, scheduling,
- * binding, storage, or layout error.
+ * accepts a run or the device has no kernel for a checksum, @c
+ * srcSize_tooSmall for a chunk shorter than its checksums, @c logicError if
+ * @p checksums is not empty and does not have one entry for each chunk, @c
+ * allocation on host OOM, or the first planning, scheduling, binding,
+ * storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,
-        poly::span<const PreparedGpuChunkView> chunks);
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums = {},
+        size_t* failedChunk                        = nullptr);
 
 /// Identifies one shard within a list of planned decodes.
 struct ShardRef {
@@ -155,7 +190,9 @@ struct MergedBatches {
  * Merges shards from @p decodes into shared batches, one per (wave, kernel).
  *
  * Wave @c w combines entry @c w of each decode's @c PlannedDecode::waves.
- * Within a wave, batches preserve the order in which kernels first appear.
+ * Within a wave, the batches of the shards that launch first
+ * (@c PlannedShard::launchFirst) come before the other batches. Otherwise,
+ * batches preserve the order in which kernels first appear.
  * For each batch, calls @c DecodeKernel::choose on its shards' measures.
  *
  * Allocates no device memory, so unsupported or invalid decodes fail before
