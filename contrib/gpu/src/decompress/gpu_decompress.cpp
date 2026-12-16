@@ -85,14 +85,17 @@ FailureOutputs failureOutputsOf(const ZL_GPU_DecodeStatus& status)
  * of this list to the other rejections of core's parsers that no decoder
  * setting can change (see coreFrameHeaderError() and coreChunkHeaderError()).
  * So the code alone gives the kind of a frame. A checksum that the decode
- * verifies and finds wrong gives @c compressedChecksumWrong: the CPU decoder
- * with the same checksum setting rejects the frame with the same code.
+ * verifies and finds wrong gives @c compressedChecksumWrong or
+ * @c contentChecksumWrong. For a frame whose bytes changed, the CPU decoder
+ * with the same checksum settings rejects the frame too (see
+ * ZL_GPU_DCtx_decompress for the limit of @c contentChecksumWrong).
  */
 constexpr uint32_t kBrokenFrameCodes[] = {
     ZL_ErrorCode_srcSize_tooSmall,         ZL_ErrorCode_srcSize_tooLarge,
     ZL_ErrorCode_header_unknown,           ZL_ErrorCode_corruption,
     ZL_ErrorCode_nodeRegen_countIncorrect, ZL_ErrorCode_internalBuffer_tooSmall,
     ZL_ErrorCode_dstCapacity_tooSmall,     ZL_ErrorCode_compressedChecksumWrong,
+    ZL_ErrorCode_contentChecksumWrong,
 };
 
 /**
@@ -697,7 +700,9 @@ ZL_Report prepareTask(
         const ParsedFrame& frame = frames.frames.at(task.firstFrame + i);
         ZL_ERR_IF(
                 frame.hasCompressedChecksum
-                        != (FrameInfo_hasCompressedChecksum(info) != 0),
+                                != (FrameInfo_hasCompressedChecksum(info) != 0)
+                        || frame.hasContentChecksum
+                                != (FrameInfo_hasContentChecksum(info) != 0),
                 parameter_invalid,
                 "The checksum flags of a frame differ from its header");
     }
@@ -1062,7 +1067,9 @@ ZL_Report planTask(
         chunkChecksums.push_back(
                 { .compressed =
                           checksums.compressed && frame.hasCompressedChecksum,
-                  .chunkSize = chunk.chunk.chunkSize });
+                  .content      = checksums.content && frame.hasContentChecksum,
+                  .chunkSize    = chunk.chunk.chunkSize,
+                  .afterContent = frame.hasCompressedChecksum ? 4u : 0u });
     }
     size_t failedChunk = views.size();
     Result<PlannedDecode> planned =
@@ -1908,7 +1915,9 @@ ZL_Report parseFrame(
                .src_d           = src_d,
                .ranges_h        = { { .offset = 0, .bytes_h = src_h } },
                .hasCompressedChecksum =
-                       FrameInfo_hasCompressedChecksum(frameInfo.get()) != 0 };
+                       FrameInfo_hasCompressedChecksum(frameInfo.get()) != 0,
+               .hasContentChecksum =
+                       FrameInfo_hasContentChecksum(frameInfo.get()) != 0 };
     chunks = std::move(parsed).value();
     return ZL_returnValue(src_h.size());
 }

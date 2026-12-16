@@ -306,15 +306,23 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * Each frame has one of four outcomes:
  * - Planned: the call enqueues the decode of frame i. A kernel that finds bad
  *   data in the frame reports it in the failure word and in the frame's entry
- *   of `frameStatuses_d`. If the frame stores compressed checksums, the call
- *   also checks the checksum of each chunk on the bytes that the decode
- *   reads, as core's CPU decoder does by default, and a mismatch reports
- *   `compressedChecksumWrong` in the same way. Core checks the checksum of a
- *   chunk before it decodes the chunk. The GPU checks launch before the
- *   kernels that read the same bytes, but can run at the same time, so a
- *   chunk with a wrong checksum usually, but not always, reports
+ *   of `frameStatuses_d`. If the frame stores checksums, the call also checks
+ *   them on the device, as core's CPU decoder does by default: the checksum
+ *   of each chunk's compressed bytes, on the bytes that the decode reads, and
+ *   the checksum of each chunk's decoded output, after the decode writes it.
+ *   A mismatch reports `compressedChecksumWrong` or `contentChecksumWrong` in
+ *   the same way, and the frame is broken. Core checks the compressed
+ *   checksum of a chunk before it decodes the chunk, and the content checksum
+ *   after it. The GPU checks the content checksum after the kernels that
+ *   write the output, so a kernel report or a wrong compressed checksum of
+ *   the chunk comes first. The compressed checks launch before the kernels
+ *   that read the same bytes, but can run at the same time, so a chunk with a
+ *   wrong compressed checksum usually, but not always, reports
  *   `compressedChecksumWrong` and not the code of a kernel. Both codes mark
- *   the frame broken. A planned frame is not a decoded frame.
+ *   the frame broken. A content mismatch with an intact compressed checksum
+ *   can come from a GPU decode bug: a caller that wants to recover such a
+ *   frame can decode it again on the CPU. A planned frame is not a decoded
+ *   frame.
  * - Needs the CPU: the GPU path cannot decode frame i, but the CPU can.
  *   Reasons include a frame format version below 21
  *   (`formatVersion_unsupported`), a codec without a GPU kernel, a custom
@@ -410,12 +418,11 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * Use an output only after the work on @p stream completes without a runtime
  * error. Then the output of a planned frame is usable if its entry of
  * `frameStatuses_d` is 0. A word of 0 does not prove that the
- * frames are intact: the decoder does not verify content checksums, a frame
- * can store no checksum, and the kernels find only some corruption. If the
- * caller knows the decompressed size of a planned frame, it must compare @p
- * dstSizes[i] with that size, and decode the frame on the CPU if the sizes
- * differ. A corrupt header can declare a smaller size, which passes the
- * capacity check.
+ * frames are intact: a frame can store no checksum, and the kernels find only
+ * some corruption. If the caller knows the decompressed size of a planned
+ * frame, it must compare @p dstSizes[i] with that size, and decode the frame
+ * on the CPU if the sizes differ. A corrupt header can declare a smaller size,
+ * which passes the capacity check.
  *
  * @param dstSizes Receives the decompressed size of each frame, or NULL. The
  * size of a rejected frame is 0. A size of 0 does not identify a rejected

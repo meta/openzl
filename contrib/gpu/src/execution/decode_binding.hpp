@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/allocation/arena_addresses.hpp"
@@ -89,12 +90,15 @@ Result<std::vector<PlannedShard>> planDecodeShards(
 
 /**
  * One checksum check that the engine runs as a run of a utility kernel (see
- * @c ChecksumDescriptor): it reads bytes of a chunk and the checksum that the
- * chunk stores, and writes nothing.
+ * @c ChecksumDescriptor): it reads bytes of a chunk or a final output and the
+ * checksum that the chunk stores, and writes nothing.
  */
 struct PlannedCheck {
-    /// The chunk, in plan order, whose bytes the check reads from its start.
+    /// The chunk, in plan order, that stores the checksum.
     size_t chunk = 0;
+    /// The final output that a content check reads; none for a compressed
+    /// check, which reads the chunk from its start.
+    std::optional<PlannedStreamIndex> output;
     /// Offset of the stored checksum from the start of the chunk.
     size_t expectedOffset = 0;
 };
