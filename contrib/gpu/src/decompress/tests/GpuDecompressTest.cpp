@@ -2854,13 +2854,19 @@ ZL_Report launchAndReportFrames2And4(
 
 /**
  * The status that @p frame gets from a call with @p device, which decodes
- * into a buffer of @p capacity bytes, and the call's failure word.
+ * into a buffer of @p capacity bytes, and the call's failure word. The call
+ * checks compressed checksums as @p compressedCheck selects.
  */
-std::pair<uint32_t, uint64_t>
-statusOfCall(gpu::Device& device, const std::string& frame, size_t capacity)
+std::pair<uint32_t, uint64_t> statusOfCall(
+        gpu::Device& device,
+        const std::string& frame,
+        size_t capacity,
+        ZL_TernaryParam compressedCheck = ZL_TernaryParam_auto)
 {
     gpu::DCtx dctx;
     dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.setParameter(
+            DParam::CheckCompressedChecksum, compressedCheck)));
     const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
     std::string output(capacity, 'z');
     const poly::span<std::byte> dst_d{
@@ -2902,53 +2908,53 @@ TEST(GPUDecompressTest, PlanningReportsAWrongCompressedChecksumAsCoreDoes)
     // A frame whose bytes changed can fail in the GPU planners, which repeat
     // checks of core's decoders. Core checks the compressed checksum before
     // its decoders run, so it reports compressedChecksumWrong for such a
-    // frame. Each fixture changes one byte of a frame with checksums. The
-    // CPU decoder checks the checksums, as the GPU call does by default. This
-    // fails if parsing or planning reports the code of a parser or a planner
-    // where core reports a wrong checksum, if it reports a wrong checksum
-    // where core does not, if the failure word does not name the frame's
-    // code, or if no fixture reaches the parser or no fixture reaches a
-    // planner with a wrong checksum.
+    // frame. Each fixture changes one byte of a frame with checksums, and
+    // the CPU decoder and the GPU call check compressed checksums or do not.
+    // This fails if parsing or planning reports the code of a parser or a
+    // planner where core reports a wrong checksum, if it reports a wrong
+    // checksum where core does not, also with the check off, if the failure
+    // word does not name the frame's code, or if no fixture reaches the
+    // parser or no fixture reaches a planner with a wrong checksum.
     const std::string frame = makeBf16DeconstructFrame(patternOf(200, 5));
     CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
     const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
         ZL_DCtx_create(), ZL_DCtx_free
     };
     ASSERT_NE(cpu, nullptr);
+    ASSERT_FALSE(ZL_isError(
+            ZL_DCtx_setParameter(cpu.get(), ZL_DParam_stickyParameters, 1)));
     size_t parsingWithWrongChecksum  = 0;
     size_t planningWithWrongChecksum = 0;
 
-    for (size_t at = 0; at < frame.size(); ++at) {
-        for (const unsigned char mask : { 0x01, 0x80 }) {
-            std::string changed = frame;
-            changed[at]         = static_cast<char>(changed[at] ^ mask);
-            std::string cpuOutput(200, '\0');
-            const ZL_Report cpuResult = ZL_DCtx_decompress(
-                    cpu.get(),
-                    cpuOutput.data(),
-                    cpuOutput.size(),
-                    changed.data(),
-                    changed.size());
-            const ZL_ErrorCode cpuCode = ZL_isError(cpuResult)
-                    ? ZL_errorCode(cpuResult)
-                    : ZL_ErrorCode_no_error;
+    for (const ZL_TernaryParam check :
+         { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+        ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+                cpu.get(), ZL_DParam_checkCompressedChecksum, check)));
+        for (size_t at = 0; at < frame.size(); ++at) {
+            for (const unsigned char mask : { 0x01, 0x80 }) {
+                std::string changed = frame;
+                changed[at]         = static_cast<char>(changed[at] ^ mask);
+                const ZL_ErrorCode cpuCode = cpuCodeOf(cpu.get(), changed, 200);
 
-            const auto [status, failure] = statusOfCall(device, changed, 200);
+                const auto [status, failure] =
+                        statusOfCall(device, changed, 200, check);
 
-            if (status == 0 || !gpu::isBrokenFrameCode(status)) {
-                continue;
-            }
-            EXPECT_EQ(
-                    status == ZL_ErrorCode_compressedChecksumWrong,
-                    cpuCode == ZL_ErrorCode_compressedChecksumWrong)
-                    << "byte " << at << " mask " << int{ mask } << ": GPU "
-                    << ZL_ErrorCode_toString(static_cast<ZL_ErrorCode>(status))
-                    << ", CPU " << ZL_ErrorCode_toString(cpuCode);
-            EXPECT_EQ(failure, uint64_t{ status } << 32)
-                    << "byte " << at << " mask " << int{ mask };
-            if (status == ZL_ErrorCode_compressedChecksumWrong) {
-                ++(parsingRejects(changed) ? parsingWithWrongChecksum
-                                           : planningWithWrongChecksum);
+                if (status == 0 || !gpu::isBrokenFrameCode(status)) {
+                    continue;
+                }
+                EXPECT_EQ(
+                        status == ZL_ErrorCode_compressedChecksumWrong,
+                        cpuCode == ZL_ErrorCode_compressedChecksumWrong)
+                        << "byte " << at << " mask " << int{ mask } << ": GPU "
+                        << ZL_ErrorCode_toString(
+                                   static_cast<ZL_ErrorCode>(status))
+                        << ", CPU " << ZL_ErrorCode_toString(cpuCode);
+                EXPECT_EQ(failure, uint64_t{ status } << 32)
+                        << "byte " << at << " mask " << int{ mask };
+                if (status == ZL_ErrorCode_compressedChecksumWrong) {
+                    ++(parsingRejects(changed) ? parsingWithWrongChecksum
+                                               : planningWithWrongChecksum);
+                }
             }
         }
     }

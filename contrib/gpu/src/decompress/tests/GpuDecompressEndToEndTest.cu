@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -905,6 +906,361 @@ TEST(GpuDecompressEndToEndTest, ReportsEachChecksumThatAChangedChunkFails)
         EXPECT_EQ(deviceBytes(dsts_d[4], values.size()), changedValues);
         EXPECT_EQ(deviceBytes(dsts_d[5], values.size()), bf16Bytes);
     }
+}
+
+TEST(GpuDecompressEndToEndTest, FollowsTheChecksumParametersOfItsContext)
+{
+    // One changed byte fails both checksums of the frame. Each call gets the
+    // result of a CPU decoder with the same parameters, and, as in core, a
+    // call that succeeds resets the parameters unless they are sticky.
+    std::string values(70000, '\0');
+    std::mt19937 rng{ 9 };
+    for (char& c : values) {
+        c = static_cast<char>(rng());
+    }
+    std::string frame      = storedFrameOf(values);
+    const size_t inPayload = frame.find(values.substr(30000, 64));
+    ASSERT_NE(inPayload, std::string::npos);
+    frame[inPayload] ^= 1;
+    struct Step {
+        /// The parameters that the step sets on the GPU context.
+        std::vector<std::pair<ZL_DParam, int>> set;
+        /// The checksum parameters in effect for the step's call.
+        int compressed;
+        int content;
+    };
+    const std::vector<Step> steps{
+        { { { ZL_DParam_checkCompressedChecksum, ZL_TernaryParam_disable },
+            { ZL_DParam_checkContentChecksum, ZL_TernaryParam_disable } },
+          ZL_TernaryParam_disable,
+          ZL_TernaryParam_disable },
+        { {}, 0, 0 },
+        { { { ZL_DParam_stickyParameters, 1 },
+            { ZL_DParam_checkCompressedChecksum, ZL_TernaryParam_disable } },
+          ZL_TernaryParam_disable,
+          0 },
+        { {}, ZL_TernaryParam_disable, 0 },
+    };
+    const CudaStream stream;
+    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
+        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
+    };
+    ASSERT_NE(device, nullptr);
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+
+    for (size_t i = 0; i < steps.size(); ++i) {
+        for (const auto& [param, value] : steps[i].set) {
+            ASSERT_FALSE(ZL_isError(
+                    ZL_GPU_DCtx_setParameter(dctx.get(), param, value)));
+        }
+        const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
+            ZL_DCtx_create(), &ZL_DCtx_free
+        };
+        ASSERT_NE(cpu, nullptr);
+        ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+                cpu.get(),
+                ZL_DParam_checkCompressedChecksum,
+                steps[i].compressed)));
+        ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+                cpu.get(), ZL_DParam_checkContentChecksum, steps[i].content)));
+        std::string cpuOutput(values.size(), '\0');
+        const ZL_Report cpuResult = ZL_DCtx_decompress(
+                cpu.get(),
+                cpuOutput.data(),
+                cpuOutput.size(),
+                frame.data(),
+                frame.size());
+        ZL_ErrorCode code = ZL_ErrorCode_no_error;
+
+        const std::string decoded = testkit::decompressOnGpuWithDCtx(
+                dctx.get(), stream.get(), frame, values.size(), code);
+
+        EXPECT_EQ(code, ZL_errorCode(cpuResult)) << "step " << i;
+        if (!ZL_isError(cpuResult)) {
+            EXPECT_EQ(decoded, cpuOutput) << "step " << i;
+        }
+    }
+    EXPECT_EQ(
+            ZL_GPU_DCtx_getParameter(
+                    dctx.get(), ZL_DParam_checkCompressedChecksum),
+            ZL_TernaryParam_disable);
+}
+
+TEST(GpuDecompressEndToEndTest,
+     MatchesCpuAcrossAllChecksumFlagsAndParameterCombinations)
+{
+    // Protects full CPU parity across all 16 combinations of frame checksum
+    // flags and context checksum parameters on empty (0-byte) frames and
+    // multi-chunk frames with a 0-byte chunk next to a tiled (>64 KiB) chunk.
+    // Fails if a 0-byte output dereferences null, if a checksum offset shifts
+    // when one flag is off, or if any GPU status or decoded byte disagrees with
+    // core's CPU decoder.
+    const CudaStream stream;
+    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
+        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
+    };
+    ASSERT_NE(device, nullptr);
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> gpuDctx{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    ASSERT_NE(gpuDctx, nullptr);
+    ZL_GPU_DCtx_refDevice(gpuDctx.get(), device.get());
+
+    const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpuDctx{
+        ZL_DCtx_create(), &ZL_DCtx_free
+    };
+    ASSERT_NE(cpuDctx, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+            cpuDctx.get(), ZL_DParam_stickyParameters, 1)));
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_setParameter(
+            gpuDctx.get(), ZL_DParam_stickyParameters, 1)));
+
+    const auto compareWithCpu = [&](const std::string& frame,
+                                    size_t dstCap,
+                                    ZL_TernaryParam checkComp,
+                                    ZL_TernaryParam checkCont,
+                                    const std::string& label) {
+        ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+                cpuDctx.get(), ZL_DParam_checkCompressedChecksum, checkComp)));
+        ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+                cpuDctx.get(), ZL_DParam_checkContentChecksum, checkCont)));
+        ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_setParameter(
+                gpuDctx.get(), ZL_DParam_checkCompressedChecksum, checkComp)));
+        ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_setParameter(
+                gpuDctx.get(), ZL_DParam_checkContentChecksum, checkCont)));
+
+        std::string cpuOut(dstCap, '\x5A');
+        const ZL_Report cpuRes = ZL_DCtx_decompress(
+                cpuDctx.get(),
+                dstCap == 0 ? nullptr : cpuOut.data(),
+                dstCap,
+                frame.data(),
+                frame.size());
+        const ZL_ErrorCode cpuCode = ZL_isError(cpuRes) ? ZL_errorCode(cpuRes)
+                                                        : ZL_ErrorCode_no_error;
+
+        DevicePtr<std::byte> dst_d = dstCap == 0
+                ? DevicePtr<std::byte>{}
+                : deviceAlloc<std::byte>(dstCap);
+        void* dstPtr               = dstCap == 0 ? nullptr : dst_d.get();
+        const size_t cap           = dstCap;
+        size_t outSize             = 999999;
+        const ZL_GPU_Frame src{ .src_d   = nullptr,
+                                .src_h   = frame.data(),
+                                .srcSize = frame.size() };
+        const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+        const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+        ZL_CUDA_CHECK(cudaMemsetAsync(
+                failure_d.get(), 0, sizeof(uint64_t), stream.get()));
+        uint32_t cpuFallback = 0;
+        ZL_GPU_DecodeStatus st{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get(),
+                                .cpuFallback_h   = &cpuFallback };
+        const ZL_Report gpuRes = ZL_GPU_DCtx_decompress(
+                gpuDctx.get(),
+                &dstPtr,
+                &cap,
+                &outSize,
+                &src,
+                1,
+                &st,
+                stream.get());
+        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        ASSERT_FALSE(ZL_isError(gpuRes)) << label;
+        uint32_t gpuStatus = 0;
+        ZL_CUDA_CHECK(cudaMemcpy(
+                &gpuStatus, statuses_d.get(), 4, cudaMemcpyDeviceToHost));
+        const uint64_t word = deviceValue(failure_d.get());
+        EXPECT_EQ(cpuFallback, 0u) << label;
+        EXPECT_EQ(gpuStatus, static_cast<uint32_t>(cpuCode)) << label;
+        if (cpuCode == ZL_ErrorCode_no_error) {
+            EXPECT_EQ(word, 0u) << label;
+            EXPECT_EQ(outSize, ZL_validResult(cpuRes)) << label;
+            if (outSize > 0) {
+                EXPECT_EQ(
+                        deviceBytes(dst_d.get(), outSize),
+                        cpuOut.substr(0, outSize))
+                        << label;
+            }
+        } else {
+            EXPECT_EQ(ZL_GPU_failureCode(word), cpuCode) << label;
+            EXPECT_EQ(ZL_GPU_failureFrameIndex(word), 0u) << label;
+        }
+    };
+
+    for (const ZL_TernaryParam fComp :
+         { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+        for (const ZL_TernaryParam fCont :
+             { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+            Compressor c;
+            c.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+            c.setParameter(CParam::CompressedChecksum, fComp);
+            c.setParameter(CParam::ContentChecksum, fCont);
+            const std::string emptyFrame = testkit::makeFrameWithGraph(
+                    c, graphs::Store{}(), Input::refSerial(nullptr, 0));
+            for (const ZL_TernaryParam dComp :
+                 { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+                for (const ZL_TernaryParam dCont :
+                     { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+                    compareWithCpu(emptyFrame, 0, dComp, dCont, "empty intact");
+                    if (fComp == ZL_TernaryParam_enable) {
+                        std::string badComp = emptyFrame;
+                        badComp[badComp.size() - 2] ^= 1;
+                        compareWithCpu(
+                                badComp, 0, dComp, dCont, "empty badComp");
+                    }
+                    if (fCont == ZL_TernaryParam_enable) {
+                        std::string badCont = emptyFrame;
+                        const size_t pos    = badCont.size() - 2
+                                - (fComp == ZL_TernaryParam_enable ? 4 : 0);
+                        badCont[pos] ^= 1;
+                        compareWithCpu(
+                                badCont, 0, dComp, dCont, "empty badCont");
+                    }
+                }
+            }
+        }
+    }
+
+    const std::string data = patternBytes(80000, 17);
+    for (const bool zeroFirst : { true, false }) {
+        for (const ZL_TernaryParam fComp :
+             { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+            for (const ZL_TernaryParam fCont :
+                 { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+                Compressor c;
+                c.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+                c.setParameter(CParam::CompressedChecksum, fComp);
+                c.setParameter(CParam::ContentChecksum, fCont);
+                const GraphID store     = graphs::Store{}();
+                const std::string frame = zeroFirst
+                        ? testkit::makeMultiChunkFrame(
+                                  c,
+                                  { testkit::ChunkSpec{ 0, store },
+                                    testkit::ChunkSpec{ 80000, store } },
+                                  Input::refSerial(data.data(), data.size()))
+                        : testkit::makeMultiChunkFrame(
+                                  c,
+                                  { testkit::ChunkSpec{ 80000, store },
+                                    testkit::ChunkSpec{ 0, store } },
+                                  Input::refSerial(data.data(), data.size()));
+                const size_t payloadPos = frame.find(data.substr(1000, 64));
+                ASSERT_NE(payloadPos, std::string::npos);
+                std::string badPayload = frame;
+                badPayload[payloadPos] ^= 0x40;
+                // Also corrupt the 0-byte chunk's trailing checksum byte when
+                // the 0-byte chunk is second (just before the frame end byte).
+                std::string badZeroChunk = frame;
+                const bool testZeroChunk = !zeroFirst
+                        && (fComp == ZL_TernaryParam_enable
+                            || fCont == ZL_TernaryParam_enable);
+                if (testZeroChunk) {
+                    badZeroChunk[badZeroChunk.size() - 2] ^= 0x01;
+                }
+                for (const ZL_TernaryParam dComp :
+                     { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+                    for (const ZL_TernaryParam dCont :
+                         { ZL_TernaryParam_enable, ZL_TernaryParam_disable }) {
+                        compareWithCpu(
+                                frame, 80000, dComp, dCont, "zeroChunk intact");
+                        compareWithCpu(
+                                badPayload,
+                                80000,
+                                dComp,
+                                dCont,
+                                "zeroChunk badPayload");
+                        if (testZeroChunk) {
+                            compareWithCpu(
+                                    badZeroChunk,
+                                    80000,
+                                    dComp,
+                                    dCont,
+                                    "zeroChunk badZeroChunk");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(GpuDecompressEndToEndTest,
+     ResetsNonStickyParametersOnPlanningFailureAndKeepsThemOnCallError)
+{
+    // Protects the non-sticky parameter reset contract on
+    // ZL_GPU_DCtx_decompress: a call error inside DCtx::decompress keeps
+    // parameters, while a call that returns success resets them even when every
+    // frame fails planning. Fails if a call error clears parameters or a
+    // planning-only failure leaks parameters into the next call.
+    const CudaStream stream;
+    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
+        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
+    };
+    ASSERT_NE(device, nullptr);
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_setParameter(
+            dctx.get(),
+            ZL_DParam_checkCompressedChecksum,
+            ZL_TernaryParam_disable)));
+
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            failure_d.get(), 0, sizeof(uint64_t), stream.get()));
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get() };
+
+    // Call error inside DCtx::decompress (nonempty destination capacity with a
+    // null destination pointer fails in checkOutputBuffers) must keep the
+    // non-sticky parameter.
+    const std::string validFrame = storedFrameOf(patternBytes(32, 3));
+    const ZL_GPU_Frame validSrc{ .src_d   = nullptr,
+                                 .src_h   = validFrame.data(),
+                                 .srcSize = validFrame.size() };
+    void* nullDst           = nullptr;
+    const size_t nonZeroCap = 32;
+    EXPECT_EQ(
+            ZL_errorCode(ZL_GPU_DCtx_decompress(
+                    dctx.get(),
+                    &nullDst,
+                    &nonZeroCap,
+                    nullptr,
+                    &validSrc,
+                    1,
+                    &status,
+                    stream.get())),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(
+            ZL_GPU_DCtx_getParameter(
+                    dctx.get(), ZL_DParam_checkCompressedChecksum),
+            ZL_TernaryParam_disable);
+
+    const std::string badFrame = "not a frame";
+    const ZL_GPU_Frame frame{ .src_d   = nullptr,
+                              .src_h   = badFrame.data(),
+                              .srcSize = badFrame.size() };
+    void* dst        = nullptr;
+    const size_t cap = 0;
+
+    // Planning rejection (numPlanned == 0, returns success) must reset it.
+    const ZL_Report res = ZL_GPU_DCtx_decompress(
+            dctx.get(), &dst, &cap, nullptr, &frame, 1, &status, stream.get());
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    ASSERT_FALSE(ZL_isError(res));
+    EXPECT_EQ(ZL_validResult(res), 0u);
+    EXPECT_EQ(
+            ZL_GPU_DCtx_getParameter(
+                    dctx.get(), ZL_DParam_checkCompressedChecksum),
+            0);
 }
 
 TEST(GpuDecompressEndToEndTest, FramesRejectNoFramesAndNullArrays)
