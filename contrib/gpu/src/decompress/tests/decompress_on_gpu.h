@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,8 +18,9 @@ namespace openzl::gpu::testkit {
  * a device buffer of @p dstCapacity bytes, and returns the decoded bytes.
  * Sets @p code to the error code, and returns nothing on an error.
  *
- * Each function in this file passes a failure word that holds 0, a device
- * frame status array, and a host CPU fallback array (`cpuFallback_h`), and
+ * Each function above BatchReport passes a failure word that holds 0, a
+ * device frame status array, and a host CPU fallback array (`cpuFallback_h`),
+ * and
  * reads the word and the host array after the decode, as a caller does. If
  * a frame needs the CPU, the decode fails with that frame's code. Else, if the
  * word is set by a broken frame or a kernel report, the decode fails with the
@@ -62,5 +64,40 @@ std::vector<std::string> decompressHostFramesOnGpu(
         const std::vector<std::string_view>& frames,
         const std::vector<size_t>& dstCapacities,
         ZL_ErrorCode& code);
+
+/// What one decompression call reports, read after the stream completes.
+struct BatchReport {
+    ZL_Report result;
+    /// The failure word after the call.
+    uint64_t failure = 0;
+    /// The frame status array after the call.
+    std::vector<uint32_t> frameStatuses;
+    /// The host CPU fallback array after the call (pre-filled with ~0u).
+    std::vector<uint32_t> cpuFallback;
+    /// The whole buffer of each frame.
+    std::vector<std::string> buffers;
+};
+
+/**
+ * Decodes @p frames from host memory with one ZL_CUDA_decompress call, frame
+ * i into a device buffer of @p dstCapacities[i] bytes that holds 0 before the
+ * call. It passes a pre-filled host CPU fallback array, and returns the
+ * result, the word, the statuses, the CPU fallback array, and the buffers as
+ * the call left them.
+ */
+BatchReport decompressHostFrames(
+        const std::vector<std::string>& frames,
+        const std::vector<size_t>& dstCapacities);
+
+/// Whether core's CPU decoder rejects @p frame.
+bool coreRejects(const std::string& frame);
+
+/**
+ * @p frame with one byte set to 0: the byte nearest to the end, before the
+ * last byte, whose change makes core's CPU decoder reject the frame. With
+ * checksums, core rejects every change, so @p frame must have none for the
+ * change to reach a codec. Returns @p frame unchanged if no byte qualifies.
+ */
+std::string corruptFrame(const std::string& frame);
 
 } // namespace openzl::gpu::testkit

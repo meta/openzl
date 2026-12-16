@@ -77,6 +77,19 @@ cpp_library(
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# A gtest check of how a codec reports corrupt frames.
+cpp_library(
+    # @autodeps-skip
+    name = "corrupt_frames",
+    headers = relative_headers(["tests/corrupt_frames.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../common:failure_word",
+        "fbsource//third-party/googletest:gtest",
+        ":decompress_on_gpu",
+    ],
+)
+
 cpp_unittest(
     # @autodeps-skip
     name = "gpu_decompress_test",
@@ -180,8 +193,11 @@ cpp_unittest(
     deps = [
         "../../testkit:testkit",
         "../codecs/float_deconstruct:bf16_test_frames",
+        "../codecs/zstd:zstd_test_frames",
+        "../common:cuda_error",
         "../common:cuda_raii",
         "fbsource//third-party/googletest:gtest",
+        ":corrupt_frames",
         ":decompress_cuda",
         ":decompress_on_gpu",
     ],
