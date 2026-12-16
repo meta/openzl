@@ -2077,10 +2077,22 @@ ZL_Report DCtx::decompress(
             "One output size per frame");
     std::optional<Stream> gpuStream;
     ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    GDParams applied{};
+    GDParams_copy(&applied, &params_);
+    GDParams_applyDefaults(&applied, &GDParams_default);
+    ZL_ERR_IF_ERR(GDParams_finalize(&applied));
+    const ChecksumChecks checks{
+        .compressed = GDParams_getParameter(
+                              &applied, ZL_DParam_checkCompressedChecksum)
+                == ZL_TernaryParam_enable,
+        .content =
+                GDParams_getParameter(&applied, ZL_DParam_checkContentChecksum)
+                == ZL_TernaryParam_enable,
+    };
     ParsedFrames parsed;
-    ZL_ERR_IF_ERR(
-            parseFrames(*gpuStream, frames, parsed, dctxPool_, executor_));
-    return decompressChunks(
+    ZL_ERR_IF_ERR(parseFrames(
+            *gpuStream, frames, parsed, dctxPool_, executor_, checks));
+    const ZL_Report result = decompressChunks(
             *gpuStream,
             dsts_d,
             dstSizes,
@@ -2088,7 +2100,55 @@ ZL_Report DCtx::decompress(
             parsed,
             dctxPool_,
             deviceMemory(),
-            executor_);
+            executor_,
+            checks);
+    if (!ZL_isError(result)
+        && GDParams_getParameter(&applied, ZL_DParam_stickyParameters) == 0) {
+        resetParameters();
+    }
+    return result;
+}
+
+namespace {
+
+std::optional<ZL_DParam> toCoreDParam(DParam param) noexcept
+{
+    switch (static_cast<int>(param)) {
+        case ZL_DParam_stickyParameters:
+            return ZL_DParam_stickyParameters;
+        case ZL_DParam_checkCompressedChecksum:
+            return ZL_DParam_checkCompressedChecksum;
+        case ZL_DParam_checkContentChecksum:
+            return ZL_DParam_checkContentChecksum;
+        case ZL_DParam_enableCodecFusion:
+            return ZL_DParam_enableCodecFusion;
+        default:
+            return std::nullopt;
+    }
+}
+
+} // namespace
+
+ZL_Report DCtx::setParameter(DParam param, int value)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    const std::optional<ZL_DParam> coreParam = toCoreDParam(param);
+    ZL_ERR_IF(!coreParam.has_value(), compressionParameter_invalid);
+    return GDParams_setParameter(&params_, *coreParam, value);
+}
+
+int DCtx::getParameter(DParam param) const
+{
+    const std::optional<ZL_DParam> coreParam = toCoreDParam(param);
+    if (!coreParam.has_value()) {
+        return 0;
+    }
+    return GDParams_getParameter(&params_, *coreParam);
+}
+
+void DCtx::resetParameters() noexcept
+{
+    params_ = GDParams{};
 }
 
 namespace {
@@ -2241,6 +2301,31 @@ extern "C" void ZL_GPU_DCtx_refMemoryProvider(
 {
     dctx->dctx.refMemoryProvider(
             memory == nullptr ? nullptr : memory->provider.get());
+}
+
+extern "C" ZL_Report
+ZL_GPU_DCtx_setParameter(ZL_GPU_DCtx* dctx, ZL_DParam param, int value)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(dctx, parameter_invalid);
+    return dctx->dctx.setParameter(static_cast<openzl::DParam>(param), value);
+}
+
+extern "C" int ZL_GPU_DCtx_getParameter(
+        const ZL_GPU_DCtx* dctx,
+        ZL_DParam param)
+{
+    return dctx == nullptr
+            ? 0
+            : dctx->dctx.getParameter(static_cast<openzl::DParam>(param));
+}
+
+extern "C" ZL_Report ZL_GPU_DCtx_resetParameters(ZL_GPU_DCtx* dctx)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(dctx, parameter_invalid);
+    dctx->dctx.resetParameters();
+    return ZL_returnSuccess();
 }
 
 extern "C" ZL_Report ZL_GPU_DCtx_decompress(

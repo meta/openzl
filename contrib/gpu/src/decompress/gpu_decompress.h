@@ -7,6 +7,7 @@
 
 #include "contrib/gpu/src/common/gpu_executor.h"
 #include "openzl/zl_common_types.h" // ZL_OpaquePtr
+#include "openzl/zl_decompress.h"   // ZL_DParam
 #include "openzl/zl_errors.h"       // ZL_Report
 #include "openzl/zl_portability.h"  // ZL_NOEXCEPT_FUNC_PTR
 
@@ -179,6 +180,38 @@ void ZL_GPU_DCtx_refMemoryProvider(
         ZL_GPU_MemoryProvider* memory);
 
 /**
+ * @brief Sets a decompression parameter of the context, as
+ * `ZL_DCtx_setParameter` does for core's CPU decoder.
+ *
+ * The GPU decoder reads `ZL_DParam_checkCompressedChecksum` and
+ * `ZL_DParam_checkContentChecksum`. Each check runs if its parameter is
+ * `ZL_TernaryParam_enable` or 0, the default, so both run by default, as in
+ * core. A check also needs a frame that stores its checksum. As in core, the
+ * parameters return to their defaults after a call of
+ * `ZL_GPU_DCtx_decompress` that returns success, unless
+ * `ZL_DParam_stickyParameters` is 1. A frame that fails in planning or on the
+ * device does not keep the parameters; a call error does. The context stores
+ * `ZL_DParam_enableCodecFusion`, which has no effect on the GPU.
+ *
+ * @return Success, or an error for a parameter that core does not know.
+ */
+ZL_Report
+ZL_GPU_DCtx_setParameter(ZL_GPU_DCtx* dctx, ZL_DParam param, int value);
+
+/**
+ * @brief Reads a parameter of the context, as `ZL_DCtx_getParameter` does.
+ *
+ * @return The value set for @p param, or 0 if it is unset or unknown.
+ */
+int ZL_GPU_DCtx_getParameter(const ZL_GPU_DCtx* dctx, ZL_DParam param);
+
+/**
+ * @brief Returns every parameter of the context to its default, as
+ * `ZL_DCtx_resetParameters` does.
+ */
+ZL_Report ZL_GPU_DCtx_resetParameters(ZL_GPU_DCtx* dctx);
+
+/**
  * One compressed frame, in device memory, in host memory, or in both.
  *
  * At least one copy must be non-NULL, and two copies must hold the same bytes.
@@ -310,8 +343,10 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *   them on the device, as core's CPU decoder does by default: the checksum
  *   of each chunk's compressed bytes, on the bytes that the decode reads, and
  *   the checksum of each chunk's decoded output, after the decode writes it.
- *   A mismatch reports `compressedChecksumWrong` or `contentChecksumWrong` in
- *   the same way, and the frame is broken. Core checks the compressed
+ *   `ZL_DParam_checkCompressedChecksum` and `ZL_DParam_checkContentChecksum`
+ *   can turn each check off (see `ZL_GPU_DCtx_setParameter`). A mismatch
+ *   reports `compressedChecksumWrong` or `contentChecksumWrong` in the same
+ *   way, and the frame is broken. Core checks the compressed
  *   checksum of a chunk before it decodes the chunk, and the content checksum
  *   after it. The GPU checks the content checksum after the kernels that
  *   write the output, so a kernel report or a wrong compressed checksum of
@@ -418,11 +453,12 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * Use an output only after the work on @p stream completes without a runtime
  * error. Then the output of a planned frame is usable if its entry of
  * `frameStatuses_d` is 0. A word of 0 does not prove that the
- * frames are intact: a frame can store no checksum, and the kernels find only
- * some corruption. If the caller knows the decompressed size of a planned
- * frame, it must compare @p dstSizes[i] with that size, and decode the frame
- * on the CPU if the sizes differ. A corrupt header can declare a smaller size,
- * which passes the capacity check.
+ * frames are intact: a frame can store no checksum, the context's parameters
+ * can turn the checks off, and the kernels find only some corruption. If the
+ * caller knows the decompressed size of a planned frame, it must compare @p
+ * dstSizes[i] with that size, and decode the frame on the CPU if the sizes
+ * differ. A corrupt header can declare a smaller size, which passes the
+ * capacity check.
  *
  * @param dstSizes Receives the decompressed size of each frame, or NULL. The
  * size of a rejected frame is 0. A size of 0 does not identify a rejected
