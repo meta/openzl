@@ -3,6 +3,7 @@
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
+#include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
 #include "contrib/gpu/src/codecs/transpose/decode_transpose_cuda.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -27,6 +28,9 @@ DecodeKernelTable cudaKernelTable()
     setKernels(
             table[ZL_StandardTransformID_transpose_split],
             transposeSplitCudaKernels());
+    setKernels(
+            table[ZL_StandardTransformID_tokenize_numeric],
+            tokenizeNumericCudaKernels());
     return table;
 }
 

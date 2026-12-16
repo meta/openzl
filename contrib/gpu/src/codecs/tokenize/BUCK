@@ -1,0 +1,88 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+# The runtime-neutral parts of tokenize_numeric: element range, binding.
+cpp_library(
+    # @autodeps-skip
+    name = "tokenize_codec",
+    headers = relative_headers(["tokenize_codec.hpp"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../..:zstronglib",
+        "../../common:codec_decode_execution",
+    ],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_tokenize_output",
+    srcs = ["plan_tokenize_output.cpp"],
+    headers = relative_headers(["plan_tokenize_output.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":tokenize_codec",
+    ],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_tokenize_cuda",
+    srcs = ["decode_tokenize_cuda.cu"],
+    headers = relative_headers(["decode_tokenize_cuda.hpp"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../common:cuda_kernel",
+        "../../common:elementwise_kernel",
+        "../../common:width_access",
+        ":tokenize_codec",
+    ],
+    exported_deps = [
+        "../../../../../cpp:openzl_cpp",
+        "../../common:codec_decode_execution",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "tokenize_numeric_end_to_end_test",
+    srcs = ["tests/TokenizeNumericEndToEndTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "../../decompress:decompress_on_gpu",
+        "fbsource//third-party/googletest:gtest",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
