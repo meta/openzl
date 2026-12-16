@@ -308,7 +308,12 @@ class Binder {
         const auto* const chunk_d =
                 static_cast<const std::byte*>(chunks_d_[check.chunk]);
         const size_t firstInput = bound_.inputs.size();
-        bound_.inputs.push_back({ .data_d = chunk_d });
+        // A final output that the frame stores, or that views another stream,
+        // has its bytes here before its terminal copy.
+        bound_.inputs.push_back(
+                { .data_d = check.output.has_value()
+                          ? streamData_d_.at(*check.output)
+                          : chunk_d });
         bound_.inputs.push_back({ .data_d = chunk_d + check.expectedOffset });
         bound_.codecRuns.push_back(
                 {

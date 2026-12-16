@@ -762,58 +762,89 @@ TEST(GpuDecompressEndToEndTest, RejectsFramesAndDecodesTheOthers)
     }
 }
 
-TEST(GpuDecompressEndToEndTest, ReportsAChunkThatFailsItsCompressedChecksum)
+TEST(GpuDecompressEndToEndTest, ReportsEachChecksumThatAChangedChunkFails)
 {
-    // The check hashes the bytes that the decode reads: the caller's device
-    // copy, or the upload of a host copy. Only the frame with the changed
-    // chunk reports, with the code of the CPU decoder, and a frame that
-    // stores no checksum decodes the changed bytes, as the CPU decoder does.
+    // The frames of the cases have two chunks and one changed byte in the
+    // second chunk. Two unchanged frames surround them: a stored frame of one
+    // chunk first, and a bf16 frame of two chunks last. The
+    // compressed check hashes the bytes that the decode reads, the caller's
+    // device copy or the upload of a host copy, and the content check hashes
+    // the decoded output. Each frame gets the code of the CPU decoder, which
+    // also checks both checksums by default, the compressed one first, and a
+    // frame without checksums decodes the changed bytes, as on the CPU.
     std::string values(200000, '\0');
     std::mt19937 rng{ 5 };
     for (char& c : values) {
         c = static_cast<char>(rng());
     }
-    const Input input = Input::refSerial(values.data(), values.size());
-    Compressor compressor;
-    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
-    compressor.setParameter(CParam::ContentChecksum, ZL_TernaryParam_disable);
-    const GraphID store = graphs::Store{}();
-    std::string changed = testkit::makeMultiChunkFrame(
-            compressor,
-            { testkit::ChunkSpec{ 50000, store },
-              testkit::ChunkSpec{ 150000, store } },
-            input);
-    const size_t inSecondChunk = changed.find(values.substr(120000, 64));
-    ASSERT_NE(inSecondChunk, std::string::npos);
-    changed[inSecondChunk] ^= 1;
-    compressor.setParameter(
-            CParam::CompressedChecksum, ZL_TernaryParam_disable);
-    std::string unchecked =
-            testkit::makeFrameWithGraph(compressor, store, input);
-    const size_t inPayload = unchecked.find(values.substr(120000, 64));
-    ASSERT_NE(inPayload, std::string::npos);
-    unchecked[inPayload] ^= 1;
     std::string changedValues = values;
     changedValues[120000] ^= 1;
-    std::string cpuOutput(values.size(), '\0');
-    ASSERT_EQ(
-            ZL_errorCode(ZL_decompress(
-                    cpuOutput.data(),
-                    cpuOutput.size(),
-                    changed.data(),
-                    changed.size())),
-            ZL_ErrorCode_compressedChecksumWrong);
-    ASSERT_FALSE(ZL_isError(ZL_decompress(
-            cpuOutput.data(),
-            cpuOutput.size(),
-            unchecked.data(),
-            unchecked.size())));
-    ASSERT_EQ(cpuOutput, changedValues);
-    const std::string intact = storedFrameOf(values);
-    const std::vector<std::string> frames{ intact, changed, unchecked };
-    const std::vector<uint32_t> expected{ 0,
-                                          ZL_ErrorCode_compressedChecksumWrong,
-                                          0 };
+    const Input input = Input::refSerial(values.data(), values.size());
+    struct Case {
+        ZL_TernaryParam compressedChecksum;
+        ZL_TernaryParam contentChecksum;
+        uint32_t status;
+    };
+    const std::vector<Case> cases{
+        { ZL_TernaryParam_enable,
+          ZL_TernaryParam_enable,
+          ZL_ErrorCode_compressedChecksumWrong },
+        { ZL_TernaryParam_enable,
+          ZL_TernaryParam_disable,
+          ZL_ErrorCode_compressedChecksumWrong },
+        { ZL_TernaryParam_disable,
+          ZL_TernaryParam_enable,
+          ZL_ErrorCode_contentChecksumWrong },
+        { ZL_TernaryParam_disable, ZL_TernaryParam_disable, 0 },
+    };
+    std::vector<std::string> frames{ storedFrameOf(values) };
+    std::vector<uint32_t> expected{ 0 };
+    for (const Case& c : cases) {
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        compressor.setParameter(
+                CParam::CompressedChecksum, c.compressedChecksum);
+        compressor.setParameter(CParam::ContentChecksum, c.contentChecksum);
+        const GraphID store = graphs::Store{}();
+        std::string frame   = testkit::makeMultiChunkFrame(
+                compressor,
+                { testkit::ChunkSpec{ 50000, store },
+                    testkit::ChunkSpec{ 150000, store } },
+                input);
+        const size_t changed = frame.find(values.substr(120000, 64));
+        ASSERT_NE(changed, std::string::npos);
+        frame[changed] ^= 1;
+        std::string cpuOutput(values.size(), '\0');
+        ASSERT_EQ(
+                static_cast<uint32_t>(ZL_errorCode(ZL_decompress(
+                        cpuOutput.data(),
+                        cpuOutput.size(),
+                        frame.data(),
+                        frame.size()))),
+                c.status);
+        frames.push_back(frame);
+        expected.push_back(c.status);
+    }
+    // The output of this frame is a view of the bf16 decode's output, so its
+    // bytes come from a kernel and a conversion, not from a stored stream.
+    const std::vector<uint16_t> bf16 = test::makeBf16Values(100000, 13);
+    const std::string bf16Bytes      = bytesOf(bf16);
+    {
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        const GraphID graph = nodes::ConvertSerialToNumLE16{}(
+                compressor,
+                compressor.buildStaticGraph(
+                        nodes::BFloat16Deconstruct::node,
+                        { graphs::Store{}(), graphs::Store{}() }));
+        frames.push_back(
+                testkit::makeMultiChunkFrame(
+                        compressor,
+                        { testkit::ChunkSpec{ 50000, graph },
+                          testkit::ChunkSpec{ 150000, graph } },
+                        Input::refSerial(bf16Bytes.data(), bf16Bytes.size())));
+        expected.push_back(0);
+    }
 
     for (const bool hostCopies : { false, true }) {
         const CudaStream stream;
@@ -864,11 +895,15 @@ TEST(GpuDecompressEndToEndTest, ReportsAChunkThatFailsItsCompressedChecksum)
                 statuses.size() * sizeof(uint32_t),
                 cudaMemcpyDeviceToHost));
         EXPECT_EQ(statuses, expected) << "host copies " << hostCopies;
-        const uint64_t word = deviceValue(failure_d.get());
-        EXPECT_EQ(ZL_GPU_failureCode(word), expected[1]);
-        EXPECT_EQ(ZL_GPU_failureFrameIndex(word), 1u);
+        // The compressed checks run before the content checks.
+        const uint64_t word       = deviceValue(failure_d.get());
+        const uint32_t firstFrame = ZL_GPU_failureFrameIndex(word);
+        ASSERT_TRUE(firstFrame == 1 || firstFrame == 2) << firstFrame;
+        EXPECT_EQ(
+                ZL_GPU_failureCode(word), ZL_ErrorCode_compressedChecksumWrong);
         EXPECT_EQ(deviceBytes(dsts_d[0], values.size()), values);
-        EXPECT_EQ(deviceBytes(dsts_d[2], values.size()), changedValues);
+        EXPECT_EQ(deviceBytes(dsts_d[4], values.size()), changedValues);
+        EXPECT_EQ(deviceBytes(dsts_d[5], values.size()), bf16Bytes);
     }
 }
 
