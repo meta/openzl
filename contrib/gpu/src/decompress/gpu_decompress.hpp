@@ -65,6 +65,9 @@ struct ParsedFrame {
     /// Whether the frame header says that the last 4 bytes of each chunk hold
     /// the chunk's compressed checksum.
     bool hasCompressedChecksum = false;
+    /// Whether the frame header says that each chunk holds the checksum of
+    /// its decoded output, before the compressed checksum if there is one.
+    bool hasContentChecksum = false;
 };
 
 /**
@@ -268,13 +271,17 @@ PreparedGpuChunkView viewOf(PreparedGPUChunk& chunk);
 
 /**
  * The checksums that a decompression verifies on the device, as core's
- * @c ZL_DParam_checkCompressedChecksum selects them for its CPU decoder. A
- * frame that stores no such checksum gets no check.
+ * @c ZL_DParam_checkCompressedChecksum and @c ZL_DParam_checkContentChecksum
+ * select them for its CPU decoder. A frame that stores no such checksum gets
+ * no check.
  */
 struct ChecksumChecks {
     /// Verify the checksum of each chunk's compressed bytes, in the device
     /// copy of the frame that the decode reads.
     bool compressed = true;
+    /// Verify the checksum of each chunk's decoded output, after the decode
+    /// writes it.
+    bool content = true;
 };
 
 /**
@@ -359,8 +366,10 @@ ZL_Report parseFrames(
  * @param checksums The checksums that the decode verifies. A mismatch reports
  * its code for its frame, as a kernel reports bad data. The checks run as
  * batches of the decode: the compressed checks in its first wave, before the
- * codec batches of that wave. A frame that fails a check can still report
- * another code first, because the batches of one wave run at the same time.
+ * codec batches of that wave, and the content check of a chunk in the wave
+ * after the one that writes the chunk's output. A frame that fails a check
+ * can still report another code first, because the batches of one wave run at
+ * the same time. A frame that fails both checks reports the compressed one.
  * @returns The number of frames that planning accepted on success,
  * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
  * empty batch, mismatched spans, or invalid status buffers return

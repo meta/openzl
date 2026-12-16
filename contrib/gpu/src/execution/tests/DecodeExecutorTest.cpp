@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -281,6 +282,23 @@ ZL_Report launchChecksum(
             stream);
 }
 
+ZL_Report launchContentChecksum(
+        const BatchChoices& choices,
+        poly::span<const std::byte> descriptors_h,
+        void* scratch_d,
+        size_t scratchBytes,
+        FailureOutputs,
+        void* stream)
+{
+    return record(
+            "content_checksum",
+            choices,
+            descriptors_h,
+            scratch_d,
+            scratchBytes,
+            stream);
+}
+
 constexpr DecodeKernel kRecorded{
     .name     = "recorded",
     .accepts  = acceptsRecorded,
@@ -297,6 +315,15 @@ constexpr DecodeKernel kChecksum{
     .choose   = chooseRecorded,
     .describe = describeRecorded,
     .launch   = launchChecksum,
+};
+/// A content-checksum kernel that records its checks, each with codec 0.
+constexpr DecodeKernel kContentChecksum{
+    .name     = "content_checksum",
+    .accepts  = acceptsRecorded,
+    .measure  = measureRecorded,
+    .choose   = chooseRecorded,
+    .describe = describeRecorded,
+    .launch   = launchContentChecksum,
 };
 constexpr DecodeKernel kSmall{
     .name     = "small",
@@ -351,11 +378,12 @@ class RecordingDevice final : public Device {
 
     std::vector<std::string>& events;
 
-    /// @p decode, with @c kChecksum for compressed checksums.
+    /// @p decode, with @c kChecksum and @c kContentChecksum for checksums.
     static DeviceKernelTable kernelTable(DecodeKernelTable decode)
     {
         DeviceKernelTable kernels{ .decode = std::move(decode) };
         kernels[UtilityKernel::compressedChecksum] = kChecksum;
+        kernels[UtilityKernel::contentChecksum]    = kContentChecksum;
         return kernels;
     }
 
@@ -743,6 +771,78 @@ TEST(DecodeExecutorTest, LaunchesTheCompressedChecksFirstInWaveZero)
         "copy 0",
     };
     EXPECT_EQ(device.events, expected);
+}
+
+TEST(DecodeExecutorTest,
+     KeepsContentChecksOutOfWaveZeroWhenMergingStoredContentOnlyDecodes)
+{
+    // A stored frame with only a content checksum has no wave-0 shard, while
+    // another decode can have compressed checks in wave 0 and content checks in
+    // wave 1. Protects wave-index alignment in PlannedDecode::waves and empty
+    // wave skipping in mergeDecodeShards: fails if the content-only decode's
+    // wave-1 shard collapses into wave 0, racing with compressed checks and
+    // splitting content checks into two batches, or if merging two content-only
+    // decodes leaves an empty wave.
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string data(100, 'a');
+    const std::string frameBytes = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(data.data(), data.size()));
+    const StagedHostFrame frame{ frameBytes };
+    RecordingDevice device;
+    const std::vector<ChunkChecksums> contentOnly{
+        { .compressed   = false,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = 0 },
+    };
+    const std::vector<ChunkChecksums> both{
+        { .compressed   = true,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = 4 },
+    };
+    const DecodeWithBuffers d0{
+        frame, valueOf(planDecodeExecution(device, frame.views(), contentOnly))
+    };
+    const DecodeWithBuffers d1{
+        frame, valueOf(planDecodeExecution(device, frame.views(), both))
+    };
+
+    device.events.clear();
+    ASSERT_FALSE(
+            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d1 })));
+    const std::vector<std::string> expectedMixed{
+        "checksum" + tridsOf(0, 1),
+        "content_checksum" + tridsOf(0, 2),
+        "copy 2",
+    };
+    EXPECT_EQ(device.events, expectedMixed);
+
+    device.events.clear();
+    ASSERT_FALSE(
+            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d0 })));
+    const std::vector<std::string> expectedContentOnly{
+        "content_checksum" + tridsOf(0, 2),
+        "copy 2",
+    };
+    EXPECT_EQ(device.events, expectedContentOnly);
+
+    // Protects afterContent + 4 overflow handling in addCheckShards: fails if
+    // SIZE_MAX wraps past chunkSize and accepts the check.
+    const std::vector<ChunkChecksums> overflowAfterContent{
+        { .compressed   = false,
+          .content      = true,
+          .chunkSize    = 16,
+          .afterContent = std::numeric_limits<size_t>::max() },
+    };
+    EXPECT_EQ(
+            ZL_errorCode(planDecodeExecution(
+                                 device, frame.views(), overflowAfterContent)
+                                 .report()),
+            ZL_ErrorCode_srcSize_tooSmall);
 }
 
 TEST(DecodeExecutorTest, BindsTheDecodesOnTheExecutor)

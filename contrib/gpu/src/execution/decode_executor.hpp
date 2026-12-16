@@ -93,8 +93,13 @@ struct PlannedDecode {
 struct ChunkChecksums {
     /// Check the chunk's bytes before its last 4 bytes, which hold the
     /// compressed checksum.
-    bool compressed  = false;
+    bool compressed = false;
+    /// Check the chunk's output against the content checksum, which the chunk
+    /// stores before @c afterContent bytes at its end.
+    bool content     = false;
     size_t chunkSize = 0;
+    /// 4 if the chunk also stores a compressed checksum, else 0.
+    size_t afterContent = 0;
 };
 
 /**
@@ -110,15 +115,18 @@ struct ChunkChecksums {
  * checks run in wave 0, which launches them before its codec batches. The
  * batches of a wave can run at the same time, so a codec kernel usually, but
  * not always, reports bad data in a chunk after the chunk's compressed check.
+ * A content check runs in the wave after the run that makes its chunk's final
+ * output ready, and never in wave 0 of the decode, so that a frame that fails
+ * both checks reports the compressed checksum, as core does.
  * @param failedChunk Optional output set to the failing chunk index in
  * @p chunks when planning fails on a specific chunk, or @c chunks.size()
  * otherwise.
  * @returns The planned decode, @c temporaryLibraryLimitation if no kernel
- * accepts a run or the device has no kernel for a checksum, @c
- * srcSize_tooSmall for a chunk shorter than its checksums, @c logicError if
- * @p checksums is not empty and does not have one entry for each chunk, @c
- * allocation on host OOM, or the first planning, scheduling, binding,
- * storage, or layout error.
+ * accepts a run, the device has no kernel for a checksum, or a content check
+ * has a chunk with more than one output, @c srcSize_tooSmall for a chunk
+ * shorter than its checksums, @c logicError if @p checksums is not empty and
+ * does not have one entry for each chunk, @c allocation on host OOM, or the
+ * first planning, scheduling, binding, storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
         const Device& device,

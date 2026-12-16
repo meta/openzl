@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -22,12 +23,14 @@ namespace openzl::gpu {
 namespace {
 
 /**
- * Appends a check of @p size bytes of chunk @p chunk, with the checksum at
- * @p expectedOffset of the chunk, to @p decode, and returns its run index.
+ * Appends a check of @p size bytes of chunk @p chunk, or of its final output
+ * @p output, with the checksum at @p expectedOffset of the chunk, to
+ * @p decode, and returns its run index.
  */
 PlannedCodecRunIndex addCheck(
         poly::span<const PreparedGpuChunkView> chunks,
         size_t chunk,
+        std::optional<PlannedStreamIndex> output,
         size_t size,
         size_t expectedOffset,
         PlannedDecode& decode)
@@ -44,18 +47,74 @@ PlannedCodecRunIndex addCheck(
     run.frameIndex = static_cast<uint32_t>(chunks[chunk].frameIndex);
     decode.checkRuns.push_back(run);
     decode.checks.push_back(
-            { .chunk = chunk, .expectedOffset = expectedOffset });
+            { .chunk          = chunk,
+              .output         = output,
+              .expectedOffset = expectedOffset });
     return decode.plan.codecRuns.size() + decode.checks.size() - 1;
 }
 
 /**
- * Adds a check of each compressed checksum of @p checksums to @p decode, in one
- * shard of the device's utility kernel that wave 0 launches before its other
- * batches (@c PlannedShard::launchFirst). Core checks a chunk's compressed
- * checksum before it decodes the chunk. The batches of one wave can run on
- * parallel branches, so a codec kernel of wave 0 can still report bad data in
- * the same bytes first. A corrupt chunk therefore usually, but not always,
- * reports `compressedChecksumWrong`. Both codes mark the frame broken.
+ * The number of waves of @p decode after which the bytes of each stream of
+ * its plan are ready: 0 for bytes that the frame stores. A view is ready with
+ * the stream that it views. A run that no kernel executes, such as a run that
+ * only makes views, is done when its inputs are ready.
+ */
+std::vector<size_t> readyAfterOf(const PlannedDecode& decode)
+{
+    const DecodePlan& plan  = decode.plan;
+    constexpr size_t kNoRun = ~size_t{ 0 };
+    std::vector<size_t> waveOfRun(plan.codecRuns.size(), kNoRun);
+    for (const PlannedShard& shard : decode.shards) {
+        for (const PlannedCodecRunIndex r : shard.codecRuns) {
+            waveOfRun.at(r) = shard.wave;
+        }
+    }
+    std::vector<size_t> writer(plan.streams.size(), kNoRun);
+    for (size_t r = 0; r < plan.codecRuns.size(); ++r) {
+        for (const PlannedStreamIndex s : plan.outputsOf(plan.codecRuns[r])) {
+            writer.at(s) = r;
+        }
+    }
+    // A run's inputs and a view's backing stream have lower indexes than its
+    // outputs, so one pass in stream order sees each stream after the
+    // streams that it depends on.
+    std::vector<size_t> ready(plan.streams.size(), 0);
+    for (PlannedStreamIndex s = 0; s < plan.streams.size(); ++s) {
+        const PlannedStream& stream = plan.streams[s];
+        if (stream.storageClass == StorageClass::StreamRef) {
+            ZL_ASSERT(stream.aliasStream.has_value());
+            ZL_ASSERT_LT(*stream.aliasStream, s);
+            ready[s] = ready[*stream.aliasStream];
+            continue;
+        }
+        const size_t r = writer[s];
+        if (stream.storageClass == StorageClass::Stored || r == kNoRun) {
+            continue;
+        }
+        if (waveOfRun[r] != kNoRun) {
+            ready[s] = waveOfRun[r] + 1;
+            continue;
+        }
+        for (const PlannedStreamIndex in :
+             plan.inputsOf(plan.codecRuns.at(r))) {
+            ZL_ASSERT_LT(in, s);
+            ready[s] = std::max(ready[s], ready[in]);
+        }
+    }
+    return ready;
+}
+
+/**
+ * Adds one check for each checksum of @p checksums to @p decode, in shards of
+ * the device's utility kernels, as @c planDecodeExecution describes. In each
+ * wave, the check shards come first, and wave 0 launches its compressed
+ * checks before its other batches (@c PlannedShard::launchFirst). Core checks
+ * a chunk's compressed checksum before it decodes the chunk. The batches of
+ * one wave can run on parallel branches, so a codec kernel of wave 0 can still
+ * report bad data in the same bytes first: a corrupt chunk usually, but not
+ * always, reports `compressedChecksumWrong`. Both codes mark the frame broken.
+ * A content check runs in a wave after the runs that write its output, so a
+ * codec report or a compressed check of the chunk reports before it.
  */
 ZL_Report addCheckShards(
         const Device& device,
@@ -65,49 +124,146 @@ ZL_Report addCheckShards(
         size_t* failedChunk)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    const DecodePlan& plan = decode.plan;
     ZL_ERR_IF_NE(
             checksums.size(),
-            decode.plan.chunks.size(),
+            plan.chunks.size(),
             logicError,
             "A decode needs the checksums of each planned chunk");
-    ZL_ERR_IF_NE(chunks.size(), decode.plan.chunks.size(), logicError);
+    ZL_ERR_IF_NE(chunks.size(), plan.chunks.size(), logicError);
     size_t numChecks = 0;
+    bool hasContent  = false;
     for (const ChunkChecksums& chunk : checksums) {
-        numChecks += size_t{ chunk.compressed };
+        numChecks += size_t{ chunk.compressed } + size_t{ chunk.content };
+        hasContent = hasContent || chunk.content;
     }
     if (numChecks == 0) {
         return ZL_returnSuccess();
     }
-    const DecodeKernel* const kernel =
-            device.utilityKernel(UtilityKernel::compressedChecksum);
-    ZL_ERR_IF_NULL(
-            kernel,
-            temporaryLibraryLimitation,
-            "The device has no kernel for compressed checksums");
     // The spans of checkRuns point into checkInputs, which must not grow
     // after this reservation.
     decode.checks.reserve(numChecks);
     decode.checkRuns.reserve(numChecks);
     decode.checkInputs.reserve(2 * numChecks);
-    PlannedShard shard{ .wave = 0, .kernel = kernel, .launchFirst = true };
+    /// A check and the shard that runs it.
+    struct Placed {
+        size_t wave;
+        UtilityKernel kind;
+        PlannedCodecRunIndex run;
+    };
+    std::vector<Placed> placed;
+    placed.reserve(numChecks);
+    const std::vector<size_t> readyAfter =
+            hasContent ? readyAfterOf(decode) : std::vector<size_t>{};
     for (size_t c = 0; c < checksums.size(); ++c) {
         const ChunkChecksums& chunk = checksums[c];
-        if (!chunk.compressed) {
-            continue;
-        }
-        if (chunk.chunkSize < 4 && failedChunk != nullptr) {
+        const bool tooShort         = (chunk.compressed && chunk.chunkSize < 4)
+                || (chunk.content
+                    && (chunk.afterContent > chunk.chunkSize
+                        || chunk.chunkSize - chunk.afterContent < 4));
+        if (tooShort && failedChunk != nullptr) {
             *failedChunk = c;
         }
-        ZL_ERR_IF_LT(
-                chunk.chunkSize,
-                4,
+        ZL_ERR_IF(
+                tooShort,
                 srcSize_tooSmall,
-                "A chunk is shorter than its checksum");
-        shard.codecRuns.push_back(addCheck(
-                chunks, c, chunk.chunkSize - 4, chunk.chunkSize - 4, decode));
+                "A chunk is shorter than its checksums");
+        if (chunk.compressed) {
+            placed.push_back(
+                    { .wave = 0,
+                      .kind = UtilityKernel::compressedChecksum,
+                      .run  = addCheck(
+                              chunks,
+                              c,
+                              std::nullopt,
+                              chunk.chunkSize - 4,
+                              chunk.chunkSize - 4,
+                              decode) });
+        }
+        if (chunk.content) {
+            // Core hashes every output of a chunk. A check here hashes one
+            // stream, so it covers only a chunk with one output.
+            if (plan.chunks.at(c).numOutputs != 1 && failedChunk != nullptr) {
+                *failedChunk = c;
+            }
+            ZL_ERR_IF_NE(
+                    plan.chunks.at(c).numOutputs,
+                    1,
+                    temporaryLibraryLimitation,
+                    "A content check covers only a chunk with one output");
+            const PlannedStreamIndex s = plan.finalOutputOf(c, 0);
+            if (plan.streams.at(s).shape.type == ZL_Type_string
+                && failedChunk != nullptr) {
+                *failedChunk = c;
+            }
+            ZL_ERR_IF_EQ(
+                    plan.streams.at(s).shape.type,
+                    ZL_Type_string,
+                    temporaryLibraryLimitation,
+                    "A content check hashes one buffer, not a string stream's "
+                    "lengths");
+            placed.push_back(
+                    { .wave = std::max<size_t>(1, readyAfter.at(s)),
+                      .kind = UtilityKernel::contentChecksum,
+                      .run  = addCheck(
+                              chunks,
+                              c,
+                              s,
+                              plan.streams.at(s).storageSize.dataBytes,
+                              chunk.chunkSize - chunk.afterContent - 4,
+                              decode) });
+        }
     }
-    ZL_ERR_IF_ERR(kernel->measure(decode.checkRuns, shard.measure));
-    decode.shards.insert(decode.shards.begin(), std::move(shard));
+    const auto byShard = [](const Placed& a, const Placed& b) {
+        return std::pair{ a.wave, a.kind } < std::pair{ b.wave, b.kind };
+    };
+    std::stable_sort(placed.begin(), placed.end(), byShard);
+    std::vector<PlannedShard> checkShards;
+    std::vector<CodecRunInfo> shardInfo;
+    for (size_t begin = 0; begin < placed.size();) {
+        const Placed& first = placed.at(begin);
+        size_t end          = begin + 1;
+        while (end < placed.size() && !byShard(first, placed.at(end))) {
+            ++end;
+        }
+        const DecodeKernel* const kernel = device.utilityKernel(first.kind);
+        ZL_ERR_IF_NULL(
+                kernel,
+                temporaryLibraryLimitation,
+                "The device has no kernel for a checksum");
+        PlannedShard shard{
+            .wave        = first.wave,
+            .kernel      = kernel,
+            .launchFirst = first.kind == UtilityKernel::compressedChecksum,
+        };
+        shard.codecRuns.reserve(end - begin);
+        shardInfo.clear();
+        shardInfo.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            const PlannedCodecRunIndex run = placed.at(i).run;
+            shard.codecRuns.push_back(run);
+            shardInfo.push_back(
+                    decode.checkRuns.at(run - plan.codecRuns.size()));
+        }
+        ZL_ERR_IF_ERR(kernel->measure(shardInfo, shard.measure));
+        checkShards.push_back(std::move(shard));
+        begin = end;
+    }
+    // Each wave's checks go before its codec shards.
+    std::vector<PlannedShard> shards;
+    shards.reserve(decode.shards.size() + checkShards.size());
+    size_t next = 0;
+    for (PlannedShard& checkShard : checkShards) {
+        while (next < decode.shards.size()
+               && decode.shards[next].wave < checkShard.wave) {
+            shards.push_back(std::move(decode.shards[next++]));
+        }
+        shards.push_back(std::move(checkShard));
+    }
+    while (next < decode.shards.size()) {
+        shards.push_back(std::move(decode.shards[next++]));
+    }
+    decode.shards = std::move(shards);
     return ZL_returnSuccess();
 }
 
@@ -146,6 +302,9 @@ Result<PlannedDecode> planExecution(
         while (end < decode.shards.size()
                && decode.shards.at(end).wave == wave) {
             ++end;
+        }
+        while (decode.waves.size() < wave) {
+            decode.waves.push_back({ .begin = begin, .count = 0 });
         }
         decode.waves.push_back({ .begin = begin, .count = end - begin });
         begin = end;
@@ -288,8 +447,10 @@ ZL_Report mergeByWaveAndKernel(
         const size_t first = merged.batches.size();
         mergeShardsOfWave(decodes, w, true, first, merged);
         mergeShardsOfWave(decodes, w, false, first, merged);
-        merged.waves.push_back(
-                { .begin = first, .count = merged.batches.size() - first });
+        if (merged.batches.size() > first) {
+            merged.waves.push_back(
+                    { .begin = first, .count = merged.batches.size() - first });
+        }
     }
     return ZL_returnSuccess();
 }
