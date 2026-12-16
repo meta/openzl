@@ -896,10 +896,10 @@ TEST(GpuDecompressEndToEndTest, ReportsEachChecksumThatAChangedChunkFails)
                 statuses.size() * sizeof(uint32_t),
                 cudaMemcpyDeviceToHost));
         EXPECT_EQ(statuses, expected) << "host copies " << hostCopies;
-        // The compressed checks run before the content checks.
+        // The failure word reports the lowest failed frame index.
         const uint64_t word       = deviceValue(failure_d.get());
         const uint32_t firstFrame = ZL_GPU_failureFrameIndex(word);
-        ASSERT_TRUE(firstFrame == 1 || firstFrame == 2) << firstFrame;
+        EXPECT_EQ(firstFrame, 1u) << "host copies " << hostCopies;
         EXPECT_EQ(
                 ZL_GPU_failureCode(word), ZL_ErrorCode_compressedChecksumWrong);
         EXPECT_EQ(deviceBytes(dsts_d[0], values.size()), values);

@@ -53,8 +53,11 @@ uint64_t* failureWord()
 /// uses host memory as device memory.
 FailureOutputs failureOutputs()
 {
-    static uint32_t frameStatuses[64] = {};
-    return { .word_d = failureWord(), .frameStatuses_d = frameStatuses };
+    static uint32_t frameStatuses[64]          = {};
+    alignas(8) static uint64_t reports[64 + 2] = {};
+    return { .word_d          = failureWord(),
+             .frameStatuses_d = frameStatuses,
+             .reports_d       = reports };
 }
 
 ZL_Report record(

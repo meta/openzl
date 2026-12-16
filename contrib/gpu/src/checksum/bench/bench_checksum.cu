@@ -122,6 +122,13 @@ void run(const Shape& shape, size_t shift, int reps)
     ZL_CUDA_CHECK(cudaMemset(word_d.get(), 0, sizeof(uint64_t)));
     ZL_CUDA_CHECK(
             cudaMemset(statuses_d.get(), 0, checks.size() * sizeof(uint32_t)));
+    // Every check passes, so the report state stays as 0xFF bytes clear it.
+    DevicePtr<uint64_t> reports_d =
+            deviceAlloc<uint64_t>(reportsWordsOf(checks.size()));
+    ZL_CUDA_CHECK(cudaMemset(
+            reports_d.get(),
+            0xFF,
+            reportsWordsOf(checks.size()) * sizeof(uint64_t)));
     CudaStream stream;
     CudaEvent start;
     CudaEvent stop;
@@ -132,7 +139,8 @@ void run(const Shape& shape, size_t shift, int reps)
                     scratch_d.get(),
                     launched.scratchBytes,
                     { .word_d          = word_d.get(),
-                      .frameStatuses_d = statuses_d.get() },
+                      .frameStatuses_d = statuses_d.get(),
+                      .reports_d       = reports_d.get() },
                     stream.get()))) {
             std::fprintf(stderr, "launching the checks failed\n");
             std::exit(1);

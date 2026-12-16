@@ -111,13 +111,12 @@ struct ChunkChecksums {
  *
  * @param device Target device; must outlive the returned @c PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
- * @param checksums Empty, or the checksums of each chunk. The compressed
- * checks run in wave 0, which launches them before its codec batches. The
- * batches of a wave can run at the same time, so a codec kernel usually, but
- * not always, reports bad data in a chunk after the chunk's compressed check.
- * A content check runs in the wave after the run that makes its chunk's final
- * output ready, and never in wave 0 of the decode, so that a frame that fails
- * both checks reports the compressed checksum, as core does.
+ * @param checksums Empty, or the checksums of each chunk. Each check reports
+ * at its chunk's stage in core's decode order (see @c reportRankOf), so the
+ * frame keeps the report that core makes first, regardless of execution timing.
+ * Compressed checks launch first in wave 0; each content check runs in the wave
+ * after the run that makes its chunk's final output ready so it hashes written
+ * bytes.
  * @param failedChunk Optional output set to the failing chunk index in
  * @p chunks when planning fails on a specific chunk, or @c chunks.size()
  * otherwise.
@@ -250,9 +249,12 @@ struct DecodeLaunch {
  * same order.
  * @param scratch_d Combined device scratch buffer aligned and sized per
  * @c merged.scratch. Must remain valid until all decodes complete.
- * @param failure The failure word and the frame status array that every
- * launch gets (see @c DecodeKernel::launch). Must remain valid until all
- * decodes complete.
+ * @param failure The failure word, frame status array, and (when @p merged has
+ * batches) @c reportsWordsOf(numFrames) report words that every launch gets
+ * (see @c DecodeKernel::launch). The caller must enqueue
+ * @c Stream::initializeDecodeStatuses before @c launchDecodes and
+ * @c Stream::finishDecodeStatuses after a successful launch on @p stream, and
+ * keep these buffers valid until finalization completes.
  * @param executor Runs per-decode binding and descriptor writing; only the
  * calling thread touches @p stream.
  * @returns Total decompressed bytes across all outputs of all decodes.
@@ -260,7 +262,8 @@ struct DecodeLaunch {
  * @c integerOverflow, a kernel @c describe error, or @c parameter_invalid if:
  * - @p launches.size() does not match the number of decodes in @p merged.
  * - @p scratch_d is smaller than @c merged.scratch or misaligned.
- * - @p failure does not meet @c hasValidFailureOutputs.
+ * - @p failure does not meet @c hasValidFailureOutputs, or, when @p merged has
+ *   no batches, @c hasValidStatusOutputs.
  * - Any launch has the wrong chunk or output count, a misaligned output
  *   buffer, or an undersized/misaligned workspace.
  * After launch begins, returns @c allocation or a device error; earlier work

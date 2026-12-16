@@ -19,7 +19,8 @@ namespace {
 /**
  * Builds the @c DecodeInfo of a plan: one @c CodecRunInfo for each planned
  * codec run, with the shape and storage size of each of its streams, its codec
- * header, and its frame's format version and index in the original call.
+ * header, its frame's format version and index in the original call, and its
+ * rank in core's decode order.
  *
  * It reads no device memory and needs no addresses. So planning can choose a
  * kernel for every run before anything is allocated (binding, part 1). It also
@@ -53,6 +54,7 @@ Result<DecodeInfo> buildInfo(
     // format version to read a codec header, as zstd does.
     std::vector<uint32_t> formatVersions;
     formatVersions.reserve(chunks.size());
+    const std::vector<size_t> positions = chunkPositionsInFrames(chunks);
     for (const PreparedGpuChunkView& chunk : chunks) {
         const DFH_Struct* const header = DCtx_getFrameHeader(chunk.dctx);
         if (header == nullptr) {
@@ -99,6 +101,9 @@ Result<DecodeInfo> buildInfo(
                                         .subspan(
                                                 firstOutput, run.outputs.count),
                         .frameIndex = static_cast<uint32_t>(chunk.frameIndex),
+                        .reportRank = reportRankOf(
+                                positions.at(run.chunkNode.chunkIndex),
+                                codecRunStage(run.chunkNode.nodeIndex)),
                 });
     }
     return info;
@@ -372,6 +377,18 @@ class Binder {
 };
 
 } // namespace
+
+std::vector<size_t> chunkPositionsInFrames(
+        poly::span<const PreparedGpuChunkView> chunks)
+{
+    std::vector<size_t> positions(chunks.size(), 0);
+    for (size_t c = 1; c < chunks.size(); ++c) {
+        if (chunks[c - 1].frameIndex == chunks[c].frameIndex) {
+            positions[c] = positions[c - 1] + 1;
+        }
+    }
+    return positions;
+}
 
 // The builders grow vectors, which can throw std::bad_alloc. Each entry point
 // turns that into the allocation error, so no exception leaves binding.

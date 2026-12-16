@@ -244,6 +244,7 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     const std::byte descriptor{};
     uint64_t failure                     = 0;
     uint32_t frameStatus                 = 0;
+    uint64_t reports[3]                  = {};
     const std::unique_ptr<Device> device = makeCurrentCudaDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
@@ -254,7 +255,9 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
             poly::span<const std::byte>{ &descriptor, 1 },
             nullptr,
             0,
-            { .word_d = &failure, .frameStatuses_d = &frameStatus });
+            { .word_d          = &failure,
+              .frameStatuses_d = &frameStatus,
+              .reports_d       = reports });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);

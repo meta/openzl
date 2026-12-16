@@ -2,6 +2,8 @@
 
 #include "contrib/gpu/testkit/launch_runs.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -41,7 +43,7 @@ ZL_Report launchRuns(
         FailureOutputs failure)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF(!hasValidFailureOutputs(failure), parameter_invalid);
+    ZL_ERR_IF(!hasValidStatusOutputs(failure), parameter_invalid);
     std::vector<CodecRunInfo> info;
     info.reserve(runs.size());
     for (const BoundCodecRun& run : runs) {
@@ -93,8 +95,44 @@ ZL_Report launchRuns(
     void* scratch_d = nullptr;
     ZL_ERR_IF_ERR(stream.allocate(scratchBytes, choices.alignment, scratch_d));
     const DeallocateOnExit freeScratch{ stream, scratch_d };
-    return stream.launchBatch(
-            kernel, choices, descriptors_h, scratch_d, scratchBytes, failure);
+    if (failure.reports_d != nullptr) {
+        return stream.launchBatch(
+                kernel,
+                choices,
+                descriptors_h,
+                scratch_d,
+                scratchBytes,
+                failure);
+    }
+
+    // Without report state, the runs get their own, which the end of the
+    // batch copies to the word and the statuses, as the end of a call does.
+    // The copy reads a host array that outlives the work.
+    static const std::array<uint64_t, kMaxFramesWithoutReports + 2> kCleared =
+            [] {
+                std::array<uint64_t, kMaxFramesWithoutReports + 2> cleared{};
+                cleared.fill(~uint64_t{ 0 });
+                return cleared;
+            }();
+    uint32_t numFrames = 0;
+    for (const BoundCodecRun& run : runs) {
+        numFrames = std::max(numFrames, run.info.frameIndex + 1);
+    }
+    ZL_ERR_IF_GT(numFrames, kMaxFramesWithoutReports, parameter_invalid);
+    const size_t reportsBytes = reportsWordsOf(numFrames) * sizeof(uint64_t);
+    void* reports_d           = nullptr;
+    ZL_ERR_IF_ERR(stream.allocate(reportsBytes, alignof(uint64_t), reports_d));
+    const DeallocateOnExit freeReports{ stream, reports_d };
+    const HostToDeviceCopy clear{
+        .dst_d = static_cast<std::byte*>(reports_d),
+        .src_h = { reinterpret_cast<const std::byte*>(kCleared.data()),
+                   reportsBytes },
+    };
+    ZL_ERR_IF_ERR(stream.copyHostToDevice({ &clear, 1 }));
+    failure.reports_d = static_cast<uint64_t*>(reports_d);
+    ZL_ERR_IF_ERR(stream.launchBatch(
+            kernel, choices, descriptors_h, scratch_d, scratchBytes, failure));
+    return stream.finishDecodeStatuses(failure, numFrames);
 }
 
 } // namespace openzl::gpu::testkit

@@ -16,8 +16,8 @@ namespace openzl::gpu {
  *
  * The stored checksum is the low 32 bits of `XXH3_64bits` (seed 0, default
  * secret) of the bytes, in little-endian order, as core writes it. A check that
- * finds another value reports @c code for frame @c frameIndex, as a kernel
- * reports bad data (see @c reportDecodeFailure).
+ * finds another value reports @c code for frame @c frameIndex at rank
+ * @c reportRank, as a kernel reports bad data (see @c reportDecodeFailure).
  */
 struct ChecksumDescriptor {
     const std::byte* data_d     = nullptr;
@@ -25,6 +25,7 @@ struct ChecksumDescriptor {
     const std::byte* expected_d = nullptr;
     uint32_t frameIndex         = 0;
     uint32_t code               = 0;
+    uint64_t reportRank         = 0;
 };
 
 } // namespace openzl::gpu

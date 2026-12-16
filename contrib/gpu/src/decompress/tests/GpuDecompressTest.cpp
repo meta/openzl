@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/common/failure_report.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
@@ -158,21 +159,20 @@ class CountingDevice final : public gpu::Device {
             size_t numFrames) override
     {
         ++statusInitializations;
-        for (size_t f = 0; f < numFrames; ++f) {
-            failure.frameStatuses_d[f] =
-                    frameStatuses_h.empty() ? 0 : frameStatuses_h[f];
-        }
-        if (planningFailure != 0) {
-            // Only the first failure stays, as with the kernels' CAS.
-            uint64_t expected = 0;
-            __atomic_compare_exchange_n(
-                    failure.word_d,
-                    &expected,
-                    planningFailure,
-                    false,
-                    __ATOMIC_RELAXED,
-                    __ATOMIC_RELAXED);
-        }
+        gpu::initializeStatusesOnHost(
+                failure,
+                frameStatuses_h.empty() ? nullptr : frameStatuses_h.data(),
+                numFrames,
+                planningFailure);
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(
+            const gpu::FailureOutputs& failure,
+            void*,
+            size_t numFrames) override
+    {
+        gpu::finishStatusesOnHost(failure, numFrames);
         return ZL_returnSuccess();
     }
 
@@ -2136,10 +2136,17 @@ std::string makeBf16DeconstructFrame(const std::string& values)
             compressor, graph, Input::refSerial(values.data(), values.size()));
 }
 
+/// The descriptor of a run of the kernels of @c floatDeconstructTestKernels.
+struct TestDescriptor {
+    uint32_t frameIndex;
+    uint32_t unused;
+    uint64_t reportRank;
+};
+
 /**
- * A kernel table with one float_deconstruct kernel, which takes one 4-byte
- * descriptor for each run and 32 bytes of other scratch for each part, decodes
- * nothing, and launches with @p launch.
+ * A kernel table with one float_deconstruct kernel, which takes one
+ * @c TestDescriptor for each run and 32 bytes of other scratch for each part,
+ * decodes nothing, and launches with @p launch.
  */
 gpu::DecodeKernelTable floatDeconstructTestKernels(
         decltype(gpu::DecodeKernel::launch) launch)
@@ -2161,22 +2168,29 @@ gpu::DecodeKernelTable floatDeconstructTestKernels(
                     .choose =
                             [](poly::span<const gpu::ShardMeasure>,
                                gpu::BatchChoices& choices) {
-                                choices = { .descriptorSize = sizeof(uint32_t),
-                                            .alignment      = 16 };
+                                choices = { .descriptorSize =
+                                                    sizeof(TestDescriptor),
+                                            .alignment = 16 };
                                 return ZL_returnSuccess();
                             },
                     .describe =
                             [](const gpu::BatchChoices&,
                                poly::span<const gpu::BoundCodecRun> runs,
                                poly::span<std::byte> descriptors_h) {
-                                // Each descriptor is the frame index of its
-                                // run.
                                 for (size_t r = 0; r < runs.size(); ++r) {
+                                    const TestDescriptor descriptor{
+                                        .frameIndex = runs[r].info.frameIndex,
+                                        .unused     = 0,
+                                        .reportRank = runs[r].info.reportRank,
+                                    };
                                     std::memcpy(
-                                            descriptors_h.data()
-                                                    + r * sizeof(uint32_t),
-                                            &runs[r].info.frameIndex,
-                                            sizeof(uint32_t));
+                                            descriptors_h
+                                                    .subspan(
+                                                            r * sizeof(descriptor),
+                                                            sizeof(descriptor))
+                                                    .data(),
+                                            &descriptor,
+                                            sizeof(descriptor));
                                 }
                                 return ZL_returnSuccess();
                             },
@@ -2815,11 +2829,10 @@ TEST(GPUDecompressTest, CApiGivesTheKernelsTheCallersFailureWord)
     EXPECT_EQ(failure, kFrame7Corrupt);
 }
 
-/// Reports corruption in frame 2 and a short source in frame 4, as kernels
-/// that find bad data in both frames do: each report sets the word and the
-/// frame's entry only if they hold 0. The frame indices come from the
-/// descriptors, which @c floatDeconstructTestKernels writes from the bound
-/// runs.
+/// Reports a short source in frame 4, then corruption and a short source in
+/// frame 2, as kernels that find bad data in both frames do. The frame indices
+/// and ranks come from the descriptors, which @c floatDeconstructTestKernels
+/// writes from the bound runs.
 ZL_Report launchAndReportFrames2And4(
         const gpu::BatchChoices&,
         poly::span<const std::byte> descriptors_h,
@@ -2828,28 +2841,79 @@ ZL_Report launchAndReportFrames2And4(
         gpu::FailureOutputs failure,
         void*)
 {
-    std::vector<std::pair<uint32_t, ZL_ErrorCode>> reports;
-    for (size_t d = 0; d + sizeof(uint32_t) <= descriptors_h.size();
-         d += sizeof(uint32_t)) {
-        uint32_t frame = 0;
-        std::memcpy(&frame, descriptors_h.data() + d, sizeof(frame));
-        if (frame == 2) {
-            reports.emplace_back(2, ZL_ErrorCode_corruption);
-            reports.emplace_back(2, ZL_ErrorCode_srcSize_tooSmall);
-        } else if (frame == 4) {
-            reports.emplace_back(4, ZL_ErrorCode_srcSize_tooSmall);
-        }
-    }
-    for (const auto& [frame, code] : reports) {
-        if (*failure.word_d == 0) {
-            *failure.word_d = (uint64_t{ code } << 32) | frame;
-        }
-        if (failure.frameStatuses_d != nullptr
-            && failure.frameStatuses_d[frame] == 0) {
-            failure.frameStatuses_d[frame] = code;
+    std::vector<TestDescriptor> runs(
+            descriptors_h.size() / sizeof(TestDescriptor));
+    std::memcpy(runs.data(), descriptors_h.data(), descriptors_h.size());
+    for (const uint32_t frame : { 4u, 2u }) {
+        for (const TestDescriptor& run : runs) {
+            if (run.frameIndex != frame) {
+                continue;
+            }
+            if (frame == 2) {
+                gpu::reportDecodeFailureOnHost(
+                        failure, ZL_ErrorCode_corruption, 2, run.reportRank);
+            }
+            gpu::reportDecodeFailureOnHost(
+                    failure,
+                    ZL_ErrorCode_srcSize_tooSmall,
+                    frame,
+                    run.reportRank);
         }
     }
     return ZL_returnSuccess();
+}
+
+/// Reports corruption for each run of the first chunk of its frame, as a
+/// codec kernel that finds bad data there does.
+ZL_Report launchAndReportTheFirstChunk(
+        const gpu::BatchChoices&,
+        poly::span<const std::byte> descriptors_h,
+        void*,
+        size_t,
+        gpu::FailureOutputs failure,
+        void*)
+{
+    std::vector<TestDescriptor> runs(
+            descriptors_h.size() / sizeof(TestDescriptor));
+    std::memcpy(runs.data(), descriptors_h.data(), descriptors_h.size());
+    for (const TestDescriptor& run : runs) {
+        if (run.reportRank < gpu::reportRankOf(1, 0)) {
+            gpu::reportDecodeFailureOnHost(
+                    failure,
+                    ZL_ErrorCode_corruption,
+                    run.frameIndex,
+                    run.reportRank);
+        }
+    }
+    return ZL_returnSuccess();
+}
+
+/// A bf16 frame of @p values in two chunks of the same size.
+std::string makeTwoChunkBf16Frame(const std::string& values)
+{
+    Compressor compressor;
+    const GraphID bf16 = compressor.buildStaticGraph(
+            nodes::BFloat16Deconstruct::node,
+            { graphs::Store{}(), graphs::Store{}() });
+    const GraphID graph = nodes::ConvertSerialToNumLE16{}(compressor, bf16);
+    return gpu::testkit::makeMultiChunkFrame(
+            compressor,
+            { gpu::testkit::ChunkSpec{ values.size() / 2, graph },
+              gpu::testkit::ChunkSpec{ values.size() / 2, graph } },
+            Input::refSerial(values.data(), values.size()));
+}
+
+/// @p frame with a changed first byte of the compressed checksum of chunk
+/// @p chunk.
+std::string withWrongCompressedChecksum(std::string frame, size_t chunk)
+{
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    gpu::ParsedFrames parsed;
+    EXPECT_FALSE(
+            ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
+    const gpu::GPUChunk& at = parsed.chunks.at(chunk);
+    frame[at.chunkOffset + at.chunkSize - 4] ^= 0x01;
+    return frame;
 }
 
 /**
@@ -2901,6 +2965,45 @@ ZL_ErrorCode cpuCodeOf(ZL_DCtx* cpu, const std::string& frame, size_t capacity)
     const ZL_Report result = ZL_DCtx_decompress(
             cpu, output.data(), output.size(), frame.data(), frame.size());
     return ZL_isError(result) ? ZL_errorCode(result) : ZL_ErrorCode_no_error;
+}
+
+TEST(GPUDecompressTest, AWrongCompressedChecksumWinsOverACodecFailureOfItsChunk)
+{
+    // Core checks a chunk's compressed checksum before it runs the chunk's
+    // decoders, so a chunk whose checksum is wrong reports
+    // compressedChecksumWrong, also if a codec kernel finds bad data in it.
+    // This fails if the codec report replaces the checksum report.
+    const std::string frame = withWrongCompressedChecksum(
+            makeBf16DeconstructFrame(patternOf(200, 5)), 0);
+    CountingDevice device{
+        floatDeconstructTestKernels(launchAndReportTheFirstChunk), true
+    };
+
+    const auto [status, failure] = statusOfCall(device, frame, 200);
+
+    EXPECT_EQ(status, ZL_ErrorCode_compressedChecksumWrong);
+    EXPECT_EQ(
+            failure,
+            gpu::failureWordValue(ZL_ErrorCode_compressedChecksumWrong, 0));
+}
+
+TEST(GPUDecompressTest, ACodecFailureWinsOverAWrongChecksumOfALaterChunk)
+{
+    // Core decodes chunk 0 before it checks the compressed checksum of chunk
+    // 1, so a codec failure in chunk 0 is the report of the frame. The
+    // checksum checks run before the codec kernels, so the first report is
+    // the checksum of chunk 1. This fails if the first report stays, or if a
+    // check carries the rank of another chunk.
+    const std::string frame = withWrongCompressedChecksum(
+            makeTwoChunkBf16Frame(patternOf(400, 5)), 1);
+    CountingDevice device{
+        floatDeconstructTestKernels(launchAndReportTheFirstChunk), true
+    };
+
+    const auto [status, failure] = statusOfCall(device, frame, 400);
+
+    EXPECT_EQ(status, ZL_ErrorCode_corruption);
+    EXPECT_EQ(failure, gpu::failureWordValue(ZL_ErrorCode_corruption, 0));
 }
 
 TEST(GPUDecompressTest, PlanningReportsAWrongCompressedChecksumAsCoreDoes)
@@ -3157,9 +3260,11 @@ TEST(GPUDecompressTest, PlanningRejectionDoesNotHashChunksAfterTheFailingChunk)
 
 TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
 {
-    // Planning rejects frame 0, and the kernel reports frames 2 and 4. All
-    // three errors must appear by input index in the device array, and the
-    // word holds the first kernel report. The rejected frame comes first, so
+    // Planning rejects frame 0, and the kernel reports frame 4 and then frame
+    // 2. All three errors must appear by input index in the device array, and
+    // the word names the lower frame that failed, whatever the order of the
+    // reports. Frame 2 keeps the lower code of its two reports, which share
+    // the rank of their run. The rejected frame comes first, so
     // the input index of each planned frame differs from its position among
     // the planned frames. This fails if the call drops a planning rejection or
     // a kernel report from the array, if a run carries its position among the
@@ -3211,13 +3316,13 @@ TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     EXPECT_EQ(ZL_validResult(result), 5u);
-    EXPECT_EQ(ZL_GPU_failureCode(failure), ZL_ErrorCode_corruption);
+    EXPECT_EQ(ZL_GPU_failureCode(failure), ZL_ErrorCode_srcSize_tooSmall);
     EXPECT_EQ(ZL_GPU_failureFrameIndex(failure), 2u);
     EXPECT_EQ(
             statuses,
             (std::vector<uint32_t>{ ZL_ErrorCode_formatVersion_unsupported,
                                     0,
-                                    ZL_ErrorCode_corruption,
+                                    ZL_ErrorCode_srcSize_tooSmall,
                                     0,
                                     ZL_ErrorCode_srcSize_tooSmall,
                                     0 }));

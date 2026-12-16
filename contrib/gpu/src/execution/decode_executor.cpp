@@ -25,7 +25,7 @@ namespace {
 /**
  * Appends a check of @p size bytes of chunk @p chunk, or of its final output
  * @p output, with the checksum at @p expectedOffset of the chunk, to
- * @p decode, and returns its run index.
+ * @p decode, and returns its run index. A mismatch reports at @p reportRank.
  */
 PlannedCodecRunIndex addCheck(
         poly::span<const PreparedGpuChunkView> chunks,
@@ -33,6 +33,7 @@ PlannedCodecRunIndex addCheck(
         std::optional<PlannedStreamIndex> output,
         size_t size,
         size_t expectedOffset,
+        uint64_t reportRank,
         PlannedDecode& decode)
 {
     ZL_ASSERT_LT(chunk, chunks.size());
@@ -45,6 +46,7 @@ PlannedCodecRunIndex addCheck(
                     firstInput, 2);
     // A call has at most UINT32_MAX frames.
     run.frameIndex = static_cast<uint32_t>(chunks[chunk].frameIndex);
+    run.reportRank = reportRank;
     decode.checkRuns.push_back(run);
     decode.checks.push_back(
             { .chunk          = chunk,
@@ -106,15 +108,13 @@ std::vector<size_t> readyAfterOf(const PlannedDecode& decode)
 
 /**
  * Adds one check for each checksum of @p checksums to @p decode, in shards of
- * the device's utility kernels, as @c planDecodeExecution describes. In each
- * wave, the check shards come first, and wave 0 launches its compressed
- * checks before its other batches (@c PlannedShard::launchFirst). Core checks
- * a chunk's compressed checksum before it decodes the chunk. The batches of
- * one wave can run on parallel branches, so a codec kernel of wave 0 can still
- * report bad data in the same bytes first: a corrupt chunk usually, but not
- * always, reports `compressedChecksumWrong`. Both codes mark the frame broken.
- * A content check runs in a wave after the runs that write its output, so a
- * codec report or a compressed check of the chunk reports before it.
+ * the device's utility kernels, as @c planDecodeExecution describes. Core
+ * checks a chunk's compressed checksum before it runs the chunk's decoders,
+ * and its content checksum after them, so each check reports at that stage of
+ * its chunk (see @c reportRankOf). A frame then keeps the report that core
+ * makes first, whatever the codec kernels find and whatever their timing.
+ * Wave 0 still launches its compressed checks before its other batches
+ * (@c PlannedShard::launchFirst), which no report needs.
  */
 ZL_Report addCheckShards(
         const Device& device,
@@ -155,6 +155,7 @@ ZL_Report addCheckShards(
     placed.reserve(numChecks);
     const std::vector<size_t> readyAfter =
             hasContent ? readyAfterOf(decode) : std::vector<size_t>{};
+    const std::vector<size_t> positions = chunkPositionsInFrames(chunks);
     for (size_t c = 0; c < checksums.size(); ++c) {
         const ChunkChecksums& chunk = checksums[c];
         const bool tooShort         = (chunk.compressed && chunk.chunkSize < 4)
@@ -178,6 +179,9 @@ ZL_Report addCheckShards(
                               std::nullopt,
                               chunk.chunkSize - 4,
                               chunk.chunkSize - 4,
+                              reportRankOf(
+                                      positions.at(c),
+                                      kCompressedChecksumStage),
                               decode) });
         }
         if (chunk.content) {
@@ -211,6 +215,8 @@ ZL_Report addCheckShards(
                               s,
                               plan.streams.at(s).storageSize.dataBytes,
                               chunk.chunkSize - chunk.afterContent - 4,
+                              reportRankOf(
+                                      positions.at(c), kContentChecksumStage),
                               decode) });
         }
     }
@@ -735,8 +741,11 @@ ZL_Report launchMerged(
                             != 0,
             parameter_invalid,
             "Scratch buffer is misaligned or smaller than merged.scratch");
+    // A decode without batches launches no kernel, so it needs no report
+    // state.
     ZL_ERR_IF(
-            !hasValidFailureOutputs(failure),
+            merged.batches.empty() ? !hasValidStatusOutputs(failure)
+                                   : !hasValidFailureOutputs(failure),
             parameter_invalid,
             "Invalid failure outputs for a decode launch");
     ZL_ERR_IF_NE(

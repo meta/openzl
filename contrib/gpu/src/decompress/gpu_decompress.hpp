@@ -368,9 +368,9 @@ ZL_Report parseFrames(
  * its code for its frame, as a kernel reports bad data. The checks run as
  * batches of the decode: the compressed checks in its first wave, before the
  * codec batches of that wave, and the content check of a chunk in the wave
- * after the one that writes the chunk's output. A frame that fails a check
- * can still report another code first, because the batches of one wave run at
- * the same time. A frame that fails both checks reports the compressed one.
+ * after the one that writes the chunk's output. Every check and codec run
+ * carries its rank in core's decode order, so the frame keeps the report that
+ * core makes first, regardless of batch execution order.
  * @returns The number of frames that planning accepted on success,
  * or an error of the whole call, as @c ZL_GPU_DCtx_decompress describes. An
  * empty batch, mismatched spans, or invalid status buffers return

@@ -82,8 +82,11 @@ uint64_t* failureWord()
 /// uses host memory as device memory.
 FailureOutputs failureOutputs()
 {
-    static uint32_t frameStatuses[64] = {};
-    return { .word_d = failureWord(), .frameStatuses_d = frameStatuses };
+    static uint32_t frameStatuses[64]          = {};
+    alignas(8) static uint64_t reports[64 + 2] = {};
+    return { .word_d          = failureWord(),
+             .frameStatuses_d = frameStatuses,
+             .reports_d       = reports };
 }
 
 /// The native streams that the recording device gives its branches.
@@ -456,6 +459,13 @@ class RecordingDevice final : public Device {
         events.emplace_back("initializeDecodeStatuses");
         return ZL_returnSuccess();
     }
+
+    ZL_Report doFinishDecodeStatuses(const FailureOutputs&, void*, size_t)
+            override
+    {
+        events.emplace_back("finishDecodeStatuses");
+        return ZL_returnSuccess();
+    }
 };
 
 template <typename T>
@@ -651,6 +661,62 @@ TEST(DecodeExecutorTest, MeasuresEveryShardWhilePlanning)
     EXPECT_EQ(decode.shards[1].codecRuns.size(), 2);
     const std::vector<std::string> expected{ "measure 2", "measure 2" };
     EXPECT_EQ(device.events, expected);
+}
+
+TEST(DecodeExecutorTest, RanksEachRunInCoresDecodeOrder)
+{
+    // Core decodes the chunks of a frame in order: in each chunk, it checks
+    // the compressed checksum, runs the constant node, the conversion of the
+    // exponents to fixed-size elements, and the float_deconstruct node, and
+    // then checks the content checksum. The rank
+    // of a report must follow that order, so that a frame keeps the report
+    // that core makes first. This fails if a run carries the rank of another
+    // node or chunk, or if a chunk's runs rank outside its checksum stages.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+    RecordingDevice device;
+
+    const std::vector<ChunkChecksums> checksums(
+            frame.views().size(),
+            { .compressed   = true,
+              .content      = true,
+              .chunkSize    = 16,
+              .afterContent = 4 });
+    const PlannedDecode decode =
+            valueOf(planDecodeExecution(device, frame.views(), checksums));
+    ASSERT_EQ(decode.checks.size(), decode.checkRuns.size());
+
+    std::vector<std::pair<uint64_t, std::string>> runs;
+    for (const CodecRunInfo& run : decode.info.codecRuns) {
+        const ZL_IDType trid = run.transform.trid;
+        runs.emplace_back(
+                run.reportRank,
+                trid == ZL_StandardTransformID_constant_serial ? "constant"
+                        : trid == ZL_StandardTransformID_float_deconstruct
+                        ? "float"
+                        : "convert");
+    }
+    for (size_t i = 0; i < decode.checkRuns.size(); ++i) {
+        runs.emplace_back(
+                decode.checkRuns[i].reportRank,
+                decode.checks[i].output.has_value() ? "content" : "compressed");
+    }
+    std::sort(runs.begin(), runs.end());
+    for (size_t i = 1; i < runs.size(); ++i) {
+        EXPECT_LT(runs[i - 1].first, runs[i].first)
+                << "duplicate or out-of-order rank between "
+                << runs[i - 1].second << " and " << runs[i].second;
+    }
+    std::vector<std::string> order;
+    order.reserve(runs.size());
+    for (const auto& [rank, name] : runs) {
+        order.push_back(name);
+    }
+    const std::vector<std::string> expected{
+        "compressed", "constant", "convert", "float", "content",
+        "compressed", "constant", "convert", "float", "content",
+    };
+    EXPECT_EQ(order, expected);
 }
 
 TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
@@ -1011,9 +1077,10 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
 
 TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
 {
-    // Kernels set the failure word with a 64-bit atomic and the frame status
-    // array with 32-bit atomics. This fails if launchDecodes launches anything
-    // with a null or unaligned word, or with a null or unaligned array.
+    // Kernels report with 64-bit atomics in the report state, and the end of
+    // the call writes the failure word and the frame status array. This fails
+    // if launchDecodes launches anything with a null or unaligned word, array,
+    // or report state.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
@@ -1027,15 +1094,23 @@ TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
     const DecodeLaunch launches[]     = { only.launch() };
     uint64_t words[2]                 = {};
     uint32_t entries[2]               = {};
+    uint64_t reports[8]               = {};
     const FailureOutputs badOutputs[] = {
-        { .word_d = nullptr, .frameStatuses_d = entries },
+        { .word_d = nullptr, .frameStatuses_d = entries, .reports_d = reports },
         { .word_d = reinterpret_cast<uint64_t*>(
                   reinterpret_cast<std::byte*>(words) + 4),
-          .frameStatuses_d = entries },
-        { .word_d = words, .frameStatuses_d = nullptr },
+          .frameStatuses_d = entries,
+          .reports_d       = reports },
+        { .word_d = words, .frameStatuses_d = nullptr, .reports_d = reports },
         { .word_d          = words,
           .frameStatuses_d = reinterpret_cast<uint32_t*>(
-                  reinterpret_cast<std::byte*>(entries) + 2) },
+                  reinterpret_cast<std::byte*>(entries) + 2),
+          .reports_d = reports },
+        { .word_d = words, .frameStatuses_d = entries, .reports_d = nullptr },
+        { .word_d          = words,
+          .frameStatuses_d = entries,
+          .reports_d       = reinterpret_cast<uint64_t*>(
+                  reinterpret_cast<std::byte*>(reports) + 4) },
     };
     device.events.clear();
 

@@ -102,7 +102,10 @@ cpp_library(
     srcs = ["host_memory_device.cpp"],
     headers = relative_headers(["host_memory_device.h"]),
     header_namespace = "",
-    deps = ["../../..:zstronglib"],
+    deps = [
+        "../../..:zstronglib",
+        "../src/common:failure_report",
+    ],
     exported_deps = [
         "../src/checksum:checksum_check",
         "../src/device:device",

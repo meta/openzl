@@ -42,6 +42,13 @@ struct DecodeInfo {
 };
 
 /**
+ * The position of each chunk of @p chunks in its frame. The chunks of a frame
+ * are adjacent and in frame order, as @c planDecode takes them.
+ */
+std::vector<size_t> chunkPositionsInFrames(
+        poly::span<const PreparedGpuChunkView> chunks);
+
+/**
  * Describes every codec run of @p plan for its kernel.
  *
  * @param chunks The chunks that @c planDecode received. Their decode contexts

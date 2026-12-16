@@ -111,11 +111,27 @@ ZL_Report Stream::initializeDecodeStatuses(
         ZL_ERR_IF_NE(frameStatuses_h.size(), numFrames, parameter_invalid);
     }
     ZL_ERR_IF(
-            !hasValidFailureOutputs(failure),
+            !hasValidStatusOutputs(failure),
             parameter_invalid,
             "Invalid failure outputs for status initialization");
     return device().doInitializeDecodeStatuses(
             failure, frameStatuses_h, planningFailure, native_, numFrames);
+}
+
+ZL_Report Stream::finishDecodeStatuses(
+        const FailureOutputs& failure,
+        size_t numFrames) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (numFrames == 0 || failure.reports_d == nullptr) {
+        return ZL_returnSuccess();
+    }
+    ZL_ERR_IF_GT(numFrames, UINT32_MAX, parameter_invalid);
+    ZL_ERR_IF(
+            !hasValidStatusOutputs(failure),
+            parameter_invalid,
+            "Invalid failure outputs for status completion");
+    return device().doFinishDecodeStatuses(failure, native_, numFrames);
 }
 
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const

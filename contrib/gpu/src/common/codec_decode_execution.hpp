@@ -51,7 +51,39 @@ struct CodecRunInfo {
     poly::span<const OutputStreamInfo> outputs;
     /// Index of this run's frame in the original decode call.
     uint32_t frameIndex = 0;
+    /// The place of this run in core's decode order of its frame (see
+    /// @c reportRankOf). A report of the run carries it.
+    uint64_t reportRank = 0;
 };
+
+/**
+ * The stages of one chunk in core's decode order: core's CPU decoder checks
+ * the chunk's compressed checksum, then runs the decoder of each node in node
+ * order, then checks the chunk's content checksum. A codec run of node n is at
+ * stage @c codecRunStage(n).
+ */
+constexpr uint64_t kCompressedChecksumStage = 0;
+constexpr uint64_t kContentChecksumStage    = (uint64_t{ 1 } << 16) - 1;
+
+constexpr uint64_t codecRunStage(uint64_t nodeIndex)
+{
+    return nodeIndex < kContentChecksumStage - 1 ? 1 + nodeIndex
+                                                 : kContentChecksumStage - 1;
+}
+
+/**
+ * The rank of a report at @p stage of chunk @p chunkInFrame, the chunk's
+ * position in its frame. Core's CPU decoder finds a report of a lower rank
+ * first: it decodes the chunks of a frame in order, and each chunk in stage
+ * order. Uses 32 bits for the chunk position and 16 bits for the stage (which
+ * holds core's maximum node count plus both checksum stages).
+ */
+constexpr uint64_t reportRankOf(uint64_t chunkInFrame, uint64_t stage)
+{
+    constexpr uint64_t kMaxChunk = (uint64_t{ 1 } << 32) - 1;
+    return ((chunkInFrame < kMaxChunk ? chunkInFrame : kMaxChunk) << 16)
+            | (stage & kContentChecksumStage);
+}
 
 /**
  * The device addresses of one decoder input.
@@ -160,14 +192,40 @@ struct FailureOutputs {
     /// The frame status array: one entry per frame of the call in device
     /// memory, aligned to 4 bytes.
     uint32_t* frameStatuses_d = nullptr;
+    /**
+     * The call's own report state, in device memory, aligned to 8 bytes:
+     * @c reportsWordsOf(numFrames) words that
+     * @c Stream::initializeDecodeStatuses clears, the kernels' reports lower,
+     * and @c Stream::finishDecodeStatuses turns into the statuses and the
+     * word (see @c common/failure_report.hpp). Each frame keeps the report of
+     * the lowest rank, and the failure word names the lowest frame that failed.
+     * Every launch of a kernel gets it. A call that launches no kernel can
+     * leave it null.
+     */
+    uint64_t* reports_d = nullptr;
 };
 
-/// Checks that @p failure has both buffers and that they are aligned.
-inline bool hasValidFailureOutputs(const FailureOutputs& failure) noexcept
+/// The words of @c FailureOutputs::reports_d for a call of @p numFrames frames.
+constexpr size_t reportsWordsOf(size_t numFrames)
+{
+    return numFrames + 1;
+}
+
+/// Checks that @p failure has the word and the status array, and that they,
+/// and its report state if it has one, are aligned.
+inline bool hasValidStatusOutputs(const FailureOutputs& failure) noexcept
 {
     return failure.word_d != nullptr && failure.frameStatuses_d != nullptr
             && reinterpret_cast<uintptr_t>(failure.word_d) % 8 == 0
-            && reinterpret_cast<uintptr_t>(failure.frameStatuses_d) % 4 == 0;
+            && reinterpret_cast<uintptr_t>(failure.frameStatuses_d) % 4 == 0
+            && reinterpret_cast<uintptr_t>(failure.reports_d) % 8 == 0;
+}
+
+/// Checks that @p failure meets @c hasValidStatusOutputs and has report
+/// state, which every launch of a kernel needs.
+inline bool hasValidFailureOutputs(const FailureOutputs& failure) noexcept
+{
+    return hasValidStatusOutputs(failure) && failure.reports_d != nullptr;
 }
 
 /**
@@ -247,13 +305,18 @@ struct DecodeKernel {
      * Must not allocate device memory; store temporary data in @p scratch_d.
      *
      * @p failure meets @c hasValidFailureOutputs. If a run finds bad data,
-     * the decode reports it with the code and the run's
-     * @c CodecRunInfo::frameIndex: it sets the failure word if the word holds
-     * 0, and the frame's status if the entry holds 0. A
-     * CUDA kernel calls @c reportDecodeFailure in @c common/failure_word.cuh
-     * to do this. The decode does nothing else with the word or the statuses:
-     * it does not read, clear, or wait for them, and a failure does not stop
-     * other work.
+     * the decode reports it with the code, the run's
+     * @c CodecRunInfo::frameIndex, and the run's @c CodecRunInfo::reportRank,
+     * which @c describe copies into the run's descriptors. A CUDA kernel calls
+     * @c reportDecodeFailure in @c common/failure_word.cuh to do this. Every
+     * kernel, of any vendor, must pass the rank of the run that found the bad
+     * data: the rank, not the time of a report, decides which report a frame
+     * keeps, so that every run of a call reports the code that core's CPU
+     * decoder reports. If one run can find several kinds of bad data, it
+     * reports the one that core's decoder of the codec finds first, when the
+     * kernel can tell. The decode does nothing else with the word or the
+     * statuses: it does not read, clear, or wait for them, and a failure does
+     * not stop other work.
      */
     ZL_Report (*launch)(
             const BatchChoices& choices,
