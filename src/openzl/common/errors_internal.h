@@ -13,12 +13,15 @@
 
 #include <stdarg.h> // va_list
 #include <stddef.h> // size_t
+#include <stdint.h>
 
 #include "openzl/common/assertion.h"
 #include "openzl/common/logging.h"
 #include "openzl/common/operation_context.h"
 #include "openzl/shared/portability.h" // ZL_BEGIN_C_DECLS, ZL_END_C_DECLS
 #include "openzl/zl_errors.h"          // ZL_Report
+#include "openzl/zl_errors_types.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

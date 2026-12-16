@@ -4,6 +4,9 @@
 #define ZSTRONG_COMMON_DETAIL_TABLE_H
 
 #include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include "openzl/common/allocation.h"
 #include "openzl/common/assertion.h"
@@ -12,6 +15,7 @@
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
 #include "openzl/shared/xxhash.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

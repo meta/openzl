@@ -15,10 +15,14 @@
 #include <stdint.h>  // uint8_t
 #include <string.h>  // memcpy
 
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
+#include "openzl/common/logging.h"
 #include "openzl/shared/mem.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/varint.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

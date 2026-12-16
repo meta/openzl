@@ -4,6 +4,10 @@
 #define ZSTRONG_COMMON_STREAM_H
 /** Implements methods associated with ZL_Data. */
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/allocation.h"  // Allocator*
 #include "openzl/common/vector.h"      // DECLARE_VECTOR_POINTERS_TYPE
 #include "openzl/shared/portability.h" // ZL_BEGIN_C_DECLS
