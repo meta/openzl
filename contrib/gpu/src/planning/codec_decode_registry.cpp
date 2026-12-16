@@ -7,7 +7,10 @@
 
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
+#include "contrib/gpu/src/codecs/delta/plan_delta_int_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
+#include "contrib/gpu/src/codecs/tokenize/plan_tokenize_output.hpp"
+#include "contrib/gpu/src/codecs/transpose/plan_transpose_output.hpp"
 #include "openzl/common/wire_format.h"
 
 namespace openzl::gpu {
@@ -45,6 +48,16 @@ constexpr auto kRegistry = [] {
                                                            planConstantOutputs };
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
+    };
+    registry[ZL_StandardTransformID_transpose_split] = {
+        11, planTransposeSplitOutputs
+    };
+    registry[ZL_StandardTransformID_delta_int] = { 13, planDeltaIntOutputs };
+    registry[ZL_StandardTransformID_tokenize_numeric] = {
+        8, planTokenizeNumericOutputs
+    };
+    registry[ZL_StandardTransformID_tokenize_fixed] = {
+        8, planTokenizeFixedOutputs
     };
     return registry;
 }();

@@ -28,7 +28,10 @@ cpp_library(
         "../../../..:zstronglib",
         "../codecs/constant:plan_constant_output",
         "../codecs/conversion:plan_conversion_output",
+        "../codecs/delta:plan_delta_int_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
+        "../codecs/tokenize:plan_tokenize_output",
+        "../codecs/transpose:plan_transpose_output",
     ],
     exported_deps = ["../common:codec_decode_planning"],
 )

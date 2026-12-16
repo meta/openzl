@@ -509,6 +509,27 @@ TEST(DecodePlannerTest, PlansAStoredFinalOutputForTerminalCopy)
     EXPECT_FALSE(output.aliasStream.has_value());
 }
 
+TEST(DecodePlannerTest, AliasesTheOutputOfAOneInputTransposeSplit)
+{
+    // One input holds a width-1 transpose_split output as it is, so the plan
+    // must not copy it.
+    const std::string values(1000, '\x2a');
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    PreparedHostFrame prepared{ testkit::makeFrameNodeToStore(
+            compressor,
+            ZL_NODE_TRANSPOSE_SPLIT,
+            Input::refStruct(values.data(), 1, values.size())) };
+    const DecodePlan plan = planOrThrow(prepared.views());
+
+    const PlannedStream& output = plan.streams.at(plan.finalOutputOf(0, 0));
+    ASSERT_TRUE(output.aliasStream.has_value());
+    EXPECT_EQ(output.aliasOffset, 0);
+    EXPECT_EQ(
+            plan.streams.at(*output.aliasStream).storageClass,
+            StorageClass::Stored);
+}
+
 TEST(DecodePlannerTest, RecordsOneConsumerPerConsumedStream)
 {
     // This fails if an input does not name its consuming codec run or if two

@@ -89,6 +89,14 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Device loads and stores of one value whose width is a run parameter.
+cpp_library(
+    name = "width_access",
+    headers = relative_headers(["width_access.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Kernel launch/occupancy helpers (grid sizing, occupancy metadata) for GPU host
 # code; kernel-agnostic.
 cpp_library(
@@ -100,8 +108,8 @@ cpp_library(
 )
 
 # Splits element ranges into equal slices on the host and stages the slice
-# descriptors on the device, for element-wise decode kernels. Codec-agnostic:
-# templated on the element range descriptor.
+# descriptors on the device, for element-wise kernels. Codec-agnostic:
+# templated on the element range.
 cpp_library(
     name = "slice_plan",
     headers = relative_headers(["slice_plan.cuh"]),
@@ -109,6 +117,78 @@ cpp_library(
     exported_deps = [
         ":cuda_error",
         ":cuda_raii",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The element-wise execution shape: slice split, descriptor staging, kernel
+# loop, and launch, as a mixin that element-wise kernels inherit.
+cpp_library(
+    # @autodeps-skip
+    name = "elementwise_kernel",
+    headers = relative_headers(["elementwise_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
+        ":cuda_error",
+        ":cuda_launch",
+        ":cuda_raii",
+        ":failure_word",
+        ":slice_plan",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Warp primitives by warp width, which kernels that are templates on the
+# width call.
+cpp_library(
+    # @autodeps-skip
+    name = "warp_ops",
+    headers = relative_headers(["warp_ops.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Decoupled look-back, which chains the tiles of a run in one pass, for kernels
+# whose tiles depend on the earlier tiles of their run.
+cpp_library(
+    # @autodeps-skip
+    name = "look_back",
+    headers = relative_headers(["look_back.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The scan execution shape: tiles of each run, a prefix sum in each tile, and a
+# look-back across the tiles of a run, as a mixin for kernels such as delta_int.
+cpp_library(
+    # @autodeps-skip
+    name = "scan_kernel",
+    headers = relative_headers(["scan_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
+        ":cuda_error",
+        ":cuda_launch",
+        ":look_back",
+        ":warp_ops",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The CUDA runtime mixin: builds a kernel's DecodeKernel entry and turns what
+# the kernel throws into a ZL_Report.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_kernel",
+    headers = relative_headers(["cuda_kernel.cuh"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../..:zstronglib",
+        "../../../../cpp:openzl_cpp",
+        ":codec_decode_execution",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -160,6 +240,16 @@ cpp_library(
     headers = relative_headers(["result.hpp"]),
     header_namespace = "",
     exported_deps = ["../../../..:zstronglib"],
+)
+
+cpp_unittest(
+    name = "slice_plan_test",
+    srcs = ["tests/SlicePlanTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":slice_plan",
+    ],
 )
 
 cpp_unittest(
