@@ -69,6 +69,9 @@ struct PreparedGpuChunkView {
  *
  * @param chunks Prepared chunks in batch order, with their frames in
  * increasing frame index.
+ * @param failedChunk Optional output set to the failing chunk index in
+ * @p chunks when planning fails on a specific chunk, or @c chunks.size()
+ * otherwise.
  * @returns The plan for every chunk in @p chunks, or the first validation,
  * allocation, or unsupported-codec error encountered while planning the batch.
  * An empty chunk list, a chunk without @c dctx or @c chunkStart, or frames out
@@ -78,7 +81,9 @@ struct PreparedGpuChunkView {
  * a width that core rejects returns @c streamParameter_invalid, as in core. A
  * codec run that reads a final output returns @c corruption.
  */
-Result<DecodePlan> planDecode(poly::span<const PreparedGpuChunkView> chunks);
+Result<DecodePlan> planDecode(
+        poly::span<const PreparedGpuChunkView> chunks,
+        size_t* failedChunk = nullptr);
 
 /**
  * One stored stream whose first or last bytes a codec planner reads to size
