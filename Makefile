@@ -317,8 +317,8 @@ GTEST_SRCS := $(call dep_srcs,$(addprefix deps/googletest/googletest/,src includ
 
 $(LIBGTEST_A) : MAKEOVERRIDES=
 $(LIBGTEST_A) : $(GTEST_HEADERS) $(GTEST_SRCS)
-	cd deps/googletest && cmake .
-	$(MAKE) -C deps/googletest
+	cd deps/googletest && cmake -G "Unix Makefiles" .
+	$(MAKE) -C deps/googletest gtest
 	touch $@
 
 # build-scripts/cmake/openzl-deps.cmake and CMakeLists.txt must pin the same tarballs
