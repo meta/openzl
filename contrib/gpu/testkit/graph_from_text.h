@@ -2,6 +2,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <vector>
+
 #include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/graph_text.h"
 #include "openzl/openzl.hpp"
@@ -17,6 +21,34 @@ namespace openzl::gpu::testkit {
 // with the same children. With pivcoForFse, each fse_v2 subtree (49) becomes
 // "67:b(28:n1(b),b)", as fse() in graph_builders.h builds it.
 GraphNode withEntropyCodecs(GraphNode node, const EntropyCodecs& codecs);
+
+// Both the graph builder and the input generator must use the same settings.
+struct CodecParameters {
+    uint8_t bits = 0;
+    std::optional<uint64_t> divisor;
+    std::optional<int> level;
+    std::vector<uint8_t> widths;
+    std::optional<uint32_t> preset;
+    uint64_t start = 0;
+    std::vector<uint64_t> sizes;
+
+    bool operator==(const CodecParameters& other) const
+    {
+        return bits == other.bits && divisor == other.divisor
+                && level == other.level && widths == other.widths
+                && preset == other.preset && start == other.start
+                && sizes == other.sizes;
+    }
+
+    bool operator!=(const CodecParameters& other) const
+    {
+        return !(*this == other);
+    }
+};
+
+// Parses the parameter of `node`, checks the split marker, and checks stream
+// types for the codecs handled here, not its descendants.
+CodecParameters codecParameters(const GraphNode& node);
 
 // Builds the graph of `node` on `compressor`, after withEntropyCodecs().
 // Each split codec cuts blocks of 32 KiB (see split() in graph_builders.h),

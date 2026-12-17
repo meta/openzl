@@ -597,7 +597,7 @@ RowFrames makeRowFrames(
     try {
         const GraphNode node = parseGraphText(row.graph);
         const std::string expect =
-                graphText(withEntropyCodecs(node, options.codecs));
+                graphShape(withEntropyCodecs(node, options.codecs));
         out.result.entropy = fitEntropy(row, node, index, options);
         // The attempts without entropy-codec hints refit the entropy without
         // them, once a frame needs them: a hinted fit can fail every trial.

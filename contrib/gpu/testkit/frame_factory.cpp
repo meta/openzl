@@ -2,12 +2,19 @@
 
 #include "contrib/gpu/testkit/frame_factory.h"
 
+#include <stddef.h>
+#include <stdint.h>
+#include <algorithm>
 #include <iterator>
 #include <vector>
 
+#include "openzl/cpp/CParam.hpp"
+#include "openzl/cpp/Exception.hpp"
+#include "openzl/cpp/Type.hpp"
 #include "openzl/zl_common_types.h" // ZL_TernaryParam_disable
 #include "openzl/zl_compressor.h" // ZL_Compressor_registerStaticGraph_fromNode1o
-#include "tests/utils.h"          // buildTrivialGraph
+#include "openzl/zl_errors_types.h"
+#include "tests/utils.h" // buildTrivialGraph
 
 namespace openzl::gpu::testkit {
 
@@ -58,13 +65,34 @@ std::string makeFrameWithGraph(
 {
     compressor.selectStartingGraph(startGraph);
 
-    openzl::CCtx cctx;
-    cctx.refCompressor(compressor);
-    applyFidelityParams(cctx, formatVersion);
-    std::string frame(unguardedCompressBound(input), '\0');
-    frame.resize(
-            cctx.compress(frame, poly::span<const openzl::Input>(&input, 1)));
-    return frame;
+    // With STORE backup disabled, nested bitunpack nodes and multi-output
+    // codecs (such as bitSplit) can expand the stored frame well past the
+    // input size. Retry only capacity failures up to the 257 MiB ceiling.
+    constexpr unsigned kMaxCapacityDoublings = 12;
+    constexpr size_t kMaxExpandedFrameBytes =
+            (size_t{ 256 } << 20) + (size_t{ 1 } << 20);
+    const size_t initialBound = unguardedCompressBound(input);
+    const size_t maxCapacity  = std::max(initialBound, kMaxExpandedFrameBytes);
+    std::string frame(initialBound, '\0');
+    for (unsigned attempt = 0;; ++attempt) {
+        openzl::CCtx cctx;
+        cctx.refCompressor(compressor);
+        applyFidelityParams(cctx, formatVersion);
+        try {
+            frame.resize(cctx.compressOne(frame, input));
+            return frame;
+        } catch (const openzl::Exception& e) {
+            if (e.code() != ZL_ErrorCode_dstCapacity_tooSmall
+                || attempt == kMaxCapacityDoublings
+                || frame.size() >= maxCapacity) {
+                throw;
+            }
+            const size_t doubled = frame.size() > maxCapacity / 2
+                    ? maxCapacity
+                    : frame.size() * 2;
+            frame.resize(doubled);
+        }
+    }
 }
 
 std::string makeFrameNodeToStore(

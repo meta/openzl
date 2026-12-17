@@ -6,6 +6,9 @@
 #include <cctype>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
+
+#include "openzl/common/wire_format.h"
 
 namespace openzl::gpu::testkit {
 
@@ -99,6 +102,22 @@ class Parser {
             }
             expect(':');
             parseLabel(node);
+            if (peek('{')) {
+                const size_t begin = ++pos_;
+                while (pos_ < text_.size() && !peek('}')) {
+                    const char c = text_[pos_];
+                    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '='
+                        && c != '+' && c != '-') {
+                        fail("invalid codec parameter");
+                    }
+                    ++pos_;
+                }
+                if (pos_ == begin) {
+                    fail("empty codec parameter");
+                }
+                node.parameter = text_.substr(begin, pos_ - begin);
+                expect('}');
+            }
             parseChildren(node);
             return node;
         }
@@ -159,7 +178,33 @@ GraphNode parseGraphText(std::string_view text)
     return Parser{ text }.parse();
 }
 
-std::string graphText(const GraphNode& node)
+static bool isConversionCodec(uint32_t codec)
+{
+    switch (codec) {
+        case ZL_StandardTransformID_convert_serial_to_struct:
+        case ZL_StandardTransformID_convert_struct_to_serial:
+        case ZL_StandardTransformID_convert_struct_to_num_le:
+        case ZL_StandardTransformID_convert_num_to_struct_le:
+        case ZL_StandardTransformID_convert_serial_to_num_le:
+        case ZL_StandardTransformID_convert_num_to_serial_le:
+        case ZL_StandardTransformID_convert_struct_to_num_be:
+        case ZL_StandardTransformID_convert_serial_to_num_be:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool isStoredSubtree(const GraphNode& node)
+{
+    if (node.stored()) {
+        return true;
+    }
+    return isConversionCodec(node.codec) && node.children.size() == 1
+            && isStoredSubtree(node.children[0]);
+}
+
+static std::string renderGraph(const GraphNode& node, bool withParameters)
 {
     std::string label = node.type == 'b'
             ? std::string{ "b" }
@@ -168,18 +213,43 @@ std::string graphText(const GraphNode& node)
         return label;
     }
     std::vector<std::string> children;
+    std::vector<std::string> coded;
     children.reserve(node.children.size());
     for (const GraphNode& child : node.children) {
-        children.push_back(graphText(child));
+        children.push_back(renderGraph(child, withParameters));
+        if (!withParameters && node.split && !isStoredSubtree(child)) {
+            coded.push_back(children.back());
+        }
+    }
+    if (withParameters && !node.parameter.empty()) {
+        label += "{" + node.parameter + "}";
     }
     if (node.split) {
+        if (!withParameters && !coded.empty()) {
+            children = std::move(coded);
+        }
         std::sort(children.begin(), children.end());
+        if (!withParameters) {
+            children.erase(
+                    std::unique(children.begin(), children.end()),
+                    children.end());
+        }
     }
     std::string text = std::to_string(node.codec) + ":" + label + "(";
     for (size_t i = 0; i < children.size(); ++i) {
         text += (i == 0 ? "" : (node.split ? "|" : ",")) + children[i];
     }
     return text + ")" + (node.split ? "*" : "");
+}
+
+std::string graphText(const GraphNode& node)
+{
+    return renderGraph(node, true);
+}
+
+std::string graphShape(const GraphNode& node)
+{
+    return renderGraph(node, false);
 }
 
 } // namespace openzl::gpu::testkit

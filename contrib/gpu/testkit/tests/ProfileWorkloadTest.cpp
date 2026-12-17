@@ -7,6 +7,7 @@
 #include <array>
 #include <cfenv>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
@@ -19,13 +20,17 @@
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/graph_data.h"
+#include "contrib/gpu/testkit/graph_from_text.h"
 #include "contrib/gpu/testkit/graph_text.h"
 #include "contrib/gpu/testkit/mixed_workload.h"
 #include "contrib/gpu/testkit/nimble_workloads.h"
 #include "contrib/gpu/testkit/profile_workload.h"
+#include "openzl/codecs/zl_lz4.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/openzl.hpp"
+#include "openzl/shared/mem.h"
 #include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
 #include "openzl/zl_reflection.h"
 
 namespace openzl::gpu::testkit {
@@ -78,6 +83,512 @@ TEST(ProfileWorkloadTest, synthesizedFramesKeepEveryWorkloadGraph)
         for (size_t i = 0; i < rows.size(); ++i) {
             EXPECT_EQ(frames.rows[i].error, "") << allWorkloads()[i].name;
         }
+    }
+}
+
+using ReflectionCtxPtr =
+        std::unique_ptr<ZL_ReflectionCtx, decltype(&ZL_ReflectionCtx_free)>;
+
+ReflectionCtxPtr makeReflectionCtx()
+{
+    return ReflectionCtxPtr{ ZL_ReflectionCtx_create(),
+                             &ZL_ReflectionCtx_free };
+}
+
+// Reads element `i` from a reflected numeric stream without assuming alignment.
+uint64_t reflectedElt(const ZL_DataInfo* data, size_t i)
+{
+    const size_t w = ZL_DataInfo_getEltWidth(data);
+    return ZL_readLE64_N(
+            static_cast<const char*>(ZL_DataInfo_getDataPtr(data)) + i * w, w);
+}
+
+// Verifies that a reflected divide_by codec actually divided every element of
+// its input stream by `expectedDivisor` (with at least one nonzero element so
+// the divisor is observable).
+void expectReflectedDivisor(const ZL_CodecInfo* codec, uint64_t expectedDivisor)
+{
+    ASSERT_EQ(ZL_CodecInfo_getNumInputs(codec), 1u);
+    ASSERT_EQ(ZL_CodecInfo_getNumOutputs(codec), 1u);
+    const ZL_DataInfo* in  = ZL_CodecInfo_getInput(codec, 0);
+    const ZL_DataInfo* out = ZL_CodecInfo_getOutput(codec, 0);
+    const size_t n         = ZL_DataInfo_getNumElts(in);
+    ASSERT_EQ(ZL_DataInfo_getNumElts(out), n);
+    bool sawNonZero = false;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t x = reflectedElt(in, i);
+        const uint64_t q = reflectedElt(out, i);
+        EXPECT_EQ(q * expectedDivisor, x) << "element " << i;
+        sawNonZero |= (x != 0);
+    }
+    EXPECT_TRUE(sawNonZero);
+}
+
+// Checks both outer and inner divide_by divisors of a nested divide_by frame.
+void expectNestedDivisors(
+        const std::string& frame,
+        uint64_t outerExpected,
+        uint64_t innerExpected)
+{
+    const ReflectionCtxPtr rctx = makeReflectionCtx();
+    ASSERT_NE(rctx, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_ReflectionCtx_setCompressedFrame(
+            rctx.get(), frame.data(), frame.size())));
+    const ZL_CodecInfo* outerDiv = nullptr;
+    const ZL_CodecInfo* innerDiv = nullptr;
+    for (size_t i = 0; i < ZL_ReflectionCtx_getNumCodecs_lastChunk(rctx.get());
+         ++i) {
+        const ZL_CodecInfo* c =
+                ZL_ReflectionCtx_getCodec_lastChunk(rctx.get(), i);
+        if (!ZL_CodecInfo_isStandardCodec(c)
+            || ZL_CodecInfo_getCodecID(c) != ZL_StandardTransformID_divide_by) {
+            continue;
+        }
+        const ZL_CodecInfo* producer =
+                ZL_DataInfo_getProducerCodec(ZL_CodecInfo_getInput(c, 0));
+        if (producer != nullptr && ZL_CodecInfo_isStandardCodec(producer)
+            && ZL_CodecInfo_getCodecID(producer)
+                    == ZL_StandardTransformID_divide_by) {
+            innerDiv = c;
+        } else {
+            outerDiv = c;
+        }
+    }
+    ASSERT_NE(outerDiv, nullptr);
+    ASSERT_NE(innerDiv, nullptr);
+    expectReflectedDivisor(outerDiv, outerExpected);
+    expectReflectedDivisor(innerDiv, innerExpected);
+}
+
+// Returns the output element count of the first reflected codec with `codecId`
+// in `frame`, or 0 if not found.
+size_t reflectedFirstOutputElts(const std::string& frame, uint32_t codecId)
+{
+    const ReflectionCtxPtr rctx = makeReflectionCtx();
+    if (rctx == nullptr
+        || ZL_isError(ZL_ReflectionCtx_setCompressedFrame(
+                rctx.get(), frame.data(), frame.size()))) {
+        ADD_FAILURE() << "reflection cannot read the frame";
+        return 0;
+    }
+    size_t elts = 0;
+    for (size_t i = 0; i < ZL_ReflectionCtx_getNumCodecs_lastChunk(rctx.get());
+         ++i) {
+        const ZL_CodecInfo* c =
+                ZL_ReflectionCtx_getCodec_lastChunk(rctx.get(), i);
+        if (ZL_CodecInfo_isStandardCodec(c)
+            && ZL_CodecInfo_getCodecID(c) == codecId
+            && ZL_CodecInfo_getNumOutputs(c) >= 1) {
+            elts = ZL_DataInfo_getNumElts(ZL_CodecInfo_getOutput(c, 0));
+            break;
+        }
+    }
+    return elts;
+}
+
+// Repeated codecs need distinct settings, and stripping settings in
+// graphShape() must deduplicate split children and drop stored blocks when a
+// coded block exists, matching decodeGraphShape(). Dropping or swapping either
+// divide_by setting changes the reflected intermediate streams and fails this
+// test.
+TEST(ProfileWorkloadTest, parameterizedGraphsKeepTheirSettingsAndShape)
+{
+    const std::string splitText = "40:b(62:b{level=1}(b)|62:b{level=2}(b))*";
+    const auto splitGraph       = parseGraphText(splitText);
+    EXPECT_EQ(graphText(splitGraph), splitText);
+    EXPECT_EQ(graphShape(splitGraph), "40:b(62:b(b))*");
+    EXPECT_EQ(graphShape(parseGraphText("40:b(22:b(b)|b)*")), "40:b(22:b(b))*");
+    EXPECT_EQ(graphShape(parseGraphText("40:b(b|b)*")), "40:b(b)*");
+
+    const std::string text =
+            "9:b(53:n4{divisor=3}(53:n4{divisor=7}(10:n4(b))))";
+    const auto graph = parseGraphText(text);
+    EXPECT_EQ(graphText(graph), text);
+    EXPECT_EQ(graphShape(graph), "9:b(53:n4(53:n4(10:n4(b))))");
+    EXPECT_NE(graph, parseGraphText(graphShape(graph)));
+    const auto frames =
+            makeProfileFrames({ { .graph = text, .decodedBytes = 4096 } });
+    ASSERT_EQ(frames.raw.size(), 1u) << frames.rows.at(0).error;
+    for (size_t i = 0; i < frames.raw.front().size(); i += 4) {
+        EXPECT_EQ(ZL_readLE32(frames.raw.front().data() + i) % 21, 0u);
+    }
+
+    expectNestedDivisors(frames.compressed.front(), 3, 7);
+
+    // Controlled input {42, 84} has GCD 42; after outer division by 3, the
+    // inner stream {14, 28} has GCD 14, so dropping the inner divisor=7 falls
+    // back to 14 and fails.
+    std::string controlled(8, '\0');
+    ZL_writeLE32(controlled.data(), 42);
+    ZL_writeLE32(controlled.data() + 4, 84);
+    expectNestedDivisors(compressWithGraph(graph, controlled), 3, 7);
+
+    const std::string swappedFrame = compressWithGraph(
+            parseGraphText("9:b(53:n4{divisor=7}(53:n4{divisor=3}(10:n4(b))))"),
+            frames.raw.front());
+    const std::string autoGcdFrame = compressWithGraph(
+            parseGraphText(graphShape(graph)), frames.raw.front());
+    EXPECT_NE(frames.compressed.front(), swappedFrame);
+    EXPECT_NE(frames.compressed.front(), autoGcdFrame);
+    EXPECT_EQ(decodeGraphShape(swappedFrame), graphShape(graph));
+    EXPECT_EQ(decodeGraphShape(autoGcdFrame), graphShape(graph));
+}
+
+// Make real frames through the TSV entry point and verify that encoder
+// settings reach the compressor rather than falling back to defaults. A wrong
+// output order, incompatible draw, or dropped bitunpack, divide_by or LZ4
+// setting makes the assertions fail.
+TEST(ProfileWorkloadTest, generatesParameterizedFrames)
+{
+    const auto rows = parseProfile(
+            "graph\tdecoded_bytes\tcount\tworkload\n"
+            "9:b(3:n4(10:n4(b)))\t1024\t1\t0\n"
+            "9:b(33:n2(6:s1(b),b))\t1024\t1\t0\n"
+            "9:b(33:n2(6:s2(b),b))\t1024\t1\t0\n"
+            "9:b(33:n4(6:s3(b),b))\t1024\t1\t0\n"
+            "34:b{bits=13}(33:n2(6:s1(b),b))\t1302\t1\t1\n"
+            "34:b{bits=1}(10:n1(b))\t8192\t1\t1\n"
+            "9:b(53:n8{divisor=4294967297}(10:n8(b)))\t1024\t1\t1\n"
+            "62:b{level=-5}(b)\t4096\t1\t2\n"
+            "9:b(63:n4{widths=4+8+12+8}(10:n1(b),10:n1(b),10:n2(b),10:n1(b)))\t1024\t1\t2\n"
+            "9:b(64:n4{preset=0}(10:n1(b),b))\t1024\t1\t2\n"
+            "9:b(64:n8{custom=1+8+32+512}(10:n1(b),b))\t1024\t1\t2\n");
+    const auto frames = makeProfileFrames(rows);
+    ASSERT_EQ(frames.rows.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(frames.rows[i].frames, 1u)
+                << rows[i].graph << ": " << frames.rows[i].error;
+    }
+    ASSERT_EQ(frames.compressed.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(frames.workload[i], rows[i].workload);
+        EXPECT_EQ(
+                decodeGraphShape(frames.compressed[i]),
+                graphShape(parseGraphText(rows[i].graph)));
+    }
+
+    // Verify bitunpack bit widths via reflected output element counts
+    // (default 16-bit and 8-bit widths would produce 651 and 8192 elements).
+    EXPECT_EQ(
+            reflectedFirstOutputElts(
+                    frames.compressed[4], ZL_StandardTransformID_bitunpack),
+            1302u * 8u / 13u);
+    EXPECT_EQ(
+            reflectedFirstOutputElts(
+                    frames.compressed[5], ZL_StandardTransformID_bitunpack),
+            8192u * 8u);
+    EXPECT_GT(frames.compressed[5].size(), 8192u);
+
+    // Verify divide_by uses the explicit 64-bit divisor rather than GCD:
+    // on {2*d, 4*d}, GCD would divide by 2*d instead of d.
+    {
+        constexpr uint64_t kDiv = 4294967297ULL;
+        std::string twoElts(16, '\0');
+        ZL_writeLE64(twoElts.data(), 2 * kDiv);
+        ZL_writeLE64(twoElts.data() + 8, 4 * kDiv);
+        const std::string divFrame =
+                compressWithGraph(parseGraphText(rows[6].graph), twoElts);
+        const ReflectionCtxPtr rctx = makeReflectionCtx();
+        ASSERT_NE(rctx, nullptr);
+        ASSERT_FALSE(ZL_isError(ZL_ReflectionCtx_setCompressedFrame(
+                rctx.get(), divFrame.data(), divFrame.size())));
+        const ZL_CodecInfo* divCodec = nullptr;
+        for (size_t i = 0;
+             i < ZL_ReflectionCtx_getNumCodecs_lastChunk(rctx.get());
+             ++i) {
+            const ZL_CodecInfo* c =
+                    ZL_ReflectionCtx_getCodec_lastChunk(rctx.get(), i);
+            if (ZL_CodecInfo_isStandardCodec(c)
+                && ZL_CodecInfo_getCodecID(c)
+                        == ZL_StandardTransformID_divide_by) {
+                divCodec = c;
+            }
+        }
+        ASSERT_NE(divCodec, nullptr);
+        expectReflectedDivisor(divCodec, kDiv);
+    }
+
+    // Verify LZ4 level=-5 is stored on the built graph and changes the
+    // compressed frame relative to level=9.
+    {
+        openzl::Compressor compressor;
+        const openzl::GraphID gid =
+                buildGraphFromText(compressor, parseGraphText(rows[7].graph));
+        const ZL_LocalParams lp =
+                ZL_Compressor_Graph_getLocalParams(compressor.get(), gid);
+        ASSERT_EQ(lp.intParams.nbIntParams, 1u);
+        EXPECT_EQ(
+                lp.intParams.intParams[0].paramId,
+                ZL_LZ4_COMPRESSION_LEVEL_OVERRIDE_PID);
+        EXPECT_EQ(lp.intParams.intParams[0].paramValue, -5);
+        EXPECT_NE(
+                frames.compressed[7],
+                compressWithGraph(
+                        parseGraphText("62:b{level=9}(b)"), frames.raw[7]));
+    }
+}
+
+// Invalid shapes, stray split markers, unsupported nestings and settings must
+// fail their own row without substituting defaults or stopping the valid row
+// that follows.
+TEST(ProfileWorkloadTest, rejectsInvalidCodecParametersPerRow)
+{
+    std::vector<ProfileRow> rows;
+    for (const char* graph : {
+                 "3:n4{bits=3}(10:n4(b))",
+                 "34:b{bits=0}(10:n1(b))",
+                 "34:b{bits=17}(10:n2(b))",
+                 "53:n1{divisor=256}(10:n1(b))",
+                 "53:n8{divisor=18446744073709551616}(10:n8(b))",
+                 "63:n1{widths=4+5}(10:n1(b),10:n1(b))",
+                 "64:n4{preset=3}(10:n1(b),b)",
+                 "64:n4{custom=0+0+2}(10:n1(b),b)",
+                 "33:n8(6:s3(b),b)",
+                 "62:b{level=abc}(b)",
+                 "62:b{level=1}(b)*",
+                 "40:b(62:b{level=1}(b))",
+                 "9:b(53:n4(53:n4{divisor=7}(10:n4(b))))",
+                 "9:b(53:n4(48:n4(53:n4{divisor=7}(10:n4(b)))*))",
+                 "9:b(53:n1(64:n1{custom=2+1}(10:n1(b),b)))",
+                 "9:b(53:n4(35:n4(10:n2(b))))",
+                 "9:b(64:n2{preset=2}(10:n1(b),44:b(b)))",
+                 "9:b(63:n4{widths=8+24}(28:n1(b),10:n4(b)))",
+                 "9:b(63:n2{widths=8+8}(53:n1{divisor=3}(10:n1(b)),"
+                 "53:n1{divisor=7}(10:n1(b))))",
+                 "9:b(63:n4{widths=8+24}(10:n1(9:b(10:n1(b))),"
+                 "10:n4(9:b(10:n4(b)))))",
+                 "34:b{bits=1}(64:n1{custom=4+4+4}(10:n1(b),b))",
+                 "34:b{bits=4}(3:n1(53:n1{divisor=3}(10:n1(b))))",
+                 "34:b{bits=4}(3:n1(63:n1{widths=1+1}(10:n1(b),10:n1(b))))",
+                 "9:b(33:n2(6:s2(b),9:b(53:n1{divisor=3}(10:n1(b)))))",
+                 "9:b(33:n2(7:s2(53:n2{divisor=3}(8:n2(6:s2(b)))),b))",
+                 "9:b(33:n2(6:s2(b),34:b{bits=8}(53:n1{divisor=3}(10:n1(b)))))",
+         }) {
+        rows.push_back({ .graph = graph, .decodedBytes = 256 });
+    }
+    rows.push_back({ .graph = "34:b{bits=16}(10:n2(b))", .decodedBytes = 3 });
+    rows.push_back({ .graph = "62:b(b)", .decodedBytes = 256 });
+    const auto frames = makeProfileFrames(rows);
+    ASSERT_EQ(frames.rows.size(), rows.size());
+    for (size_t i = 0; i + 1 < rows.size(); ++i) {
+        EXPECT_FALSE(frames.rows[i].error.empty()) << rows[i].graph;
+    }
+    EXPECT_EQ(frames.row, std::vector<size_t>{ rows.size() - 1 });
+
+    // Direct validation checks: fixed invalid sizes, stray/missing split
+    // markers, and bitSplit storage-shortcut marker validation must throw
+    // std::invalid_argument before compression.
+    std::mt19937_64 rng{ 1 };
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText("34:b{bits=16}(10:n2(b))"), 3, 0.5, rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(parseGraphText("62:b{level=1}(b)*"), 256, 0.5, rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText("40:b(62:b{level=1}(b))"), 256, 0.5, rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText(
+                            "24:s2(6:s2(34:b{bits=64}(10:n8(b))),6:s2(b),"
+                            "10:n4(b),10:n4(b),10:n4(b))"),
+                    6,
+                    0.5,
+                    rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText("9:b(1:n2(10:n2(34:b{bits=32}(10:n4(b)))))"),
+                    256,
+                    0.5,
+                    rng),
+            std::invalid_argument);
+    {
+        openzl::Compressor compressor;
+        EXPECT_THROW(
+                buildGraphFromText(
+                        compressor,
+                        parseGraphText(
+                                "9:b(63:n2{widths=8+8}(10:n1(b),10:n1(b)*))")),
+                std::invalid_argument);
+        EXPECT_THROW(
+                buildGraphFromText(
+                        compressor,
+                        parseGraphText(
+                                "9:b(63:n2{widths=8+8}(10:n1(b)*,10:n1(b)))")),
+                std::invalid_argument);
+        EXPECT_THROW(
+                buildGraphFromText(
+                        compressor,
+                        parseGraphText(
+                                "9:b(63:n4{widths=8+24}(10:n1(n1),10:n4(n4)))")),
+                std::invalid_argument);
+    }
+}
+
+// Short SSO-sized strings must not trigger alignment UB in zigzag or bitunpack,
+// two-level 1-bit bitunpack must expand and round-trip within the retry bound,
+// pathological nested bitunpack must reject without allocating, and bitunpack
+// under variable-length producers must succeed via draw retries.
+TEST(ProfileWorkloadTest, shortStringsAndNestedBitunpackBounds)
+{
+    const std::vector<ProfileRow> shortRows = {
+        { .graph = "9:b(3:n1(10:n1(b)))", .decodedBytes = 2 },
+        { .graph = "9:b(3:n2(10:n2(b)))", .decodedBytes = 4 },
+        { .graph = "9:b(3:n4(10:n4(b)))", .decodedBytes = 4 },
+        { .graph = "9:b(3:n8(10:n8(b)))", .decodedBytes = 8 },
+        { .graph = "34:b{bits=9}(10:n2(b))", .decodedBytes = 5 },
+        { .graph = "34:b{bits=17}(10:n4(b))", .decodedBytes = 5 },
+        { .graph = "34:b{bits=33}(10:n8(b))", .decodedBytes = 9 },
+        { .graph        = "34:b{bits=1}(10:n1(34:b{bits=1}(10:n1(b))))",
+          .decodedBytes = 4096 },
+        { .graph        = "34:b{bits=1}(10:n1(34:b{bits=1}(63:n1{widths=2+2+4}"
+                          "(10:n1(b),10:n1(b),10:n1(b)))))",
+          .decodedBytes = 4096 },
+        { .graph        = "9:b(1:n2(10:n2(34:b{bits=32}(10:n4(b)))))",
+          .decodedBytes = 258 },
+        { .graph = "9:b(37:n2(1:n2(10:n2(34:b{bits=32}(10:n4(b)))),10:n1(b)))",
+          .decodedBytes = 1024 },
+        { .graph        = "9:b(8:n8(4:s8(34:b{bits=1}(10:n1(34:b{bits=1}(10:n1("
+                          "34:b{bits=2}(10:n1(b)))))),b,b,b,b,b,b,b)))",
+          .decodedBytes = 4096 },
+        { .graph        = "9:b(37:n4(10:n4(34:b{bits=64}(10:n8(b))),10:n1(b)))",
+          .decodedBytes = 1024 },
+        { .graph        = "24:s2(6:s2(34:b{bits=13}(10:n2(b))),6:s2(b),"
+                          "10:n4(b),10:n4(b),10:n4(b))",
+          .decodedBytes = 4096 },
+    };
+    const auto frames = makeProfileFrames(shortRows);
+    ASSERT_EQ(frames.rows.size(), shortRows.size());
+    for (size_t i = 0; i < shortRows.size(); ++i) {
+        EXPECT_EQ(frames.rows[i].error, "") << shortRows[i].graph;
+        EXPECT_EQ(frames.rows[i].frames, 1u) << shortRows[i].graph;
+    }
+    // Two-level 1-bit bitunpack expands 4096 bytes 64x to 262144 bytes.
+    ASSERT_EQ(frames.compressed.size(), shortRows.size());
+    EXPECT_GT(frames.compressed[7].size(), 262144u);
+
+    // Three nested 1-bit layers on 1 KiB (512 KiB) must fail the 64x relative
+    // expansion limit directly, well below the 256 MiB absolute ceiling.
+    std::mt19937_64 rng{ 1 };
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText(
+                            "34:b{bits=1}(10:n1(34:b{bits=1}(10:n1("
+                            "34:b{bits=1}(10:n1(b))))))"),
+                    1024,
+                    0.5,
+                    rng),
+            std::invalid_argument);
+
+    // Ten nested 1-bit bitunpack layers would expand 1 KiB to 1 TiB; it must
+    // fail immediately without allocating while the following row succeeds.
+    std::string nested = "b";
+    for (int i = 0; i < 10; ++i) {
+        nested.insert(0, "34:b{bits=1}(10:n1(");
+        nested += "))";
+    }
+    const auto bounded = makeProfileFrames(
+            { { .graph = nested, .decodedBytes = 1024 },
+              { .graph = "62:b(b)", .decodedBytes = 256 } });
+    ASSERT_EQ(bounded.rows.size(), 2u);
+    EXPECT_FALSE(bounded.rows[0].error.empty());
+    EXPECT_EQ(bounded.rows[1].error, "");
+    EXPECT_EQ(bounded.row, std::vector<size_t>{ 1 });
+
+    // Expanding bitunpack streams above the 256 MiB absolute ceiling must throw
+    // before allocating, including beneath leaf-model shortcuts like bitpack.
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText(
+                            "34:b{bits=1}(10:n1(34:b{bits=1}(10:n1(b))))"),
+                    size_t{ 8 } << 20,
+                    0.5,
+                    rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText(
+                            "27:b(34:b{bits=1}(10:n1(34:b{bits=1}(28:n1(b)))))"),
+                    size_t{ 8 } << 20,
+                    1.0,
+                    rng),
+            std::invalid_argument);
+    EXPECT_THROW(
+            makeGraphInput(
+                    parseGraphText("34:b{bits=4}(10:n1(b))"),
+                    size_t{ 300 } << 20,
+                    0.5,
+                    rng),
+            std::invalid_argument);
+
+    // A sorted tokenize alphabet with delta_int over bitunpack has 3 distinct
+    // values -> 2 deltas (8 bytes) -> 1 64-bit bitunpack output element.
+    {
+        const GraphNode tokDelta = parseGraphText(
+                "9:b(37:n4(1:n4(10:n4(34:b{bits=64}(10:n8(b)))),10:n1(b)))");
+        const std::string raw   = makeGraphInput(tokDelta, 12, 1.0, rng);
+        const std::string frame = compressWithGraph(tokDelta, raw);
+        EXPECT_EQ(decodeGraphShape(frame), graphShape(tokDelta));
+        EXPECT_EQ(
+                reflectedFirstOutputElts(
+                        frame, ZL_StandardTransformID_bitunpack),
+                1u);
+    }
+}
+
+// Constrained successors must stay valid under narrowing parents and nested
+// explicit-then-GCD divide_by, and bitSplit must accept shared width-compatible
+// or numerically equivalent successors. Breaking range propagation, GCD
+// chaining, or bitSplit successor matching fails these rows.
+TEST(ProfileWorkloadTest, constrainedSuccessorsAndBitSplitSharing)
+{
+    // Narrowing parents preserving divide_by, partition, and range_pack
+    // invariants across multiple seeds.
+    const std::vector<std::string> constrained = {
+        "34:b{bits=4}(53:n1{divisor=3}(10:n1(b)))",
+        "9:b(63:n1{widths=4+4}(53:n1{divisor=3}(10:n1(b)),"
+        "53:n1{divisor=3}(10:n1(b))))",
+        "34:b{bits=7}(64:n1{preset=0}(10:n1(b),b))",
+        "9:b(53:n1{divisor=2}(64:n1{preset=0}(10:n1(b),b)))",
+        "9:b(64:n1{preset=0}(53:n1{divisor=3}(10:n1(b)),b))",
+        "34:b{bits=9}(35:n2(10:n1(b)))",
+        "9:b(53:n2{divisor=255}(35:n2(10:n2(b))))",
+    };
+    for (const std::string& graph : constrained) {
+        const GraphNode node = parseGraphText(graph);
+        for (uint64_t seed = 1; seed <= 16; ++seed) {
+            std::mt19937_64 rng{ seed };
+            const std::string raw   = makeGraphInput(node, 144, 0.5, rng);
+            const std::string frame = compressWithGraph(node, raw);
+            EXPECT_EQ(decodeGraphShape(frame), graphShape(node))
+                    << graph << " seed " << seed;
+        }
+    }
+
+    const std::vector<ProfileRow> rows = {
+        { .graph        = "9:b(53:n4{divisor=3}(53:n4(10:n4(b))))",
+          .decodedBytes = 1024 },
+        { .graph        = "9:b(63:n4{widths=8+24}(28:n1(b),28:n4(b)))",
+          .decodedBytes = 1024 },
+        { .graph = "9:b(63:n2{widths=4+12}(10:n1(22:b(b)),10:n2(22:b(b))))",
+          .decodedBytes = 1024 },
+        { .graph        = "9:b(63:n2{widths=8+8}(53:n1{divisor=3}(10:n1(b)),"
+                          "53:n1{divisor=03}(10:n1(b))))",
+          .decodedBytes = 1024 },
+        { .graph =
+                  "9:b(63:n2{widths=4+12}(63:n1{widths=2+2}(10:n1(b),10:n1(b)),"
+                  "63:n2{widths=2+2}(10:n1(b),10:n1(b))))",
+          .decodedBytes = 1024 },
+    };
+    const auto frames = makeProfileFrames(rows);
+    ASSERT_EQ(frames.rows.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(frames.rows[i].error, "") << rows[i].graph;
+        EXPECT_EQ(frames.rows[i].frames, 1u) << rows[i].graph;
     }
 }
 
