@@ -25,12 +25,12 @@
 #include <cuda_runtime.h>
 
 #include "contrib/gpu/src/bench/gpu_bench.cuh"
+#include "contrib/gpu/src/codecs/float_deconstruct/bf16_decode_launch.cuh"
 #include "contrib/gpu/src/codecs/float_deconstruct/bf16_decon_element_ranges.cuh"
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_bf16.cuh"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 
 // Forward-declared instead of including its header, which pulls in SIMD
-// intrinsics nvcc cannot compile; linked from //openzl/dev:zstronglib.
+// intrinsics nvcc cannot compile; linked from the core OpenZL library.
 extern "C" void FLTDECON_bfloat16_deconstruct_decode(
         uint16_t* dst16,
         const uint8_t* exponent,
@@ -126,20 +126,17 @@ size_t countMismatches(
 }
 
 // The decode kernel over an already-staged DeviceBf16DeconElementRanges. Builds
-// the slice plan once in setup() (host split + descriptor upload) so only the
-// kernel launch is timed, then launches it per iteration. verify() compares the
+// the per-range run descriptors once in setup() and uploads them once for
+// multi-range shapes so only the kernel launch is timed. verify() compares the
 // device output against the scalar golden.
 class Bf16DecodeCase : public KernelCase {
    public:
     Bf16DecodeCase(
             std::string name,
-            size_t maxSliceElts,
+            size_t tileElts,
             const HostData& hd,
             const DeviceBf16DeconElementRanges& dev)
-            : name_(std::move(name)),
-              maxSliceElts_(maxSliceElts),
-              hd_(hd),
-              dev_(dev)
+            : name_(std::move(name)), tileElts_(tileElts), hd_(hd), dev_(dev)
     {
     }
 
@@ -150,7 +147,7 @@ class Bf16DecodeCase : public KernelCase {
     void setup() override
     {
         plan_ = std::make_unique<openzl::gpu::Bf16DecodePlan>(
-                dev_.ranges().data(), dev_.numRanges(), maxSliceElts_);
+                dev_.ranges().data(), dev_.numRanges(), tileElts_);
     }
     void launch(cudaStream_t stream) override
     {
@@ -166,16 +163,20 @@ class Bf16DecodeCase : public KernelCase {
     }
     int blockSize() const override
     {
-        return openzl::gpu::bf16DeconDecodeLaunchInfo().blockSize;
+        return plan_ != nullptr
+                ? plan_->launchInfo().blockSize
+                : openzl::gpu::bf16DeconDecodeLaunchInfo().blockSize;
     }
     int maxActiveBlocksPerSM() const override
     {
-        return openzl::gpu::bf16DeconDecodeLaunchInfo().maxActiveBlocksPerSM;
+        return plan_ != nullptr
+                ? plan_->launchInfo().maxActiveBlocksPerSM
+                : openzl::gpu::bf16DeconDecodeLaunchInfo().maxActiveBlocksPerSM;
     }
 
    private:
     std::string name_;
-    size_t maxSliceElts_;
+    size_t tileElts_;
     const HostData& hd_;
     const DeviceBf16DeconElementRanges& dev_;
     std::unique_ptr<openzl::gpu::Bf16DecodePlan> plan_;
@@ -206,19 +207,19 @@ void runShape(
     const DeviceBf16DeconElementRanges misaligned(
             toHostElementRanges(hd.ranges), kMisaligned);
 
-    // The plan is built in setup(), so only the kernel launch is timed (the
-    // host peel and descriptor upload are one-time and excluded).
+    // The plan is built in setup(), so only the kernel launch is timed (run
+    // descriptor setup and upload are one-time and excluded).
     std::vector<std::unique_ptr<KernelCase>> cases;
     cases.push_back(
             std::make_unique<Bf16DecodeCase>(
                     "aligned",
-                    openzl::gpu::kBf16DefaultMaxSliceElts,
+                    openzl::gpu::kFloatDeconMaxTileElts,
                     hd,
                     aligned));
     cases.push_back(
             std::make_unique<Bf16DecodeCase>(
                     "misaligned",
-                    openzl::gpu::kBf16DefaultMaxSliceElts,
+                    openzl::gpu::kFloatDeconMaxTileElts,
                     hd,
                     misaligned));
 

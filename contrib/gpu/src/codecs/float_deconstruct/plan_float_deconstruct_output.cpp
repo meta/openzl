@@ -52,19 +52,20 @@ ZL_Report planFloatDeconstructOutputs(
     ZL_ERR_IF_NE(signFrac.eltWidth, signFracWidth, corruption);
     ZL_ERR_IF_NE(exponent.eltWidth, exponentWidth, corruption);
 
-    // Validates enough available storage
+    // Validates enough available storage. No valid frame holds a stream
+    // whose byte size overflows size_t, so an overflow means corruption.
     size_t signFracSize;
     ZL_ERR_IF(
             ZL_overflowMulST(
                     signFrac.numElts, signFrac.eltWidth, &signFracSize),
-            integerOverflow);
+            corruption);
     ZL_ERR_IF_LT(
             inputs[0].availableStorage.dataBytes, signFracSize, corruption);
     size_t exponentSize;
     ZL_ERR_IF(
             ZL_overflowMulST(
                     exponent.numElts, exponent.eltWidth, &exponentSize),
-            integerOverflow);
+            corruption);
     ZL_ERR_IF_LT(
             inputs[1].availableStorage.dataBytes, exponentSize, corruption);
 
@@ -74,7 +75,7 @@ ZL_Report planFloatDeconstructOutputs(
     size_t dataByteCapacity;
     ZL_ERR_IF(
             ZL_overflowMulST(exponent.numElts, outputWidth, &dataByteCapacity),
-            integerOverflow);
+            corruption);
 
     const CodecDecodeOutputPlan output{
         .shape = {
