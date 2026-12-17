@@ -292,7 +292,7 @@ ZL_INLINE bool ZL_addressIsPoisoned(const void* ptr)
 #    define ZL_HAS_BMI2 0
 #endif
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__AARCH64EL__) && defined(__ARM_NEON)
 #    define ZL_HAS_NEON 1
 #else
 #    define ZL_HAS_NEON 0
