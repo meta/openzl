@@ -4,6 +4,7 @@
 
 #include "contrib/gpu/src/checksum/cuda_checksum.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
+#include "contrib/gpu/src/codecs/zstd/decode_zstd_cuda.hpp"
 #include "openzl/common/wire_format.h"
 
 namespace openzl::gpu {
@@ -29,6 +30,7 @@ DeviceKernelTable cudaKernelTable()
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
+    setKernels(table[ZL_StandardTransformID_zstd], zstdCudaKernels());
     return kernels;
 }
 
