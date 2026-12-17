@@ -15,11 +15,12 @@ namespace zstrong::thrift {
 // thrift_parsers.cpp and simply take successor graphs as arguments (dependency
 // injection). This would mean deprecating most of the symbols in this header.
 
-constexpr int kMinFormatVersionEncode         = 10;
-constexpr int kMinFormatVersionDecode         = 10;
-constexpr int kMinFormatVersionEncodeTulipV2  = 12;
-constexpr int kMinFormatVersionEncodeClusters = 12;
-constexpr int kMinFormatVersionStringVSF      = 14;
+constexpr int kMinFormatVersionEncode                   = 10;
+constexpr int kMinFormatVersionDecode                   = 10;
+constexpr int kMinFormatVersionEncodeTulipV2            = 12;
+constexpr int kMinFormatVersionEncodeClusters           = 12;
+constexpr int kMinFormatVersionStringVSF                = 14;
+constexpr int kMinFormatVersionTulipV2TrailingSeparator = 28;
 
 enum ThriftTransformIDs : ZL_IDType {
     kThriftCompactConfigurable = 1002,
