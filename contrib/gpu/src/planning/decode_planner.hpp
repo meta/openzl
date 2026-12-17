@@ -25,7 +25,8 @@ struct StreamPlanningBytes {
  * because @c buildDecodeInfo reads the frame header. @c transformHeaders_h
  * contains the codec headers used during planning. It must remain valid until
  * planning returns, and while a @c DecodeInfo or @c BoundDecode built from the
- * chunk is in use, because their codec headers point into it.
+ * chunk is in use, because their codec headers and planning bytes point into
+ * it.
  */
 struct PreparedGpuChunkView {
     /// Non-null prepared context with frame, producer, and stream metadata.

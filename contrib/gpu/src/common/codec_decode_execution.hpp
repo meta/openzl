@@ -22,6 +22,13 @@ struct InputStreamInfo {
     StreamShape shape{};
     /// Bytes readable in the input's data and string-length regions.
     StreamStorageSize availableStorage{};
+    /// The first bytes of the input, as in
+    /// @c StreamPlanningInput::planningPrefix_h. A kernel's @c accepts,
+    /// @c measure, and @c describe can read them.
+    poly::span<const std::byte> planningPrefix_h;
+    /// The last bytes of the input, as in
+    /// @c StreamPlanningInput::planningSuffix_h, with the same use.
+    poly::span<const std::byte> planningSuffix_h;
 };
 
 /** One decoder output, as a kernel sees it before it has an address. */
@@ -297,6 +304,8 @@ struct DecodeKernel {
      * @p descriptors_h holds all shard descriptors concatenated in shard
      * order, is non-empty, starts at a multiple of @c BatchChoices::alignment,
      * and may be reused after this function returns.
+     * @p descriptors_h points to pageable host memory that @c describe filled.
+     *
      * @p scratch_d points to @p scratchBytes bytes laid out per
      * @c BatchChoices and remains valid until the work completes. Its prefix
      * reserves space for the descriptors if the kernel copies them to device

@@ -52,8 +52,8 @@ std::vector<size_t> chunkPositionsInFrames(
  * Describes every codec run of @p plan for its kernel.
  *
  * @param chunks The chunks that @c planDecode received. Their decode contexts
- * must be valid during the call, and their staged transform headers must
- * outlive the result.
+ * must be valid during the call, and their staged transform headers and stream
+ * planning bytes must outlive the result.
  * @returns The info; @c temporaryLibraryLimitation if the plan has a string
  * stream; or @c allocation if an allocation fails.
  */
