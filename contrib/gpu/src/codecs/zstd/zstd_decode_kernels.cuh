@@ -54,17 +54,24 @@ cudaError_t getTwoWarpKernelAttributesForTesting(
 /// @p budget.
 size_t decodeScratchBytes(size_t numFrames, const ZstdScratchBudget& budget);
 
-/// The pipeline budget of one frame of @p dstSize content bytes.
-ZstdScratchBudget frameScratchBudget(size_t dstSize);
+/// The pipeline budget of one frame of @p dstSize content bytes, with the
+/// positions of the pointer-jump state if @p dstSize is at least
+/// @p jumpMinBytes.
+ZstdScratchBudget frameScratchBudget(size_t dstSize, uint64_t jumpMinBytes);
 
 /**
  * Enqueues the decode of @p numFrames frames whose descriptors are already in
  * device memory at @p frames_d. Writes one ZstdFrameStatus per frame to
  * @p statuses_d, and reports each frame whose final status is not ok to
- * @p failure. @p maxDstSize bounds every frame's dstSize and chooses the
- * decode path. @p budget is the sum of frameScratchBudget of every frame,
- * and @p scratch_d holds at least decodeScratchBytes(numFrames, budget)
- * bytes.
+ * @p failure. @p maxDstSize bounds every frame's dstSize and
+ * chooses the
+ * decode path. @p budget is the sum of frameScratchBudget of every frame with
+ * @p jumpMinBytes, and @p scratch_d holds at least
+ * decodeScratchBytes(numFrames, budget) bytes. If @p budget has jump
+ * positions, and they and one tile of 4096 positions fit in 32 bits, the
+ * block pipeline resolves the matches of its frames of at least
+ * @p jumpMinBytes content bytes by pointer jumping. It executes the other
+ * frames serially.
  */
 cudaError_t launchDecodeFrames(
         const ZstdFrame* frames_d,
@@ -75,6 +82,7 @@ cudaError_t launchDecodeFrames(
         FailureOutputs failure,
         void* scratch_d,
         size_t scratchBytes,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        uint64_t jumpMinBytes);
 
 } // namespace openzl::gpu::zstd

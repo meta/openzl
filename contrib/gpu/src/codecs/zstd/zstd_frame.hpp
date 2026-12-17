@@ -49,14 +49,57 @@ struct ZstdFrame {
 struct ZstdScratchBudget {
     uint64_t blocks = 0;
     uint64_t seqs   = 0;
+    /// Positions of the pointer-jump state: the content size of each frame
+    /// that resolves its matches by pointer jumping, rounded up to a multiple
+    /// of 4, and at least 4. A frame below the jump minimum of its launch
+    /// takes none. A batch without them, or with 2^32 - 4096 or more,
+    /// executes its sequences serially.
+    uint64_t jumpPositions = 0;
 
     constexpr ZstdScratchBudget& operator+=(const ZstdScratchBudget& other)
     {
         blocks += other.blocks;
         seqs += other.seqs;
+        jumpPositions += other.jumpPositions;
         return *this;
     }
 };
+
+/**
+ * How the block pipeline of the zstd decoder copies the matches of a launch.
+ * The other decode paths always execute the sequences of a frame in order.
+ */
+enum class ZstdMatchResolution {
+    /// One warp per frame executes the sequences of the frame in order. It
+    /// takes the least scratch and memory traffic.
+    serial,
+    /// The default. Each frame of at least kZstdPointerJumpMinBytes content
+    /// bytes resolves its matches by pointer jumping: every match byte points
+    /// to its source byte, and one kernel follows each pointer chain to its
+    /// literal byte and copies that byte, for all bytes of these frames at
+    /// the same time. Smaller frames execute serially in the same launch.
+    /// This lowers the latency of a call with large zstd frames, and adds
+    /// about 5 bytes of scratch per content byte of each jumping frame. A
+    /// launch whose jump positions do not fit in 32 bits executes serially
+    /// (ZstdScratchBudget::jumpPositions).
+    pointerJump,
+};
+
+/// The smallest frame, in content bytes, that ZstdMatchResolution::pointerJump
+/// resolves by pointer jumping.
+constexpr uint64_t kZstdPointerJumpMinBytes = 16 * 1024;
+
+/// A jump minimum that no frame reaches: every frame executes serially.
+constexpr uint64_t kZstdNoPointerJump = UINT64_MAX;
+
+/// The jump minimum of @p resolution: the smallest frame, in content bytes,
+/// that resolves its matches by pointer jumping.
+constexpr uint64_t zstdJumpMinBytes(ZstdMatchResolution resolution)
+{
+    return resolution == ZstdMatchResolution::pointerJump
+            ? kZstdPointerJumpMinBytes
+            : kZstdNoPointerJump;
+}
 
 /// Decode result of one frame, written by the device.
 enum class ZstdFrameStatus : uint32_t {

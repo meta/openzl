@@ -4,6 +4,8 @@
 
 #include <algorithm>
 
+#include <cuda/atomic>
+
 #include "contrib/gpu/src/codecs/zstd/zstd_device.cuh"
 #include "contrib/gpu/src/common/cuda_launch.cuh"
 #include "contrib/gpu/src/common/failure_word.cuh"
@@ -1961,15 +1963,17 @@ blockLiterals(const ZstdFrame& f, const BlockDesc& b)
 
 /// Indices into `Pipeline::counters_d`.
 enum : int {
-    kCountSeqBlocks   = 0, // entries of `seqBlocks`
-    kCountLitBlocks   = 1, // entries of `litBlocks`
-    kCountFallback    = 2, // entries of `fallback`
-    kCursorLit        = 3, // next `litBlocks` entry for a literals warp
-    kCursorExec       = 4, // next frame for an execution warp
-    kCountHufBlocks   = 5, // entries of `hufBlocks`
-    kCursorHuf        = 6, // next `hufBlocks` entry for a Huffman warp
-    kCountPlaceBlocks = 7, // entries of `placeBlocks`
-    kCursorPlace      = 8, // next `placeBlocks` entry for a placement warp
+    kCountSeqBlocks   = 0,  // entries of `seqBlocks`
+    kCountLitBlocks   = 1,  // entries of `litBlocks`
+    kCountFallback    = 2,  // entries of `fallback`
+    kCursorLit        = 3,  // next `litBlocks` entry for a literals warp
+    kCursorExec       = 4,  // next frame for an execution warp
+    kCountHufBlocks   = 5,  // entries of `hufBlocks`
+    kCursorHuf        = 6,  // next `hufBlocks` entry for a Huffman warp
+    kCountPlaceBlocks = 7,  // entries of `placeBlocks`
+    kCursorPlace      = 8,  // next `placeBlocks` entry for a placement warp
+    kCursorJumpBlock  = 9,  // next `seqBlocks` entry for a pointer-jump CTA
+    kCursorJumpTile   = 10, // next tile of the pointer-jump resolution
     kNumCounters      = 16,
 };
 
@@ -2014,6 +2018,20 @@ __host__ __device__ constexpr uint64_t blockBudgetFor(uint64_t dstSize)
 __host__ __device__ constexpr uint64_t seqBudgetFor(uint64_t dstSize)
 {
     return dstSize / 3 + 64;
+}
+
+/// Positions of the pointer-jump state of a frame of @p dstSize content
+/// bytes, in a launch whose frames of at least @p jumpMinBytes jump: the
+/// content size, rounded up to a multiple of 4, and at least 4. A frame below
+/// the minimum takes none and executes serially.
+__host__ __device__ constexpr uint64_t jumpPositionsOfFrame(
+        uint64_t dstSize,
+        uint64_t jumpMinBytes)
+{
+    if (dstSize < jumpMinBytes) {
+        return 0;
+    }
+    return dstSize == 0 ? 4 : (dstSize + 3) / 4 * 4;
 }
 
 /// Table source of one sequence symbol type, after Repeat_Mode resolution.
@@ -3221,12 +3239,22 @@ __device__ bool executeFrame(
     return true;
 }
 
+/// Whether frame @p fi resolves its matches by pointer jumping: its range
+/// of the pointer-jump state (@p base, see JumpState) holds its content.
+__device__ __forceinline__ bool
+isJumpFrame(const uint32_t* base, uint32_t fi, size_t dstSize)
+{
+    return base != nullptr && dstSize != 0
+            && base[fi + 1] - base[fi] >= dstSize;
+}
+
 // Request 16 resident CTAs per SM for high occupancy.
 template <int kWarp>
 __global__ void __launch_bounds__(kWarp, 16) executeFramesKernel(
         const ZstdFrame* __restrict__ frames,
         uint32_t numFrames,
         Pipeline pl,
+        const uint32_t* __restrict__ jumpBases,
         uint32_t* __restrict__ statuses,
         FailureOutputs failure)
 {
@@ -3247,7 +3275,10 @@ __global__ void __launch_bounds__(kWarp, 16) executeFramesKernel(
             continue;
         }
         const ZstdFrame f = frames[fi];
-        const bool ok     = executeFrame<kWarp>(f, fi, pl, win, lane);
+        if (isJumpFrame(jumpBases, fi, f.dstSize)) {
+            continue;
+        }
+        const bool ok = executeFrame<kWarp>(f, fi, pl, win, lane);
         if (!ok && lane == 0) {
             writeFinalStatus(
                     statuses, fi, ZstdFrameStatus::corruption, f, failure);
@@ -3849,6 +3880,493 @@ __global__ void __launch_bounds__(2 * kWarp) decodeFramesTwoWarpKernel(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Match resolution by pointer jumping (ZstdMatchResolution::pointerJump).
+//
+// After the sequence decode, the output position of every literal and match
+// byte is known. A literal byte is final once it is copied. A match byte at
+// position p equals the byte at p - offset, which is a literal byte or
+// another match byte, always at a lower position of the same frame. So every
+// match byte has a chain of earlier positions that ends at a literal byte.
+// The pointer array holds, for each position, a position with the same byte:
+// the position itself for a literal byte, the source for a match byte.
+//
+// - jumpBlocksKernel copies the literals of each block to their final
+//   positions and writes the pointer of each match byte, one CTA per block.
+//   An overlapping match (offset < length) points every byte into the period
+//   before the match, so no chain runs inside one match.
+// - jumpResolveKernel follows the chain of each match byte to its literal
+//   byte, writes that position back as the byte's pointer, and copies the
+//   byte. CTAs take tiles in position order, so most chains soon meet a
+//   pointer that an earlier tile already resolved.
+//
+// A thread never waits for another thread: it reads whatever pointer is
+// there. Every pointer value that a thread can read, old or new, is a
+// position with the same byte, so a stale read only makes a chain longer.
+// Pointers only point down, and a literal pointer never changes, so every
+// chain ends. Frame-local: offsets are checked against the frame position
+// before any pointer is written.
+// -----------------------------------------------------------------------------
+
+/**
+ * Scratch of the pointer-jump resolution, kept separate from Pipeline so the
+ * scan kernel's by-value Pipeline parameter stays small. ptr_d holds the
+ * source position of
+ * each output position, stage_d the staged Huffman literals of each block
+ * (by output position), and rep_d the repeat offsets at each block start
+ * (3 per block). positions is a multiple of 4.
+ */
+struct JumpState {
+    uint32_t* ptr_d;
+    uint8_t* stage_d;
+    uint32_t* rep_d;
+    uint32_t positions;
+    /// First position of each frame, then the end of the last frame. A
+    /// frame whose range is shorter than its content executes its sequences
+    /// on one warp instead (isJumpFrame).
+    uint32_t* base_d;
+    /// The smallest frame that takes positions (jumpPositionsOfFrame).
+    uint64_t jumpMinBytes;
+};
+
+/// The first position of frame @p fi in the pointer array.
+__device__ __forceinline__ uint32_t jumpBase(const JumpState& js, uint32_t fi)
+{
+    return js.base_d[fi];
+}
+
+/**
+ * Writes the first position of each frame: an exclusive sum of
+ * jumpPositionsOfFrame(), which the host budget of the batch holds. A frame
+ * below js.jumpMinBytes gets an empty range. A sum above js.positions stops
+ * at js.positions, so the frames after it get short ranges. A frame with a
+ * short range executes on one warp. One CTA of kBaseThreads.
+ */
+__global__ void jumpBasesKernel(
+        const ZstdFrame* __restrict__ frames,
+        uint32_t numFrames,
+        JumpState js)
+{
+    __shared__ uint64_t sums[kBaseThreads];
+    const uint32_t t     = threadIdx.x;
+    const uint32_t run   = (numFrames + kBaseThreads - 1) / kBaseThreads;
+    const uint32_t first = min(numFrames, t * run);
+    const uint32_t end =
+            (uint32_t)min((uint64_t)numFrames, (uint64_t)first + run);
+    uint64_t mine = 0;
+    for (uint32_t i = first; i < end; ++i) {
+        mine += jumpPositionsOfFrame(frames[i].dstSize, js.jumpMinBytes);
+    }
+    sums[t] = mine;
+    __syncthreads();
+    for (uint32_t d = 1; d < kBaseThreads; d <<= 1) {
+        const uint64_t before = t >= d ? sums[t - d] : 0;
+        __syncthreads();
+        sums[t] += before;
+        __syncthreads();
+    }
+    uint64_t pos = sums[t] - mine;
+    for (uint32_t i = first; i < end; ++i) {
+        js.base_d[i] = (uint32_t)min(pos, (uint64_t)js.positions);
+        pos += jumpPositionsOfFrame(frames[i].dstSize, js.jumpMinBytes);
+    }
+    if (t == kBaseThreads - 1) {
+        js.base_d[numFrames] = (uint32_t)min(sums[t], (uint64_t)js.positions);
+    }
+}
+
+/// Makes every position a literal: its own source.
+__global__ void jumpInitKernel(JumpState js)
+{
+    const uint32_t quads = js.positions / 4;
+    uint4* const ptr4    = reinterpret_cast<uint4*>(js.ptr_d);
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < quads;
+         i += gridDim.x * blockDim.x) {
+        const uint32_t p = 4 * i;
+        ptr4[i]          = make_uint4(p, p + 1, p + 2, p + 3);
+    }
+}
+
+/**
+ * Writes the repeat offsets at the start of each block with sequences, as
+ * the serial execution resolves them, one warp per frame. The lanes load 32
+ * blocks at a time; the resolution then runs block by block on every lane.
+ */
+template <int kWarp>
+__global__ void __launch_bounds__(kWarp) jumpRepKernel(
+        uint32_t numFrames,
+        const ZstdFrame* __restrict__ frames,
+        Pipeline pl,
+        JumpState js,
+        const uint32_t* __restrict__ statuses)
+{
+    using W        = WarpOps<kWarp>;
+    const int lane = static_cast<int>(threadIdx.x);
+    for (uint32_t fi = blockIdx.x; fi < numFrames; fi += gridDim.x) {
+        if (statuses[fi] != (uint32_t)ZstdFrameStatus::ok
+            || !isJumpFrame(js.base_d, fi, frames[fi].dstSize)) {
+            continue;
+        }
+        const uint32_t numBlocks = pl.scans_d[fi].numBlocks;
+        const uint32_t base      = pl.blockBase_d[fi];
+        uint32_t rep[3]          = { 1, 4, 8 };
+        for (uint32_t k0 = 0; k0 < numBlocks; k0 += kWarp) {
+            bool seqs    = false;
+            uint32_t fr0 = 0;
+            uint32_t fr1 = 0;
+            uint32_t fr2 = 0;
+            if (k0 + lane < numBlocks) {
+                const BlockDesc& b = pl.blocks_d[base + k0 + lane];
+                seqs               = b.type == kBlockCompressed && b.nbSeq != 0;
+                fr0                = b.finalRep[0];
+                fr1                = b.finalRep[1];
+                fr2                = b.finalRep[2];
+            }
+            const uint32_t n = min((uint32_t)kWarp, numBlocks - k0);
+            for (uint32_t j = 0; j < n; ++j) {
+                if (!W::shfl(seqs, j)) {
+                    continue;
+                }
+                if ((uint32_t)lane == j) {
+                    uint32_t* const out =
+                            js.rep_d + 3 * (size_t)(base + k0 + j);
+                    out[0] = rep[0];
+                    out[1] = rep[1];
+                    out[2] = rep[2];
+                }
+                const uint32_t r0 =
+                        resolveRep(W::shfl(fr0, j), rep[0], rep[1], rep[2]);
+                const uint32_t r1 =
+                        resolveRep(W::shfl(fr1, j), rep[0], rep[1], rep[2]);
+                const uint32_t r2 =
+                        resolveRep(W::shfl(fr2, j), rep[0], rep[1], rep[2]);
+                rep[0] = r0;
+                rep[1] = r1;
+                rep[2] = r2;
+            }
+        }
+    }
+}
+
+/// Copies the literal runs of a prepared sub-batch to their final bytes.
+/// The source never overlaps the block's output region.
+template <int kWarp>
+__device__ __forceinline__ void jumpCopyLiterals(
+        const SubBatch& sb,
+        uint8_t* blockOut,
+        const LiteralSource& lits,
+        int lane)
+{
+    using W = WarpOps<kWarp>;
+    if (sb.ll <= kLaneCopyMax) {
+        if (lits.rle) {
+            laneFill(blockOut + sb.pos, lits.rleByte, sb.ll);
+        } else {
+            laneCopy(blockOut + sb.pos, lits.ptr + sb.lp, sb.ll);
+        }
+    }
+    typename W::Mask longMask = W::ballot(sb.ll > kLaneCopyMax);
+    while (longMask) {
+        const int j      = W::ffs(longMask) - 1;
+        const uint32_t p = W::shfl(sb.pos, j);
+        const uint32_t q = W::shfl(sb.lp, j);
+        const uint32_t n = W::shfl(sb.ll, j);
+        if (lits.rle) {
+            warpFill<kWarp>(blockOut + p, lits.rleByte, n, lane);
+        } else {
+            warpCopyForward<kWarp>(
+                    blockOut + p, lits.ptr + q, n, lane, lits.lo, lits.hi);
+        }
+        longMask &= longMask - 1;
+    }
+}
+
+/// Writes the source pointer of every match byte of a prepared sub-batch.
+/// @p blockPtr is the pointer array at the block start, which is position
+/// @p blockPos.
+template <int kWarp>
+__device__ __forceinline__ void jumpWriteMatches(
+        const SubBatch& sb,
+        uint32_t* blockPtr,
+        uint32_t blockPos,
+        int lane)
+{
+    using W = WarpOps<kWarp>;
+    if (sb.ml <= kLaneCopyMax) {
+        const uint32_t src = blockPos + sb.mpos - sb.off;
+        uint32_t* const p  = blockPtr + sb.mpos;
+        if (sb.off >= sb.ml) {
+            for (uint32_t k = 0; k < sb.ml; ++k) {
+                p[k] = src + k;
+            }
+        } else {
+            uint32_t j = 0;
+            for (uint32_t k = 0; k < sb.ml; ++k) {
+                p[k] = src + j;
+                j    = j + 1 == sb.off ? 0 : j + 1;
+            }
+        }
+    }
+    typename W::Mask longMask = W::ballot(sb.ml > kLaneCopyMax);
+    while (longMask) {
+        const int j         = W::ffs(longMask) - 1;
+        const uint32_t mpos = W::shfl(sb.mpos, j);
+        const uint32_t off  = W::shfl(sb.off, j);
+        const uint32_t n    = W::shfl(sb.ml, j);
+        const uint32_t src  = blockPos + mpos - off;
+        uint32_t* const p   = blockPtr + mpos;
+        for (uint32_t k = (uint32_t)lane; k < n; k += kWarp) {
+            p[k] = src + (off >= n ? k : k % off);
+        }
+        longMask &= longMask - 1;
+    }
+}
+
+/// Warps of a jumpBlocksKernel CTA, which takes one block at a time.
+constexpr int kJumpBlockWarps = 8;
+
+/**
+ * Copies the literals of each block with sequences to their final bytes and
+ * writes the pointers of its match bytes, one CTA per block. The warps take
+ * 32 sequences each, kJumpBlockWarps runs of 32 at a time, and share their
+ * output and literal totals, so each warp knows where its sequences start.
+ * Each warp checks its sequences as the serial execution does
+ * (prepareSubBatch), and writes only after its own check passes.
+ */
+template <int kWarp>
+__global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
+        const ZstdFrame* __restrict__ frames,
+        Pipeline pl,
+        JumpState js,
+        uint32_t* __restrict__ statuses,
+        FailureOutputs failure)
+{
+    using W = WarpOps<kWarp>;
+    __shared__ uint32_t sWork;
+    __shared__ uint32_t sOk;
+    __shared__ uint32_t sOut[kJumpBlockWarps];
+    __shared__ uint32_t sLit[kJumpBlockWarps];
+    const int lane       = static_cast<int>(threadIdx.x) % kWarp;
+    const int warp       = static_cast<int>(threadIdx.x) / kWarp;
+    const uint32_t count = pl.counters_d[kCountSeqBlocks];
+    for (;;) {
+        if (threadIdx.x == 0) {
+            sWork = atomicAdd(&pl.counters_d[kCursorJumpBlock], 1u);
+            sOk   = 0;
+            if (sWork < count) {
+                const uint32_t fi = pl.blocks_d[pl.seqBlocks_d[sWork]].frame;
+                // Another CTA can mark the frame failed at any time, so one
+                // thread reads the status for the whole CTA.
+                sOk = statuses[fi] == (uint32_t)ZstdFrameStatus::ok
+                        && isJumpFrame(js.base_d, fi, frames[fi].dstSize);
+            }
+        }
+        __syncthreads();
+        const uint32_t w   = sWork;
+        const bool frameOk = sOk != 0;
+        __syncthreads();
+        if (w >= count) {
+            return;
+        }
+        if (!frameOk) {
+            continue;
+        }
+        const uint32_t gb       = pl.seqBlocks_d[w];
+        const BlockDesc& b      = pl.blocks_d[gb];
+        const uint32_t fi       = b.frame;
+        const ZstdFrame f       = frames[fi];
+        const uint32_t blockPos = jumpBase(js, fi) + b.outOff;
+        const bool placed       = b.placed != 0;
+        LiteralSource lits      = blockLiterals(f, b);
+        uint8_t* const op       = f.dst_d + b.outOff;
+        if (!placed && lits.inDst) {
+            // The literal runs move down over the literals of earlier runs,
+            // so they move from a staged copy.
+            uint8_t* const stage = js.stage_d + blockPos;
+            for (uint32_t i = threadIdx.x; i < b.litSize; i += blockDim.x) {
+                stage[i] = lits.ptr[i];
+            }
+            lits.ptr   = stage;
+            lits.inDst = false;
+            lits.lo    = stage;
+            lits.hi    = stage + b.litSize;
+        }
+        __syncthreads();
+        const uint32_t* const rep = js.rep_d + 3 * (size_t)gb;
+        const uint32_t rep0       = rep[0];
+        const uint32_t rep1       = rep[1];
+        const uint32_t rep2       = rep[2];
+        const SeqLimits lim{ b.litSize, b.outSize - b.litSize, b.outOff };
+        const uint2* const seqs  = pl.seqs_d + pl.seqBase_d[fi] + b.seqStart;
+        uint32_t* const blockPtr = js.ptr_d + blockPos;
+        bool bad                 = false;
+        SubBatchCursor cur{ 0, 0 };
+        for (uint32_t round = 0; round < b.nbSeq;
+             round += kJumpBlockWarps * kWarp) {
+            const uint32_t first = round + (uint32_t)warp * kWarp;
+            const int n          = first < b.nbSeq
+                             ? (int)min((uint32_t)kWarp, b.nbSeq - first)
+                             : 0;
+            SubBatch sb{};
+            if (lane < n) {
+                uint32_t tagged = 0;
+                unpackSequence(seqs[first + lane], sb.ll, sb.ml, tagged);
+                sb.off = resolveRep(tagged, rep0, rep1, rep2);
+            }
+            const uint32_t outIncl = W::inclusiveSum(sb.ll + sb.ml, lane);
+            const uint32_t litIncl = W::inclusiveSum(sb.ll, lane);
+            if (lane == kWarp - 1) {
+                sOut[warp] = outIncl;
+                sLit[warp] = litIncl;
+            }
+            __syncthreads();
+            SubBatchCursor mine = cur;
+            for (int k = 0; k < kJumpBlockWarps; ++k) {
+                if (k < warp) {
+                    mine.out += sOut[k];
+                    mine.lit += sLit[k];
+                }
+                cur.out += sOut[k];
+                cur.lit += sLit[k];
+            }
+            // A failed check in the last round ends the block, as in the
+            // serial execution. The cursors add untrusted lengths in 32 bits,
+            // so after more failed rounds they can wrap back into the block
+            // and pass the checks of a later round.
+            if (__syncthreads_or(bad) != 0) {
+                bad = true;
+                break;
+            }
+            if (n == 0) {
+                continue;
+            }
+            if (!prepareSubBatch<kWarp>(sb, n, mine, lim, lane)) {
+                bad = true;
+                continue;
+            }
+            if (!placed) {
+                jumpCopyLiterals<kWarp>(sb, op, lits, lane);
+            }
+            jumpWriteMatches<kWarp>(sb, blockPtr, blockPos, lane);
+        }
+        bad = __syncthreads_or(bad) != 0;
+        if (bad) {
+            if (threadIdx.x == 0) {
+                writeFinalStatus(
+                        statuses,
+                        fi,
+                        ZstdFrameStatus::corruption,
+                        frames[fi],
+                        failure);
+            }
+            continue;
+        }
+        if (!placed) {
+            const uint32_t lastLits = b.litSize - cur.lit;
+            for (uint32_t i = threadIdx.x; i < lastLits; i += blockDim.x) {
+                op[cur.out + i] =
+                        lits.rle ? lits.rleByte : lits.ptr[cur.lit + i];
+            }
+        }
+    }
+}
+
+constexpr uint32_t kJumpTile = 4096;
+constexpr int kJumpThreads   = 256;
+
+/// The last frame in [@p lo, @p numFrames) whose first position is at or
+/// below @p pos. The first position of frame @p lo must be at or below
+/// @p pos. Frames with empty ranges share the first position of the next
+/// frame, so the search skips them.
+__device__ __forceinline__ uint32_t
+jumpFrameAt(const JumpState& js, uint32_t lo, uint32_t numFrames, uint32_t pos)
+{
+    uint32_t hi = numFrames;
+    while (hi - lo > 1) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (jumpBase(js, mid) <= pos) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/**
+ * Resolves every match byte of every frame: follows its pointer chain to a
+ * literal byte, stores that position as its pointer, and copies the byte.
+ * CTAs take tiles of kJumpTile positions in increasing order.
+ */
+__global__ void __launch_bounds__(kJumpThreads) jumpResolveKernel(
+        const ZstdFrame* __restrict__ frames,
+        uint32_t numFrames,
+        Pipeline pl,
+        JumpState js,
+        const uint32_t* __restrict__ statuses)
+{
+    __shared__ uint32_t tileShared;
+    const uint32_t numTiles = (js.positions + kJumpTile - 1) / kJumpTile;
+    uint32_t* const ptr     = js.ptr_d;
+    for (;;) {
+        if (threadIdx.x == 0) {
+            tileShared = atomicAdd(&pl.counters_d[kCursorJumpTile], 1u);
+        }
+        __syncthreads();
+        const uint32_t tile = tileShared;
+        __syncthreads();
+        if (tile >= numTiles) {
+            return;
+        }
+        const uint32_t start = tile * kJumpTile;
+        // The frame of the tile's first position.
+        uint32_t fi        = jumpFrameAt(js, 0, numFrames, start);
+        uint32_t frameBase = jumpBase(js, fi);
+        uint32_t frameEnd  = jumpBase(js, fi + 1);
+        uint8_t* dst       = frames[fi].dst_d;
+        size_t dstSize     = frames[fi].dstSize;
+        bool ok            = statuses[fi] == (uint32_t)ZstdFrameStatus::ok
+                && isJumpFrame(js.base_d, fi, dstSize);
+        const uint32_t tileEnd = min(start + kJumpTile, js.positions);
+        for (uint32_t g = start + threadIdx.x; g < tileEnd; g += kJumpThreads) {
+            // A search, not a walk: thousands of frames below the jump
+            // minimum can lie between two jumping frames.
+            if (g >= frameEnd && fi + 1 < numFrames) {
+                fi        = jumpFrameAt(js, fi + 1, numFrames, g);
+                frameBase = jumpBase(js, fi);
+                frameEnd  = jumpBase(js, fi + 1);
+                dst       = frames[fi].dst_d;
+                dstSize   = frames[fi].dstSize;
+                ok        = statuses[fi] == (uint32_t)ZstdFrameStatus::ok
+                        && isJumpFrame(js.base_d, fi, dstSize);
+            }
+            const uint32_t local = g - frameBase;
+            if (!ok || g >= frameEnd || local >= dstSize) {
+                continue;
+            }
+            // Other CTAs can shorten the chain. Both the old and the new
+            // pointer lead to the same literal, so relaxed access suffices.
+            using PointerRef =
+                    cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+            const PointerRef source(ptr[g]);
+            uint32_t q = source.load(cuda::memory_order_relaxed);
+            if (q == g) {
+                continue;
+            }
+            for (;;) {
+                const uint32_t r =
+                        PointerRef(ptr[q]).load(cuda::memory_order_relaxed);
+                if (r == q) {
+                    break;
+                }
+                q = r;
+            }
+            source.store(q, cuda::memory_order_relaxed);
+            dst[local] = dst[q - frameBase];
+        }
+    }
+}
+
 } // namespace
 
 namespace {
@@ -3873,8 +4391,24 @@ struct PipelineLayout {
     size_t placeBlocks;
     size_t fallback;
     size_t counters;
+    size_t jumpPtr; // with pointer jumping only, else 0
+    size_t jumpStage;
+    size_t jumpRep;
+    size_t jumpBase;
+    size_t jumpPositions;
     size_t total;
 };
+
+/// Positions of the pointer array for @p budget, or 0 if the batch executes
+/// its sequences serially: the budget has no jump positions, or the
+/// positions do not fit in 32 bits. jumpInitKernel initializes groups of 4
+/// positions, so a caller's budget rounds down to a multiple of 4. A frame
+/// whose range the rounding cuts executes serially (isJumpFrame).
+size_t jumpPositionsFor(const ZstdScratchBudget& budget)
+{
+    const uint64_t positions = budget.jumpPositions & ~uint64_t{ 3 };
+    return positions < (1ull << 32) - kJumpTile ? positions : 0;
+}
 
 /// The regions for @p numFrames frames whose budgets add up to @p budget. Each
 /// region grows linearly with its count, so the layouts of the parts of a
@@ -3905,8 +4439,96 @@ PipelineLayout pipelineLayout(size_t numFrames, const ZstdScratchBudget& budget)
     off += alignUp(numFrames * sizeof(uint32_t));
     l.counters = off;
     off += alignUp(kNumCounters * sizeof(uint32_t));
+    l.jumpPositions = jumpPositionsFor(budget);
+    if (l.jumpPositions != 0) {
+        l.jumpPtr = off;
+        off += alignUp(l.jumpPositions * sizeof(uint32_t));
+        l.jumpStage = off;
+        off += alignUp(l.jumpPositions);
+        l.jumpRep = off;
+        off += alignUp(3 * budget.blocks * sizeof(uint32_t));
+        l.jumpBase = off;
+        off += alignUp((numFrames + 1) * sizeof(uint32_t));
+    }
     l.total = off;
     return l;
+}
+
+/// Launches the pointer-jump match resolution of a pipeline batch.
+cudaError_t launchPointerJump(
+        const ZstdFrame* frames_d,
+        uint32_t numFrames,
+        const Pipeline& pl,
+        const JumpState& js,
+        uint32_t* statuses_d,
+        FailureOutputs failure,
+        int numSMs,
+        cudaStream_t stream)
+{
+    cudaError_t err;
+    int blocksPerSM  = 0;
+    int resolvePerSM = 0;
+    if ((err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                 &blocksPerSM,
+                 jumpBlocksKernel<kWarpSize>,
+                 kJumpBlockWarps * kWarpSize,
+                 0))
+                != cudaSuccess
+        || (err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &resolvePerSM, jumpResolveKernel, kJumpThreads, 0))
+                != cudaSuccess) {
+        return err;
+    }
+    constexpr uint32_t kInitThreads = 256;
+    const uint32_t quads            = js.positions / 4;
+    const uint32_t initGrid         = std::min<uint32_t>(
+            (quads + kInitThreads - 1) / kInitThreads, (uint32_t)numSMs * 16);
+    const uint32_t blocksGrid = std::min<uint32_t>(
+            pl.totalBlocks,
+            (uint32_t)numSMs * (uint32_t)std::max(1, blocksPerSM));
+    const uint32_t numTiles    = (js.positions + kJumpTile - 1) / kJumpTile;
+    const uint32_t resolveGrid = std::min<uint32_t>(
+            numTiles, (uint32_t)numSMs * (uint32_t)std::max(1, resolvePerSM));
+    if ((err = launchKernel(
+                 jumpInitKernel, initGrid, kInitThreads, 0, stream, js))
+                != cudaSuccess
+        || (err = launchKernel(
+                    jumpRepKernel<kWarpSize>,
+                    std::min<uint32_t>(numFrames, (uint32_t)numSMs * 32),
+                    kWarpSize,
+                    0,
+                    stream,
+                    numFrames,
+                    frames_d,
+                    pl,
+                    js,
+                    statuses_d))
+                != cudaSuccess
+        || (err = launchKernel(
+                    jumpBlocksKernel<kWarpSize>,
+                    std::max(1u, blocksGrid),
+                    kJumpBlockWarps * kWarpSize,
+                    0,
+                    stream,
+                    frames_d,
+                    pl,
+                    js,
+                    statuses_d,
+                    failure))
+                != cudaSuccess) {
+        return err;
+    }
+    return launchKernel(
+            jumpResolveKernel,
+            std::max(1u, resolveGrid),
+            kJumpThreads,
+            0,
+            stream,
+            frames_d,
+            numFrames,
+            pl,
+            js,
+            statuses_d);
 }
 
 DecodePath gDecodePath = DecodePath::automatic;
@@ -4086,6 +4708,7 @@ cudaError_t launchPipeline(
         const ZstdFrame* frames_d,
         uint32_t numFrames,
         const Pipeline& pl,
+        const JumpState& js,
         uint32_t* statuses_d,
         FailureOutputs failure,
         int numSMs,
@@ -4221,19 +4844,48 @@ cudaError_t launchPipeline(
                 != cudaSuccess) {
         return err;
     }
+    if (js.ptr_d != nullptr
+        && (err = launchKernel(
+                    jumpBasesKernel,
+                    1,
+                    kBaseThreads,
+                    0,
+                    stream,
+                    frames_d,
+                    numFrames,
+                    js))
+                != cudaSuccess) {
+        return err;
+    }
     const uint32_t execResident =
             (uint32_t)(numSMs * (execPerSM > 0 ? execPerSM : 1));
-    return launchKernel(
-            executeFramesKernel<kWarpSize>,
-            std::min(numFrames, execResident),
-            kWarpSize,
-            kWindowBytes,
-            stream,
-            frames_d,
-            numFrames,
-            pl,
-            statuses_d,
-            failure);
+    if ((err = launchKernel(
+                 executeFramesKernel<kWarpSize>,
+                 std::min(numFrames, execResident),
+                 kWarpSize,
+                 kWindowBytes,
+                 stream,
+                 frames_d,
+                 numFrames,
+                 pl,
+                 static_cast<const uint32_t*>(js.base_d),
+                 statuses_d,
+                 failure))
+        != cudaSuccess) {
+        return err;
+    }
+    if (js.ptr_d != nullptr) {
+        return launchPointerJump(
+                frames_d,
+                numFrames,
+                pl,
+                js,
+                statuses_d,
+                failure,
+                numSMs,
+                stream);
+    }
+    return cudaSuccess;
 }
 
 } // namespace
@@ -4270,9 +4922,11 @@ size_t decodeScratchBytes(size_t numFrames, const ZstdScratchBudget& budget)
     return pipelineLayout(numFrames, budget).total;
 }
 
-ZstdScratchBudget frameScratchBudget(size_t dstSize)
+ZstdScratchBudget frameScratchBudget(size_t dstSize, uint64_t jumpMinBytes)
 {
-    return { .blocks = blockBudgetFor(dstSize), .seqs = seqBudgetFor(dstSize) };
+    return { .blocks        = blockBudgetFor(dstSize),
+             .seqs          = seqBudgetFor(dstSize),
+             .jumpPositions = jumpPositionsOfFrame(dstSize, jumpMinBytes) };
 }
 
 cudaError_t launchDecodeFrames(
@@ -4284,7 +4938,8 @@ cudaError_t launchDecodeFrames(
         FailureOutputs failure,
         void* scratch_d,
         size_t scratchBytes,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        uint64_t jumpMinBytes)
 {
     if (numFrames == 0) {
         return cudaSuccess;
@@ -4345,6 +5000,15 @@ cudaError_t launchDecodeFrames(
     pl.seqBase_d   = reinterpret_cast<uint64_t*>(scratchBase_d + l.seqBase);
     pl.totalBlocks = (uint32_t)budget.blocks;
     pl.totalSeqs   = budget.seqs;
+    JumpState js{};
+    if (l.jumpPositions != 0) {
+        js.ptr_d     = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpPtr);
+        js.stage_d   = scratchBase_d + l.jumpStage;
+        js.rep_d     = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpRep);
+        js.positions = (uint32_t)l.jumpPositions;
+        js.base_d    = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpBase);
+        js.jumpMinBytes = jumpMinBytes;
+    }
 
     err = cudaMemsetAsync(
             pl.counters_d, 0, kNumCounters * sizeof(uint32_t), stream);
@@ -4396,7 +5060,14 @@ cudaError_t launchDecodeFrames(
                 stream);
     } else {
         err = launchPipeline(
-                frames_d, numFrames, pl, statuses_d, failure, numSMs, stream);
+                frames_d,
+                numFrames,
+                pl,
+                js,
+                statuses_d,
+                failure,
+                numSMs,
+                stream);
     }
     if (err != cudaSuccess) {
         return err;

@@ -71,6 +71,8 @@ struct Options {
     bool latencyAll = false; // latency rows for every selected dataset
     openzl::gpu::zstd::DecodePath path =
             openzl::gpu::zstd::DecodePath::automatic;
+    openzl::gpu::ZstdMatchResolution matchResolution =
+            openzl::gpu::ZstdMatchResolution::pointerJump;
     std::string cacheDir; // empty: no cache
 };
 
@@ -416,7 +418,9 @@ Batch makeBatch(const Dataset& ds, size_t count, const Options& opt)
         b.totalOut += f.content.size();
         b.totalComp += f.frame.size();
         b.maxOut = std::max(b.maxOut, f.content.size());
-        b.budget += openzl::gpu::zstdFrameScratchBudget(f.content.size());
+        b.budget += openzl::gpu::zstdFrameScratchBudget(
+                f.content.size(),
+                openzl::gpu::zstdJumpMinBytes(opt.matchResolution));
     }
     std::vector<uint8_t> comp_h(compBytes, 0);
     for (size_t i = 0; i < count; ++i) {
@@ -464,7 +468,7 @@ Batch makeBatch(const Dataset& ds, size_t count, const Options& opt)
     return b;
 }
 
-void runDecode(Batch& b, cudaStream_t s)
+void runDecode(const Options& opt, Batch& b, cudaStream_t s)
 {
     const ZL_Report r = openzl::gpu::decodeZstdFramesDeviceCuda(
             b.frames_d.get(),
@@ -478,7 +482,8 @@ void runDecode(Batch& b, cudaStream_t s)
                                          .reports_d = b.reports_d.get() },
             b.scratch_d.get(),
             b.scratchBytes,
-            s);
+            s,
+            openzl::gpu::zstdJumpMinBytes(opt.matchResolution));
     if (ZL_isError(r)) {
         fprintf(stderr, "decodeZstdFramesDeviceCuda failed\n");
         std::exit(1);
@@ -512,11 +517,12 @@ double medianMs(const Options& opt, cudaStream_t s, Launch&& launch)
 
 /// Decodes @p b on @p s, then checks every frame's status and output.
 /// @returns The number of bad frames.
-size_t verifyOutputs(const Dataset& ds, Batch& b, cudaStream_t s)
+size_t
+verifyOutputs(const Options& opt, const Dataset& ds, Batch& b, cudaStream_t s)
 {
     std::vector<uint8_t> out_h(b.outBytes);
     ZL_CUDA_CHECK(cudaMemset(b.out_d.get(), 0xA5, out_h.size()));
-    runDecode(b, s);
+    runDecode(opt, b, s);
     ZL_CUDA_CHECK(cudaStreamSynchronize(s));
     ZL_CUDA_CHECK(cudaMemcpy(
             out_h.data(), b.out_d.get(), out_h.size(), cudaMemcpyDeviceToHost));
@@ -551,10 +557,10 @@ size_t throughputRow(const Options& opt, const Dataset& ds)
     }
     Batch b                = makeBatch(ds, count, opt);
     const cudaStream_t s   = 0;
-    const size_t badFrames = opt.verify ? verifyOutputs(ds, b, s) : 0;
+    const size_t badFrames = opt.verify ? verifyOutputs(opt, ds, b, s) : 0;
     const std::string bad =
             badFrames == 0 ? "" : " BAD " + std::to_string(badFrames);
-    const double ms = medianMs(opt, s, [&] { runDecode(b, s); });
+    const double ms = medianMs(opt, s, [&] { runDecode(opt, b, s); });
     printf("| %-28s | %6zu | %6.2f | %8.2f |%s\n",
            ds.name.c_str(),
            count,
@@ -574,11 +580,11 @@ size_t latencyRows(const Options& opt, const Dataset& ds)
         }
         Batch b                = makeBatch(ds, count, opt);
         const cudaStream_t s   = 0;
-        const size_t badFrames = opt.verify ? verifyOutputs(ds, b, s) : 0;
+        const size_t badFrames = opt.verify ? verifyOutputs(opt, ds, b, s) : 0;
         badTotal += badFrames;
         const std::string bad =
                 badFrames == 0 ? "" : " BAD " + std::to_string(badFrames);
-        const double ms = medianMs(opt, s, [&] { runDecode(b, s); });
+        const double ms = medianMs(opt, s, [&] { runDecode(opt, b, s); });
         printf("| %-28s | %5zu | %9.1f |%s\n",
                ds.name.c_str(),
                count,
@@ -773,6 +779,17 @@ Options parseArgs(int argc, char** argv)
                 opt.path = DecodePath::automatic;
             } else {
                 fprintf(stderr, "unknown --path: %s\n", v.c_str());
+                std::exit(1);
+            }
+        } else if (a == "--match-resolution") {
+            const std::string v = requireArg("--match-resolution");
+            if (v == "default" || v == "pointer-jump") {
+                opt.matchResolution =
+                        openzl::gpu::ZstdMatchResolution::pointerJump;
+            } else if (v == "serial") {
+                opt.matchResolution = openzl::gpu::ZstdMatchResolution::serial;
+            } else {
+                fprintf(stderr, "unknown --match-resolution: %s\n", v.c_str());
                 std::exit(1);
             }
         } else if (a == "--out-slack") {

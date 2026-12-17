@@ -2,17 +2,18 @@
 
 #pragma once
 
+#include "contrib/gpu/src/codecs/zstd/zstd_frame.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
 
 /**
- * The CUDA runtime's zstd decoders, in preference order.
- *
- * - `zstd.cuda` is this library's own decoder (`decodeZstdFramesCuda`). It
- *   accepts every run that `asZstdFrame` describes.
+ * The CUDA zstd kernel, `zstd.cuda`. It accepts every run that `asZstdFrame`
+ * describes, decodes it with `decodeZstdFramesDeviceCuda`, and copies the
+ * matches of the block pipeline as @p resolution says.
  */
-poly::span<const DecodeKernel> zstdCudaKernels();
+poly::span<const DecodeKernel> zstdCudaKernels(
+        ZstdMatchResolution resolution = ZstdMatchResolution::pointerJump);
 
 } // namespace openzl::gpu

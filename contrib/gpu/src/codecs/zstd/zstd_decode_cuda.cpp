@@ -34,11 +34,13 @@ size_t maxDstSizeOf(poly::span<const ZstdFrame> frames_h)
     return m;
 }
 
-ZstdScratchBudget budgetOf(poly::span<const ZstdFrame> frames_h)
+ZstdScratchBudget budgetOf(
+        poly::span<const ZstdFrame> frames_h,
+        uint64_t jumpMinBytes)
 {
     ZstdScratchBudget budget;
     for (const ZstdFrame& f : frames_h) {
-        budget += zstdFrameScratchBudget(f.dstSize);
+        budget += zstdFrameScratchBudget(f.dstSize, jumpMinBytes);
     }
     return budget;
 }
@@ -52,15 +54,18 @@ size_t zstdDecodeDeviceScratchBytes(
     return zstd::decodeScratchBytes(numFrames, budget);
 }
 
-size_t zstdDecodeScratchBytes(poly::span<const ZstdFrame> frames_h)
+size_t zstdDecodeScratchBytes(
+        poly::span<const ZstdFrame> frames_h,
+        uint64_t jumpMinBytes)
 {
     return descriptorBytes(frames_h.size())
-            + zstdDecodeDeviceScratchBytes(frames_h.size(), budgetOf(frames_h));
+            + zstdDecodeDeviceScratchBytes(
+                    frames_h.size(), budgetOf(frames_h, jumpMinBytes));
 }
 
-ZstdScratchBudget zstdFrameScratchBudget(size_t dstSize)
+ZstdScratchBudget zstdFrameScratchBudget(size_t dstSize, uint64_t jumpMinBytes)
 {
-    return zstd::frameScratchBudget(dstSize);
+    return zstd::frameScratchBudget(dstSize, jumpMinBytes);
 }
 
 ZL_Report decodeZstdFramesDeviceCuda(
@@ -72,7 +77,8 @@ ZL_Report decodeZstdFramesDeviceCuda(
         FailureOutputs failure,
         void* scratch_d,
         size_t scratchBytes,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        uint64_t jumpMinBytes)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     if (numFrames == 0) {
@@ -112,7 +118,8 @@ ZL_Report decodeZstdFramesDeviceCuda(
             failure,
             scratch_d,
             scratchBytes,
-            stream);
+            stream,
+            jumpMinBytes);
     ZL_ERR_IF_NE(
             err,
             cudaSuccess,
@@ -128,7 +135,8 @@ ZL_Report decodeZstdFramesCuda(
         FailureOutputs failure,
         void* scratch_d,
         size_t scratchBytes,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        uint64_t jumpMinBytes)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     if (frames_h.empty()) {
@@ -142,7 +150,7 @@ ZL_Report decodeZstdFramesCuda(
             0,
             parameter_invalid,
             "zstd CUDA decode: misaligned scratch");
-    const ZstdScratchBudget budget = budgetOf(frames_h);
+    const ZstdScratchBudget budget = budgetOf(frames_h, jumpMinBytes);
     const size_t needed            = descriptorBytes(frames_h.size())
             + zstdDecodeDeviceScratchBytes(frames_h.size(), budget);
     ZL_ERR_IF_LT(
@@ -180,7 +188,8 @@ ZL_Report decodeZstdFramesCuda(
             failure,
             static_cast<uint8_t*>(scratch_d) + descBytes,
             scratchBytes - descBytes,
-            stream);
+            stream,
+            jumpMinBytes);
 }
 
 } // namespace openzl::gpu
