@@ -50,6 +50,7 @@ cpp_library(
     deps = ["../../common:cuda_error"],
     exported_deps = [
         "../../common:cuda_launch",
+        "../../common:slice_plan",
         ":decode_tokenize_binding",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
@@ -100,6 +101,8 @@ cpp_unittest(
         "../../common:unread_frame_statuses",
         "../../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
+        ":decode_tokenize",
+        ":decode_tokenize_binding",
         ":decode_tokenize_cuda",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],

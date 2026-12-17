@@ -9,6 +9,8 @@ namespace openzl::gpu {
 
 /// The CUDA runtime's kernels for each standard codec, and its utility
 /// kernels.
-DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options = {});
+DeviceKernelTable cudaKernelTable(
+        const CudaDeviceOptions& options = {},
+        bool tokenizeSectorStores = false);
 
 } // namespace openzl::gpu

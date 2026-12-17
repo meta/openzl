@@ -22,6 +22,7 @@ namespace {
 constexpr int kWarpThreads   = 32;
 constexpr int kWarpsPerBlock = 4;
 constexpr int kThreads       = kWarpsPerBlock * kWarpThreads;
+constexpr unsigned kCompactLanes = 8;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 \
         && __CUDACC_VER_MAJOR__ >= 13
@@ -32,13 +33,27 @@ constexpr int kThreads       = kWarpsPerBlock * kWarpThreads;
 
 // The GB200 build fits 48 registers and ten 128-thread blocks.
 constexpr int kMinBlocksPerSM = OPENZL_TOKENIZE_HAS_SECTOR_STORES ? 10 : 8;
-// A byte index can address 256 entries. Cache a full dictionary even
-// with 8-byte entries, using 8 KiB of static shared memory per block.
+// Cache at most 2 KiB of whole dictionary entries: 256 8-byte entries,
+// 512 4-byte entries, and so on. Short runs get one prefix per warp;
+// all threads of a long tile share one. This limits caching, not the
+// supported alphabet size: entries beyond the prefix use global loads.
 constexpr size_t kWarpDictionaryBytes = 256 * sizeof(uint64_t);
 
-__device__ __forceinline__ unsigned warpLane()
+template <int GroupThreads>
+__device__ __forceinline__ unsigned groupLane()
 {
-    return threadIdx.x % kWarpThreads;
+    return threadIdx.x % GroupThreads;
+}
+
+template <int GroupThreads>
+__device__ __forceinline__ void syncGroup()
+{
+    if constexpr (GroupThreads == kThreads) {
+        __syncthreads();
+    } else {
+        static_assert(GroupThreads == kWarpThreads);
+        __syncwarp();
+    }
 }
 
 template <typename Word>
@@ -166,8 +181,8 @@ __device__ __forceinline__ void loadIndexGroup(
     }
 }
 
-template <typename Index, typename Value, size_t Elts>
-__device__ bool tryDecodeWarpVectors(
+template <int GroupThreads, typename Index, typename Value, size_t Elts>
+__device__ bool tryDecodeVectors(
         const TokenizeRange& run,
         const uint8_t* prefix,
         bool alignedIndices,
@@ -213,7 +228,8 @@ __device__ bool tryDecodeWarpVectors(
 
     const uint8_t* const indices = run.indices + head * sizeof(Index);
     uint8_t* const dst           = run.dst + head * sizeof(Value);
-    for (size_t group = warpLane(); group < groups; group += kWarpThreads) {
+    for (size_t group = groupLane<GroupThreads>(); group < groups;
+         group += GroupThreads) {
         Index keys[Elts];
         loadIndexGroup(keys, indices + group * kLoadBytes, skew, packedAligned);
         Value values[Elts];
@@ -227,8 +243,8 @@ __device__ bool tryDecodeWarpVectors(
     }
 
     // Each edge contains less than two groups, so one thread per element
-    // covers both edges in this warp.
-    const size_t edge = warpLane();
+    // covers both edges in this group.
+    const size_t edge = groupLane<GroupThreads>();
     if (edge < head + tail) {
         const size_t i =
                 edge < head ? edge : head + groups * Elts + (edge - head);
@@ -238,13 +254,14 @@ __device__ bool tryDecodeWarpVectors(
     return true;
 }
 
-template <typename Index, typename Value>
-__device__ void decodeWarp(const TokenizeRange& run, const uint8_t* prefix)
+template <int GroupThreads, typename Index, typename Value>
+__device__ void decodeGroup(const TokenizeRange& run, const uint8_t* prefix)
 {
     const bool alignedIndices = alignedFor<Index>(run.indices);
     if constexpr (std::is_void_v<Value>) {
         // Struct elements of other widths have no typed packed path.
-        for (size_t i = warpLane(); i < run.nbElts; i += kWarpThreads) {
+        for (size_t i = groupLane<GroupThreads>(); i < run.nbElts;
+             i += GroupThreads) {
             const Index index = loadExact<Index>(
                     run.indices + i * sizeof(Index), alignedIndices);
             const size_t entry      = dictionaryEntry(index, run.alphabetSize);
@@ -267,12 +284,13 @@ __device__ void decodeWarp(const TokenizeRange& run, const uint8_t* prefix)
         // Avoid a 32-byte index group for the 64-bit-index/byte-output pair.
         if constexpr (kElts * sizeof(Index) <= 16) {
             if (alignedDst
-                && tryDecodeWarpVectors<Index, Value, kElts>(
+                && tryDecodeVectors<GroupThreads, Index, Value, kElts>(
                         run, prefix, alignedIndices, alignedAlphabet)) {
                 return;
             }
         }
-        for (size_t i = warpLane(); i < run.nbElts; i += kWarpThreads) {
+        for (size_t i = groupLane<GroupThreads>(); i < run.nbElts;
+             i += GroupThreads) {
             decodeElement<Index, Value>(
                     run,
                     prefix,
@@ -284,46 +302,71 @@ __device__ void decodeWarp(const TokenizeRange& run, const uint8_t* prefix)
     }
 }
 
-template <typename Index>
+template <int GroupThreads, typename Index>
 __device__ void decodeByElementWidth(
         const TokenizeRange& run,
         const uint8_t* prefix)
 {
     switch (run.eltWidth) {
         case 1:
-            return decodeWarp<Index, uint8_t>(run, prefix);
+            return decodeGroup<GroupThreads, Index, uint8_t>(run, prefix);
         case 2:
-            return decodeWarp<Index, uint16_t>(run, prefix);
+            return decodeGroup<GroupThreads, Index, uint16_t>(run, prefix);
         case 4:
-            return decodeWarp<Index, uint32_t>(run, prefix);
+            return decodeGroup<GroupThreads, Index, uint32_t>(run, prefix);
         case 8:
-            return decodeWarp<Index, uint64_t>(run, prefix);
+            return decodeGroup<GroupThreads, Index, uint64_t>(run, prefix);
         default:
-            return decodeWarp<Index, void>(run, prefix);
+            return decodeGroup<GroupThreads, Index, void>(run, prefix);
     }
 }
 
 // Widths are uniform within a run, so every lane in a warp takes the same
 // path. Different warps can handle different widths in the same block.
+template <int GroupThreads>
 __device__ void decodeByIndexWidth(
         const TokenizeRange& run,
         const uint8_t* prefix)
 {
     switch (run.indexWidth) {
         case 1:
-            return decodeByElementWidth<uint8_t>(run, prefix);
+            return decodeByElementWidth<GroupThreads, uint8_t>(run, prefix);
         case 2:
-            return decodeByElementWidth<uint16_t>(run, prefix);
+            return decodeByElementWidth<GroupThreads, uint16_t>(run, prefix);
         case 4:
-            return decodeByElementWidth<uint32_t>(run, prefix);
+            return decodeByElementWidth<GroupThreads, uint32_t>(run, prefix);
         case 8:
-            return decodeByElementWidth<uint64_t>(run, prefix);
+            return decodeByElementWidth<GroupThreads, uint64_t>(run, prefix);
     }
 }
 
 #if OPENZL_TOKENIZE_HAS_SECTOR_STORES
 
 constexpr unsigned kWideStoreBytes = 32;
+
+template <typename Value>
+__device__ __forceinline__ void storeTokenizeSector(
+        void* dst,
+        const Value* values)
+{
+    ulonglong4_32a pack;
+    memcpy(&pack, values, sizeof(pack));
+    asm volatile("st.global.v4.b64 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(__cvta_generic_to_global(dst)),
+                   "l"(pack.x), "l"(pack.y), "l"(pack.z), "l"(pack.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint4
+shiftIndexPacketByOne(uint4 packet, uint32_t next)
+{
+    return make_uint4(
+            __funnelshift_r(packet.x, packet.y, 8),
+            __funnelshift_r(packet.y, packet.z, 8),
+            __funnelshift_r(packet.z, packet.w, 8),
+            __funnelshift_r(packet.w, next, 8));
+}
 
 template <unsigned Bytes, unsigned ExtraWords>
 __device__ __forceinline__ void
@@ -365,12 +408,39 @@ loadWideIndices(uint32_t (&keys)[Bytes / 4], const uint8_t* src, unsigned shift)
     }
 }
 
-template <typename Value, unsigned Words>
+template <bool FullByteAlphabet>
+__device__ __forceinline__ unsigned byteEntry(uint8_t key, unsigned count)
+{
+    if constexpr (FullByteAlphabet) {
+        return key;
+    }
+    return key < count ? key : 0;
+}
+
+template <bool OneByteSkew, unsigned Words>
+__device__ __forceinline__ uint8_t
+wideIndex(const uint32_t (&keys)[Words], unsigned w, unsigned byte, uint32_t next)
+{
+    if constexpr (OneByteSkew) {
+        if (byte == 3) {
+            return static_cast<uint8_t>(w + 1 < Words ? keys[w + 1] : next);
+        }
+        ++byte;
+    }
+    return static_cast<uint8_t>(keys[w] >> (8 * byte));
+}
+
+template <
+        bool FullByteAlphabet,
+        bool OneByteSkew = false,
+        typename Value,
+        unsigned Words>
 __device__ __forceinline__ void gatherWideIndices(
         const uint32_t (&keys)[Words],
         const Value* table,
         unsigned count,
-        Value* dst)
+        Value* dst,
+        uint32_t next = 0)
 {
     constexpr unsigned kStoreElts = kWideStoreBytes / sizeof(Value);
     static_assert(Words % 2 == 0);
@@ -381,31 +451,24 @@ __device__ __forceinline__ void gatherWideIndices(
         Value values[8];
 #    pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            values[j]     = table[dictionaryEntry(
-                    static_cast<uint8_t>(keys[word] >> (8 * j)), count)];
-            values[j + 4] = table[dictionaryEntry(
-                    static_cast<uint8_t>(keys[word + 1] >> (8 * j)), count)];
+            values[j] = table[byteEntry<FullByteAlphabet>(
+                    wideIndex<OneByteSkew>(keys, word, j, next), count)];
+            values[j + 4] = table[byteEntry<FullByteAlphabet>(
+                    wideIndex<OneByteSkew>(keys, word + 1, j, next), count)];
         }
 #    pragma unroll
         for (unsigned j = 0; j < 8; j += kStoreElts) {
-            ulonglong4_32a pack;
-            memcpy(&pack, values + j, sizeof(pack));
-            // Consecutive index packets give each lane a separate output
-            // span. Write whole 32-byte sectors so the wider input loads
-            // don't trade fewer reads for more output transactions.
-            asm volatile("st.global.v4.b64 [%0], {%1, %2, %3, %4};"
-                         :
-                         : "l"(__cvta_generic_to_global(dst + 4 * word + j)),
-                           "l"(pack.x),
-                           "l"(pack.y),
-                           "l"(pack.z),
-                           "l"(pack.w)
-                         : "memory");
+            storeTokenizeSector(dst + 4 * word + j, values + j);
         }
     }
 }
 
-template <typename Value, unsigned Bytes, unsigned ExtraWords>
+template <
+        int GroupThreads,
+        bool FullByteAlphabet,
+        typename Value,
+        unsigned Bytes,
+        unsigned ExtraWords>
 __device__ __forceinline__ void decodeWidePackets(
         const uint8_t* src,
         const Value* table,
@@ -414,14 +477,15 @@ __device__ __forceinline__ void decodeWidePackets(
         size_t packets,
         unsigned shift)
 {
-    for (size_t i = warpLane(); i < packets; i += kWarpThreads) {
+    for (size_t i = groupLane<GroupThreads>(); i < packets; i += GroupThreads) {
         uint32_t keys[Bytes / 4];
         loadWideIndices<Bytes, ExtraWords>(keys, src + i * Bytes, shift);
-        gatherWideIndices(keys, table, entries, dst + i * Bytes);
+        gatherWideIndices<FullByteAlphabet>(
+                keys, table, entries, dst + i * Bytes);
     }
 }
 
-template <typename Value, unsigned Bytes>
+template <int GroupThreads, bool FullByteAlphabet, typename Value, unsigned Bytes>
 __device__ __forceinline__ void decodeWidePacketsForSkew(
         const uint8_t* src,
         const Value* table,
@@ -433,7 +497,7 @@ __device__ __forceinline__ void decodeWidePacketsForSkew(
     // All lanes in the run have the same skew. Choose the load sequence
     // once per run, outside the packet loop.
     if (skew == 0) {
-        return decodeWidePackets<Value, Bytes, 0>(
+        return decodeWidePackets<GroupThreads, FullByteAlphabet, Value, Bytes, 0>(
                 src, table, dst, entries, packets, 0);
     }
     if constexpr (kWideStoreBytes / sizeof(Value) > 4) {
@@ -441,16 +505,35 @@ __device__ __forceinline__ void decodeWidePacketsForSkew(
         // bytes from the next input packet.
         constexpr unsigned kWordBytes = sizeof(uint32_t);
         if (skew >= kWordBytes) {
-            return decodeWidePackets<Value, Bytes, 2>(
+            return decodeWidePackets<GroupThreads, FullByteAlphabet, Value, Bytes, 2>(
                     src, table, dst, entries, packets, (skew - kWordBytes) * 8);
         }
     }
-    decodeWidePackets<Value, Bytes, 1>(
+    decodeWidePackets<GroupThreads, FullByteAlphabet, Value, Bytes, 1>(
             src, table, dst, entries, packets, skew * 8);
 }
 
-template <typename Value>
-__device__ __forceinline__ void decodeWideWarp(
+template <bool FullByteAlphabet, typename Value, unsigned Bytes>
+__device__ __forceinline__ void decodeInteriorSkew(
+        const uint8_t* alignedIndices,
+        const Value* table,
+        Value* dst,
+        unsigned entries,
+        size_t packets)
+{
+    // Full block iterations. Pick byte positions directly from the aligned
+    // packet instead of assembling shifted words before the gathers.
+    for (size_t i = threadIdx.x; i < packets; i += kThreads) {
+        uint32_t keys[Bytes / 4];
+        const auto* src = alignedIndices + i * Bytes;
+        loadWideIndices<Bytes, 0>(keys, src, 0);
+        gatherWideIndices<FullByteAlphabet, true>(
+                keys, table, entries, dst + i * Bytes, src[Bytes]);
+    }
+}
+
+template <int GroupThreads, bool FullByteAlphabet = false, typename Value>
+__device__ __forceinline__ void decodeWideGroup(
         const TokenizeRange& run,
         const Value* table)
 {
@@ -458,6 +541,20 @@ __device__ __forceinline__ void decodeWideWarp(
     constexpr unsigned kStoreElts  = kWideStoreBytes / sizeof(Value);
     const auto srcAddr             = reinterpret_cast<uintptr_t>(run.indices);
     const auto dstAddr             = reinterpret_cast<uintptr_t>(run.dst);
+    if constexpr (GroupThreads == kThreads) {
+        if (run.interior && srcAddr % kIndexBytes == 1
+            && dstAddr % kWideStoreBytes == 0
+            && run.nbElts % (kThreads * kIndexBytes) == 0) {
+            // Borrow aligned words only within the original run. The first
+            // and last tiles retain the fully bounded head and tail path.
+            return decodeInteriorSkew<FullByteAlphabet, Value, kIndexBytes>(
+                    run.indices - 1,
+                    table,
+                    reinterpret_cast<Value*>(run.dst),
+                    static_cast<unsigned>(run.alphabetSize),
+                    run.nbElts / kIndexBytes);
+        }
+    }
     const unsigned alignedHead     = -srcAddr & (kIndexBytes - 1);
     // Start at the first aligned index packet inside the run, then skip
     // any bytes needed to align the output too. The shift is at most seven.
@@ -476,7 +573,7 @@ __device__ __forceinline__ void decodeWideWarp(
     const size_t tail = head + packets * kIndexBytes;
     auto* const dst   = reinterpret_cast<Value*>(run.dst);
     if (packets != 0) {
-        decodeWidePacketsForSkew<Value, kIndexBytes>(
+        decodeWidePacketsForSkew<GroupThreads, FullByteAlphabet, Value, kIndexBytes>(
                 run.indices + alignedHead,
                 table,
                 dst + head,
@@ -484,9 +581,37 @@ __device__ __forceinline__ void decodeWideWarp(
                 packets,
                 skew);
     }
-    for (size_t j = warpLane(); j < head + (count - tail); j += kWarpThreads) {
+    for (size_t j = groupLane<GroupThreads>(); j < head + (count - tail);
+         j += GroupThreads) {
         const size_t i = j < head ? j : tail + (j - head);
-        dst[i]         = table[dictionaryEntry(run.indices[i], entries)];
+        dst[i]         = table[byteEntry<FullByteAlphabet>(run.indices[i], entries)];
+    }
+}
+
+template <int GroupThreads>
+__device__ void decodeAlignedFixed2(const TokenizeRange& run)
+{
+    // One index packet produces one complete output sector. For aligned
+    // inputs the small alphabet can use cached global loads with no barrier.
+    constexpr size_t kElts = 16;
+    const unsigned lane = groupLane<GroupThreads>();
+    const auto* alphabet = reinterpret_cast<const uint16_t*>(run.alphabet);
+    const auto* packets  = reinterpret_cast<const uint4*>(run.indices);
+    auto* output         = reinterpret_cast<uint16_t*>(run.dst);
+    const size_t groups  = run.nbElts / kElts;
+    for (size_t g = lane; g < groups; g += GroupThreads) {
+        const uint4 packet = packets[g];
+        uint8_t keys[kElts];
+        memcpy(keys, &packet, sizeof(packet));
+        uint16_t values[kElts];
+#    pragma unroll
+        for (size_t j = 0; j < kElts; ++j) {
+            values[j] = alphabet[dictionaryEntry(keys[j], run.alphabetSize)];
+        }
+        storeTokenizeSector(output + kElts * g, values);
+    }
+    for (size_t i = kElts * groups + lane; i < run.nbElts; i += GroupThreads) {
+        output[i] = alphabet[dictionaryEntry(run.indices[i], run.alphabetSize)];
     }
 }
 
@@ -496,111 +621,729 @@ struct alignas(16) WarpDictionary {
     uint8_t bytes[kWarpDictionaryBytes];
 };
 
-template <typename Value>
+template <int GroupThreads, typename Value>
 __device__ __forceinline__ void
 stageDictionaryEntries(const uint8_t* src, uint8_t* prefix, size_t bytes)
 {
     auto* dst          = reinterpret_cast<Value*>(prefix);
     const bool aligned = alignedFor<Value>(src);
-    for (size_t i = warpLane(); i < bytes / sizeof(Value); i += kWarpThreads) {
+    for (size_t i = groupLane<GroupThreads>(); i < bytes / sizeof(Value);
+         i += GroupThreads) {
         dst[i] = loadExact<Value>(src + i * sizeof(Value), aligned);
     }
 }
 
-// Only this warp accesses its shared dictionary. A warp can be assigned
-// another run after this one, so order the prior reads before writing it.
+// A group can reuse its dictionary storage for later work. Order the
+// preceding reads before writing it again.
+template <int GroupThreads>
 __device__ void
 stageDictionaryPrefix(const TokenizeRange& run, uint8_t* prefix, size_t bytes)
 {
     if (bytes == 0) {
         return;
     }
-    __syncwarp();
+    syncGroup<GroupThreads>();
     size_t copied = 0;
     if (alignedFor<uint4>(run.alphabet)) {
         const size_t words = bytes / sizeof(uint4);
         auto* dst          = reinterpret_cast<uint4*>(prefix);
         const auto* src    = reinterpret_cast<const uint4*>(run.alphabet);
-        for (size_t i = warpLane(); i < words; i += kWarpThreads) {
+        for (size_t i = groupLane<GroupThreads>(); i < words;
+             i += GroupThreads) {
             dst[i] = src[i];
         }
         copied = words * sizeof(uint4);
     } else if (run.eltWidth == sizeof(uint32_t)) {
         // Even when global input is unaligned, store whole entries to shared
         // memory. loadExact keeps the reads inside the dictionary.
-        stageDictionaryEntries<uint32_t>(run.alphabet, prefix, bytes);
+        stageDictionaryEntries<GroupThreads, uint32_t>(
+                run.alphabet, prefix, bytes);
         copied = bytes;
     } else if (run.eltWidth == sizeof(uint64_t)) {
-        stageDictionaryEntries<uint64_t>(run.alphabet, prefix, bytes);
+        stageDictionaryEntries<GroupThreads, uint64_t>(
+                run.alphabet, prefix, bytes);
         copied = bytes;
     }
-    for (size_t i = copied + warpLane(); i < bytes; i += kWarpThreads) {
+    for (size_t i = copied + groupLane<GroupThreads>(); i < bytes;
+         i += GroupThreads) {
         prefix[i] = run.alphabet[i];
     }
-    __syncwarp();
+    syncGroup<GroupThreads>();
 }
 
+__device__ __forceinline__ void directWideDictionary(const TokenizeRange& run)
+{
+    // For a large alphabet, most lookups miss the shared prefix. Keep
+    // coalesced index reads and stores, and issue several independent
+    // global lookups before consuming their results.
+    constexpr int kUnroll = 8;
+    const auto* index      = reinterpret_cast<const uint16_t*>(run.indices);
+    const auto* alphabet   = reinterpret_cast<const uint32_t*>(run.alphabet);
+    auto* output           = reinterpret_cast<uint32_t*>(run.dst);
+    size_t i               = threadIdx.x;
+    for (; i + (kUnroll - 1) * kThreads < run.nbElts; i += kUnroll * kThreads) {
+        uint16_t keys[kUnroll];
+#pragma unroll
+        for (int j = 0; j < kUnroll; ++j) {
+            keys[j] = index[i + j * kThreads];
+        }
+        uint32_t values[kUnroll];
+#pragma unroll
+        for (int j = 0; j < kUnroll; ++j) {
+            const size_t key = dictionaryEntry(keys[j], run.alphabetSize);
+            values[j] = alphabet[key];
+        }
+#pragma unroll
+        for (int j = 0; j < kUnroll; ++j) {
+            output[i + j * kThreads] = values[j];
+        }
+    }
+    for (; i < run.nbElts; i += kThreads) {
+        output[i] = alphabet[dictionaryEntry(index[i], run.alphabetSize)];
+    }
+}
+
+template <int GroupThreads>
+__device__ void decodePackedFixed3(const TokenizeRange& run, uint8_t* prefix)
+{
+    auto* table = reinterpret_cast<uint32_t*>(prefix);
+    const unsigned lane = groupLane<GroupThreads>();
+    // Pad each staged entry to a word, then pack four decoded records into
+    // three aligned output words. The wire dictionary stays tightly packed.
+    syncGroup<GroupThreads>();
+    for (size_t j = lane; j < run.alphabetSize; j += GroupThreads) {
+        const auto* p = run.alphabet + 3 * j;
+        table[j] = p[0] | (uint32_t{ p[1] } << 8) | (uint32_t{ p[2] } << 16);
+    }
+    syncGroup<GroupThreads>();
+    const bool aligned = alignedFor<uint32_t>(run.indices);
+    const size_t groups = run.nbElts / 4;
+    auto* out = reinterpret_cast<uint32_t*>(run.dst);
+    for (size_t g = lane; g < groups; g += GroupThreads) {
+        const uint32_t keys = loadExact<uint32_t>(run.indices + 4 * g, aligned);
+        const uint32_t a = table[dictionaryEntry(uint8_t(keys), run.alphabetSize)];
+        const uint32_t b =
+                table[dictionaryEntry(uint8_t(keys >> 8), run.alphabetSize)];
+        const uint32_t c =
+                table[dictionaryEntry(uint8_t(keys >> 16), run.alphabetSize)];
+        const uint32_t d =
+                table[dictionaryEntry(uint8_t(keys >> 24), run.alphabetSize)];
+        out[3 * g]     = a | (b << 24);
+        out[3 * g + 1] = (b >> 8) | (c << 16);
+        out[3 * g + 2] = (c >> 16) | (d << 8);
+    }
+    for (size_t i = 4 * groups + lane; i < run.nbElts; i += GroupThreads) {
+        const uint32_t v =
+                table[dictionaryEntry(run.indices[i], run.alphabetSize)];
+        run.dst[3 * i]     = uint8_t(v);
+        run.dst[3 * i + 1] = uint8_t(v >> 8);
+        run.dst[3 * i + 2] = uint8_t(v >> 16);
+    }
+}
+
+template <int GroupThreads, typename Index>
+__device__ void decodeCachedU64(const TokenizeRange& run, const uint64_t* table)
+{
+    // Independent, lane-contiguous stripes cover the shared-load latency
+    // without having each lane store to a separate partially filled sector.
+    constexpr unsigned steps = 8;
+    const auto* indices = reinterpret_cast<const Index*>(run.indices);
+    auto* output = reinterpret_cast<uint64_t*>(run.dst);
+    size_t i = groupLane<GroupThreads>();
+    for (; i + (steps - 1) * GroupThreads < run.nbElts; i += steps * GroupThreads) {
+        Index keys[steps];
+#pragma unroll
+        for (unsigned j = 0; j < steps; ++j) {
+            keys[j] = indices[i + j * GroupThreads];
+        }
+        uint64_t values[steps];
+#pragma unroll
+        for (unsigned j = 0; j < steps; ++j) {
+            values[j] = table[keys[j] < 256 ? keys[j] : 0];
+        }
+#pragma unroll
+        for (unsigned j = 0; j < steps; ++j) {
+            output[i + j * GroupThreads] = values[j];
+        }
+    }
+    for (; i < run.nbElts; i += GroupThreads) {
+        const Index key = indices[i];
+        output[i] = table[key < 256 ? key : 0];
+    }
+}
+
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+// Conserve index-load transactions even when the stored stream starts one
+// byte late. Interior tiles have enough original-run data at both ends
+// for every lane to lend its first aligned word to the preceding lane.
+template <typename Value, typename Index, typename Lookup>
+__device__ void decodeSectorPackets(const TokenizeRange& run, Lookup lookup)
+{
+    constexpr size_t kIndexBytes = 16;
+    constexpr size_t kElts = kIndexBytes / sizeof(Index);
+    constexpr size_t kSectorElts = sizeof(ulonglong4_32a) / sizeof(Value);
+    static_assert(kElts % kSectorElts == 0);
+    const auto indexAddr = reinterpret_cast<uintptr_t>(run.indices);
+    const unsigned skew = indexAddr % sizeof(uint32_t);
+    const bool packedAligned = indexAddr % kIndexBytes == 0;
+    const bool oneByteSkew = indexAddr % kIndexBytes == 1;
+    const bool shareLookahead = oneByteSkew && run.interior
+            && run.nbElts % (kElts * kThreads) == 0;
+    const size_t groups = run.nbElts / kElts;
+    const size_t begin = skew != 0 && !shareLookahead ? 1 : 0;
+    const size_t end = groups == 0 ? 0 : groups - (!shareLookahead
+            && skew != 0 && (run.nbElts % kElts) * sizeof(Index) < 4 - skew);
+    auto* out = reinterpret_cast<Value*>(run.dst);
+    for (size_t g = begin + threadIdx.x; g < end; g += kThreads) {
+        const auto* p = run.indices + kIndexBytes * g;
+        Index keys[kElts];
+        if (shareLookahead) {
+            const uint4 packet = *reinterpret_cast<const uint4*>(p - 1);
+            uint32_t next = __shfl_down_sync(0xffffffff, packet.x, 1);
+            if (threadIdx.x % kWarpThreads == kWarpThreads - 1) {
+                next = *reinterpret_cast<const uint32_t*>(p - 1 + kIndexBytes);
+            }
+            const uint4 shifted = shiftIndexPacketByOne(packet, next);
+            memcpy(keys, &shifted, sizeof(keys));
+        } else if (oneByteSkew) {
+            uint32_t words[4];
+            loadWideIndices<16, 1>(words, p - 1, 8);
+            memcpy(keys, words, sizeof(keys));
+        } else {
+            loadIndexGroup(keys, p, skew, packedAligned);
+        }
+        Value values[kElts];
+#pragma unroll
+        for (unsigned j = 0; j < kElts; ++j) {
+            values[j] = lookup(keys[j]);
+        }
+#pragma unroll
+        for (unsigned j = 0; j < kElts; j += kSectorElts) {
+            storeTokenizeSector(
+                    run.dst + (g * kElts + j) * sizeof(Value), values + j);
+        }
+    }
+    const size_t head = end > begin ? begin * kElts : 0;
+    const size_t tail = end > begin ? end * kElts : 0;
+    const bool aligned = alignedFor<Index>(run.indices);
+    for (size_t j = threadIdx.x; j < head + run.nbElts - tail; j += kThreads) {
+        const size_t i = j < head ? j : tail + j - head;
+        out[i] = lookup(loadExact<Index>(run.indices + sizeof(Index) * i, aligned));
+    }
+}
+
+template <bool Aligned>
+__device__ __forceinline__ uint32_t loadWideEntry(
+        const TokenizeRange& run,
+        size_t entry,
+        unsigned skew)
+{
+    const auto* src = run.alphabet + sizeof(uint32_t) * entry;
+    if constexpr (Aligned) {
+        return __ldg(reinterpret_cast<const uint32_t*>(src));
+    } else {
+        // Aligned containing words are in bounds except at the two ends.
+        if (entry == 0 || entry + 1 == run.alphabetSize) {
+            return loadExact<uint32_t>(src, false);
+        }
+        const auto* words = reinterpret_cast<const uint32_t*>(src - skew);
+        return __funnelshift_r(__ldg(words), __ldg(words + 1), 8 * skew);
+    }
+}
+
+__device__ bool tryDecodeSectorTile(const TokenizeRange& run, uint8_t* prefix)
+{
+    if (!alignedFor<ulonglong4_32a>(run.dst)) {
+        return false;
+    }
+    if (run.eltWidth == 8 && run.indexWidth == 2 && run.alphabetSize == 256
+        && !alignedFor<uint16_t>(run.indices)) {
+        stageDictionaryPrefix<kThreads>(run, prefix, 256 * sizeof(uint64_t));
+        const auto* table = reinterpret_cast<const uint64_t*>(prefix);
+        decodeSectorPackets<uint64_t, uint16_t>(run, [&](uint16_t key) {
+            return table[dictionaryEntry(key, run.alphabetSize)];
+        });
+        return true;
+    }
+    if (run.eltWidth == 2 && run.indexWidth == 1 && run.alphabetSize <= 256) {
+        if (run.nbElts >= 8192) {
+            // Expand all byte codes once on a long tile so the gather does
+            // not test code bounds for every record.
+            auto* table = reinterpret_cast<uint16_t*>(prefix);
+            const bool aligned = alignedFor<uint16_t>(run.alphabet);
+            __syncthreads();
+            for (unsigned j = threadIdx.x; j < 256; j += kThreads) {
+                const auto entry = dictionaryEntry(j, run.alphabetSize);
+                table[j] = loadExact<uint16_t>(
+                        run.alphabet + sizeof(uint16_t) * entry, aligned);
+            }
+            __syncthreads();
+            decodeSectorPackets<uint16_t, uint8_t>(
+                    run, [&](uint8_t key) { return table[key]; });
+        } else if (alignedFor<uint16_t>(run.alphabet)
+                   && alignedFor<uint4>(run.indices)) {
+            decodeAlignedFixed2<kThreads>(run);
+        } else {
+            stageDictionaryPrefix<kThreads>(
+                    run, prefix, run.alphabetSize * sizeof(uint16_t));
+            const auto* table = reinterpret_cast<const uint16_t*>(prefix);
+            decodeSectorPackets<uint16_t, uint8_t>(run, [&](uint8_t key) {
+                return table[dictionaryEntry(key, run.alphabetSize)];
+            });
+        }
+        return true;
+    }
+    if (isWide32BitGather(run.eltWidth, run.indexWidth, run.alphabetSize)) {
+        const unsigned skew =
+                reinterpret_cast<uintptr_t>(run.alphabet) % sizeof(uint32_t);
+        if (skew == 0 && !alignedFor<uint16_t>(run.indices)) {
+            decodeSectorPackets<uint32_t, uint16_t>(run, [&](uint16_t key) {
+                return loadWideEntry<true>(
+                        run, dictionaryEntry(key, run.alphabetSize), 0);
+            });
+            return true;
+        }
+        if (skew != 0) {
+            decodeSectorPackets<uint32_t, uint16_t>(run, [&](uint16_t key) {
+                return loadWideEntry<false>(
+                        run, dictionaryEntry(key, run.alphabetSize), skew);
+            });
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ void decodeFixed3Sectors(const TokenizeRange& run, uint8_t* prefix)
+{
+    auto* table = reinterpret_cast<uint32_t*>(prefix);
+    const unsigned lane = groupLane<kWarpThreads>();
+    __syncwarp();
+    for (unsigned j = lane; j < run.alphabetSize; j += kWarpThreads) {
+        const auto* p = run.alphabet + 3 * j;
+        table[j] = p[0] | (uint32_t{ p[1] } << 8) | (uint32_t{ p[2] } << 16);
+    }
+    __syncwarp();
+
+    const auto bytes = 3 * static_cast<unsigned>(run.nbElts);
+    const auto head = static_cast<unsigned>(-reinterpret_cast<uintptr_t>(run.dst) & 31);
+    // Leave one full sector for exact loads at the end. This makes all
+    // lookahead words of the packed body valid, even for a three-byte record.
+    const unsigned sectors = (bytes - head) / 32 - 1;
+    const unsigned tail = head + 32 * sectors;
+    for (unsigned g = lane; g < sectors; g += kWarpThreads) {
+        const unsigned byte = head + 32 * g;
+        const unsigned record = byte / 3;
+        const unsigned shift = 8 * (byte % 3);
+        const unsigned skew =
+                reinterpret_cast<uintptr_t>(run.indices + record) % 4;
+        uint32_t words[9];
+#pragma unroll
+        for (unsigned j = 0; j < 3; ++j) {
+            const auto* p = run.indices + record + 4 * j;
+            uint32_t keys;
+            if (skew == 0) {
+                keys = *reinterpret_cast<const uint32_t*>(p);
+            } else if (record >= skew) {
+                const auto* aligned = reinterpret_cast<const uint32_t*>(p - skew);
+                keys = __funnelshift_r(aligned[0], aligned[1], 8 * skew);
+            } else {
+                keys = loadExact<uint32_t>(p, false);
+            }
+            const uint32_t a = table[dictionaryEntry(uint8_t(keys), run.alphabetSize)];
+            const uint32_t b =
+                    table[dictionaryEntry(uint8_t(keys >> 8), run.alphabetSize)];
+            const uint32_t c =
+                    table[dictionaryEntry(uint8_t(keys >> 16), run.alphabetSize)];
+            const uint32_t d =
+                    table[dictionaryEntry(uint8_t(keys >> 24), run.alphabetSize)];
+            // Concatenate the low three bytes of each dictionary word.
+            words[3 * j] = __byte_perm(a, b, 0x4210);
+            words[3 * j + 1] = __byte_perm(b, c, 0x5421);
+            words[3 * j + 2] = __byte_perm(c, d, 0x6542);
+        }
+        uint32_t sector[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            sector[j] = __funnelshift_r(words[j], words[j + 1], shift);
+        }
+        storeTokenizeSector(run.dst + byte, sector);
+    }
+    for (unsigned j = lane; j < head + bytes - tail; j += kWarpThreads) {
+        const unsigned byte = j < head ? j : tail + j - head;
+        const auto key = run.indices[byte / 3];
+        const uint32_t value = table[dictionaryEntry(key, run.alphabetSize)];
+        run.dst[byte] = uint8_t(value >> (8 * (byte % 3)));
+    }
+}
+
+// Unlike the tiled loader, this must not borrow bytes outside the run.
+__device__ __forceinline__ uint4 loadCompactFixed2Keys(
+        const uint8_t* p,
+        unsigned skew,
+        unsigned lane,
+        unsigned mask)
+{
+    if (skew == 0) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    if (skew != 1) {
+        return loadExact<uint4>(p, false);
+    }
+
+    uint4 packet;
+    if (lane == 0) {
+        // Form the first word without reading the byte before the run.
+        const uint32_t first = (uint32_t{p[0]} << 8)
+                | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 24);
+        const auto* rest = reinterpret_cast<const uint32_t*>(p + 3);
+        packet = make_uint4(first, rest[0], rest[1], rest[2]);
+    } else {
+        packet = *reinterpret_cast<const uint4*>(p - 1);
+    }
+    uint32_t next = __shfl_down_sync(mask, packet.x, 1, kCompactLanes);
+    if (lane == kCompactLanes - 1) {
+        next = p[15];
+    }
+    return shiftIndexPacketByOne(packet, next);
+}
+
+// A warp handles four independent 128-record runs in eight-lane groups.
+// Each lane writes one complete 32-byte output sector.
+__device__ void decodeCompactFixed2(const TokenizeRange& run, uint32_t* table)
+{
+    const unsigned warpLane = groupLane<kWarpThreads>();
+    const unsigned lane = warpLane % kCompactLanes;
+    const unsigned mask = 0xffu << (warpLane - lane);
+    const bool aligned = alignedFor<uint16_t>(run.alphabet);
+    const auto entries = static_cast<unsigned>(run.alphabetSize);
+    if (aligned) {
+        __syncwarp(mask);
+        for (unsigned j = lane; j < entries; j += kCompactLanes) {
+            table[j] = reinterpret_cast<const uint16_t*>(run.alphabet)[j];
+        }
+        __syncwarp(mask);
+    }
+
+    const unsigned skew = reinterpret_cast<uintptr_t>(run.indices) % 16;
+    const uint4 packet = loadCompactFixed2Keys(
+            run.indices + 16 * lane, skew, lane, mask);
+    uint8_t keys[16];
+    memcpy(keys, &packet, sizeof(keys));
+    uint16_t values[16];
+#pragma unroll
+    for (unsigned j = 0; j < 16; ++j) {
+        const unsigned entry = keys[j] < entries ? keys[j] : 0;
+        values[j] = aligned ? static_cast<uint16_t>(table[entry])
+                            : loadExact<uint16_t>(run.alphabet + 2 * entry, false);
+    }
+    storeTokenizeSector(run.dst + 32 * lane, values);
+}
+#endif
+
+template <int GroupThreads>
+__device__ __forceinline__ bool
+tryDecodeCachedU64(const TokenizeRange& run, uint8_t* prefix)
+{
+    if constexpr (GroupThreads == kThreads) {
+        if (run.eltWidth == 8 && run.indexWidth == 2 && run.alphabetSize == 256
+            && alignedFor<uint16_t>(run.indices)
+            && alignedFor<uint64_t>(run.dst)) {
+            // Keep the copy size constant for the aligned tiled fast path.
+            stageDictionaryPrefix<GroupThreads>(run, prefix, 256 * sizeof(uint64_t));
+            decodeCachedU64<GroupThreads, uint16_t>(
+                    run, reinterpret_cast<const uint64_t*>(prefix));
+            return true;
+        }
+    } else if (run.eltWidth == 8 && run.alphabetSize == 256
+               && alignedFor<uint64_t>(run.alphabet)
+               && alignedFor<uint64_t>(run.dst)) {
+        const auto* table = reinterpret_cast<const uint64_t*>(prefix);
+        if (run.indexWidth == 2 && alignedFor<uint16_t>(run.indices)) {
+            decodeCachedU64<GroupThreads, uint16_t>(run, table);
+            return true;
+        }
+        if (run.indexWidth == 4 && alignedFor<uint32_t>(run.indices)) {
+            decodeCachedU64<GroupThreads, uint32_t>(run, table);
+            return true;
+        }
+    }
+    return false;
+}
+
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+template <int GroupThreads, typename Value>
+__device__ __forceinline__ void decodeCachedByteIndices(
+        const TokenizeRange& run, const uint8_t* prefix, size_t cachedEntries)
+{
+    const auto* table = reinterpret_cast<const Value*>(prefix);
+    if constexpr (GroupThreads == kThreads) {
+        if (cachedEntries == 256) {
+            return decodeWideGroup<GroupThreads, true>(run, table);
+        }
+    }
+    decodeWideGroup<GroupThreads>(run, table);
+}
+#endif
+
+template <int GroupThreads, bool SectorStores>
+__device__ void decodeRange(const TokenizeRange& run, uint8_t* prefix)
+{
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+    if constexpr (SectorStores && GroupThreads == kWarpThreads) {
+        if (run.eltWidth == 3 && run.indexWidth == 1 && run.alphabetSize <= 256
+            && run.nbElts >= 32) {
+            return decodeFixed3Sectors(run, prefix);
+        }
+    }
+#endif
+    if (run.eltWidth == 3 && run.indexWidth == 1 && run.alphabetSize <= 256
+        && alignedFor<uint32_t>(run.dst)) {
+        return decodePackedFixed3<GroupThreads>(run, prefix);
+    }
+    if constexpr (GroupThreads == kThreads) {
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+        if constexpr (SectorStores) {
+            if (tryDecodeSectorTile(run, prefix)) {
+                return;
+            }
+        }
+#endif
+        if (isWide32BitGather(run.eltWidth, run.indexWidth, run.alphabetSize)
+            && alignedFor<uint16_t>(run.indices)
+            && alignedFor<uint32_t>(run.alphabet)
+            && alignedFor<uint32_t>(run.dst)) {
+            return directWideDictionary(run);
+        }
+        if (tryDecodeCachedU64<GroupThreads>(run, prefix)) {
+            return;
+        }
+    }
+    const size_t cachedEntries =
+            min(run.alphabetSize, kWarpDictionaryBytes / run.eltWidth);
+    stageDictionaryPrefix<GroupThreads>(
+            run, prefix, cachedEntries * run.eltWidth);
+    if constexpr (GroupThreads == kWarpThreads) {
+        if (tryDecodeCachedU64<GroupThreads>(run, prefix)) {
+            return;
+        }
+    }
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+    if constexpr (SectorStores) {
+        if (run.indexWidth == 1 && cachedEntries == run.alphabetSize) {
+            if (run.eltWidth == 4 && alignedFor<uint32_t>(run.dst)) {
+                return decodeCachedByteIndices<GroupThreads, uint32_t>(
+                        run, prefix, cachedEntries);
+            }
+            if (run.eltWidth == 8 && alignedFor<uint64_t>(run.dst)) {
+                return decodeCachedByteIndices<GroupThreads, uint64_t>(
+                        run, prefix, cachedEntries);
+            }
+        }
+    }
+#endif
+    decodeByIndexWidth<GroupThreads>(run, prefix);
+}
+
+template <bool SectorStores, bool CompactFixed2>
 __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeRuns(
         const TokenizeRange* runs,
         uint32_t numRuns)
 {
     const unsigned warp = threadIdx.x / kWarpThreads;
     __shared__ WarpDictionary dictionaries[kWarpsPerBlock];
-    // One warp owns each run, independent of its length. Striding over
-    // runs keeps the grid bounded while allowing arbitrary batch sizes.
-    for (size_t i = size_t{ blockIdx.x } * kWarpsPerBlock + warp; i < numRuns;
-         i += size_t{ gridDim.x } * kWarpsPerBlock) {
-        const TokenizeRange run = runs[i];
-        if (run.nbElts == 0) {
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+    if constexpr (SectorStores && CompactFixed2) {
+        constexpr unsigned groups = kThreads / kCompactLanes;
+        constexpr unsigned kCompactRunsPerWarp = kWarpThreads / kCompactLanes;
+        __shared__ uint32_t smallTables[groups][32];
+        const unsigned subgroup = threadIdx.x / kCompactLanes;
+        for (size_t begin = size_t{ blockIdx.x } * groups
+                     + kCompactRunsPerWarp * warp;
+             begin < numRuns;
+             begin += size_t{ gridDim.x } * groups) {
+            const size_t at = begin + subgroup % kCompactRunsPerWarp;
+            const TokenizeRange run = at < numRuns ? runs[at] : TokenizeRange{};
+            const bool eligible = at >= numRuns
+                    || (isCompactFixed2Run(
+                                run.nbElts,
+                                run.eltWidth,
+                                run.indexWidth,
+                                run.alphabetSize)
+                        && alignedFor<ulonglong4_32a>(run.dst));
+            if (__all_sync(0xffffffff, eligible)) {
+                if (at < numRuns) {
+                    decodeCompactFixed2(run, smallTables[subgroup]);
+                }
+            } else {
+                // A caller may place any output on an unaligned address.
+                // Fall back to the ordinary warp decoder for the group.
+                for (size_t i = begin;
+                     i < begin + kCompactRunsPerWarp && i < numRuns;
+                     ++i) {
+                    const auto ordinary = runs[i];
+                    if (ordinary.nbElts) {
+                        decodeRange<kWarpThreads, SectorStores>(
+                                ordinary, dictionaries[warp].bytes);
+                    }
+                }
+            }
+        }
+    } else
+#endif
+    {
+        // One warp owns each run, independent of its length. Striding over
+        // runs keeps the grid bounded while allowing arbitrary batch sizes.
+        for (size_t i = size_t{ blockIdx.x } * kWarpsPerBlock + warp; i < numRuns;
+             i += size_t{ gridDim.x } * kWarpsPerBlock) {
+            const TokenizeRange run = runs[i];
+            if (run.nbElts == 0) {
+                continue;
+            }
+            decodeRange<kWarpThreads, SectorStores>(run, dictionaries[warp].bytes);
+        }
+    }
+}
+
+template <bool SectorStores>
+auto tokenizeShortKernel(bool compactFixed2)
+{
+    if constexpr (SectorStores) {
+        if (compactFixed2) {
+            return decodeTokenizeRuns<true, true>;
+        }
+    }
+    return decodeTokenizeRuns<SectorStores, false>;
+}
+
+template <bool SectorStores>
+__global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeTiles(
+        const TokenizeRange* tiles,
+        uint32_t numTiles)
+{
+    __shared__ WarpDictionary dictionary;
+    for (size_t i = blockIdx.x; i < numTiles; i += gridDim.x) {
+        decodeRange<kThreads, SectorStores>(tiles[i], dictionary.bytes);
+    }
+}
+
+// Keep the low-latency two-byte lookup separate from the larger throughput
+// kernel when all tiles have this shape.
+__global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeTilesFixed2(
+        const TokenizeRange* tiles,
+        uint32_t numTiles)
+{
+    __shared__ WarpDictionary dictionary;
+    for (size_t i = blockIdx.x; i < numTiles; i += gridDim.x) {
+        const auto run = tiles[i];
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+        if (alignedFor<uint16_t>(run.alphabet) && alignedFor<uint4>(run.indices)
+            && alignedFor<ulonglong4_32a>(run.dst)) {
+            decodeAlignedFixed2<kThreads>(run);
             continue;
         }
-        uint8_t* const prefix = dictionaries[warp].bytes;
-        const size_t cachedEntries =
-                min(run.alphabetSize, kWarpDictionaryBytes / run.eltWidth);
-        stageDictionaryPrefix(run, prefix, cachedEntries * run.eltWidth);
+#endif
+        stageDictionaryPrefix<kThreads>(
+                run, dictionary.bytes, run.alphabetSize * sizeof(uint16_t));
 #if OPENZL_TOKENIZE_HAS_SECTOR_STORES
-        if (run.indexWidth == 1 && cachedEntries == run.alphabetSize) {
-            if (run.eltWidth == 4 && alignedFor<uint32_t>(run.dst)) {
-                decodeWideWarp(run, reinterpret_cast<const uint32_t*>(prefix));
-                continue;
-            }
-            if (run.eltWidth == 8 && alignedFor<uint64_t>(run.dst)) {
-                decodeWideWarp(run, reinterpret_cast<const uint64_t*>(prefix));
-                continue;
-            }
+        if (alignedFor<ulonglong4_32a>(run.dst)) {
+            const auto* table = reinterpret_cast<const uint16_t*>(dictionary.bytes);
+            decodeSectorPackets<uint16_t, uint8_t>(run, [&](uint8_t key) {
+                return table[dictionaryEntry(key, run.alphabetSize)];
+            });
+            continue;
         }
 #endif
-        decodeByIndexWidth(run, prefix);
+        decodeGroup<kThreads, uint8_t, uint16_t>(run, dictionary.bytes);
     }
+}
+
+template <bool SectorStores>
+auto tokenizeTiledKernel(bool smallFixed2)
+{
+    if constexpr (SectorStores) {
+        if (smallFixed2) {
+            return decodeTokenizeTilesFixed2;
+        }
+    }
+    return decodeTokenizeTiles<SectorStores>;
 }
 
 } // namespace
 
+template <bool SectorStores>
 void launchTokenizeRuns(
         const TokenizeRange* runs_d,
         uint32_t numRuns,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        bool compactFixed2)
 {
     if (numRuns == 0) {
         return;
     }
-    const uint32_t blocks =
-            numRuns / kWarpsPerBlock + (numRuns % kWarpsPerBlock != 0);
+    const unsigned runsPerBlock = SectorStores && compactFixed2
+            ? kThreads / kCompactLanes
+            : kWarpsPerBlock;
+    const uint32_t blocks = static_cast<uint32_t>(sliceCount(numRuns, runsPerBlock));
+    const auto kernel = tokenizeShortKernel<SectorStores>(compactFixed2);
     // When runs differ in size, some blocks finish their share early.
     // Queue extra blocks so those SMs can pick up work while the longer
     // blocks finish, without increasing the number of resident blocks.
     constexpr uint32_t kGridWaves = 4;
     const auto resident           = fillGpuGrid(
-            reinterpret_cast<const void*>(decodeTokenizeRuns), kThreads);
+            reinterpret_cast<const void*>(kernel), kThreads);
     const auto grid = std::min(blocks, kGridWaves * resident);
     ZL_CUDA_CHECK(launchKernel(
-            decodeTokenizeRuns, grid, kThreads, 0, stream, runs_d, numRuns));
+            kernel, grid, kThreads, 0, stream, runs_d, numRuns));
 }
 
-KernelLaunchInfo tokenizeDecodeLaunchInfo()
+template <bool SectorStores>
+KernelLaunchInfo tokenizeDecodeLaunchInfo(bool compactFixed2)
+{
+    const auto kernel = tokenizeShortKernel<SectorStores>(compactFixed2);
+    return launchInfoFor(
+            reinterpret_cast<const void*>(kernel), kThreads);
+}
+
+template <bool SectorStores>
+void launchTokenizeTiles(
+        const TokenizeRange* tiles_d,
+        uint32_t numTiles,
+        cudaStream_t stream,
+        bool smallFixed2)
+{
+    if (numTiles == 0) {
+        return;
+    }
+    // Sustained runs benefit from more queued work than the short path.
+    constexpr uint32_t kTileGridWaves = 8;
+    const auto kernel = tokenizeTiledKernel<SectorStores>(smallFixed2);
+    const auto resident = fillGpuGrid(
+            reinterpret_cast<const void*>(kernel), kThreads);
+    const auto grid = std::min(numTiles, kTileGridWaves * resident);
+    ZL_CUDA_CHECK(launchKernel(
+            kernel, grid, kThreads, 0, stream, tiles_d, numTiles));
+}
+
+template <bool SectorStores>
+KernelLaunchInfo tokenizeTileLaunchInfo(bool smallFixed2)
 {
     return launchInfoFor(
-            reinterpret_cast<const void*>(decodeTokenizeRuns), kThreads);
+            reinterpret_cast<const void*>(tokenizeTiledKernel<SectorStores>(smallFixed2)),
+            kThreads);
 }
+
+template void launchTokenizeRuns<false>(
+        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+template void launchTokenizeRuns<true>(
+        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+template void launchTokenizeTiles<false>(
+        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+template void launchTokenizeTiles<true>(
+        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+template KernelLaunchInfo tokenizeDecodeLaunchInfo<false>(bool);
+template KernelLaunchInfo tokenizeDecodeLaunchInfo<true>(bool);
+template KernelLaunchInfo tokenizeTileLaunchInfo<false>(bool);
+template KernelLaunchInfo tokenizeTileLaunchInfo<true>(bool);
 
 } // namespace openzl::gpu

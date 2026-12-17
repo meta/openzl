@@ -22,7 +22,9 @@ void setKernels(
 
 } // namespace
 
-DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
+DeviceKernelTable cudaKernelTable(
+        const CudaDeviceOptions& options,
+        bool tokenizeSectorStores)
 {
     DeviceKernelTable kernels{};
     kernels[UtilityKernel::compressedChecksum] =
@@ -36,10 +38,10 @@ DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
     setKernels(table[ZL_StandardTransformID_zigzag], zigzagCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_tokenize_fixed],
-            tokenizeCudaKernels());
+            tokenizeCudaKernels(tokenizeSectorStores));
     setKernels(
             table[ZL_StandardTransformID_tokenize_numeric],
-            tokenizeCudaKernels());
+            tokenizeCudaKernels(tokenizeSectorStores));
     setKernels(
             table[ZL_StandardTransformID_zstd],
             zstdCudaKernels(options.zstdMatchResolution));

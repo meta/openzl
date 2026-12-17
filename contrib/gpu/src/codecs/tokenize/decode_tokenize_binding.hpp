@@ -14,7 +14,7 @@
 
 namespace openzl::gpu {
 
-/// One independently decodable tokenize run. All pointers are device addresses.
+/// One whole run or a tile of a long run. All pointers are device addresses.
 struct TokenizeRange {
     const uint8_t* alphabet;
     const uint8_t* indices;
@@ -23,6 +23,9 @@ struct TokenizeRange {
     size_t nbElts;
     size_t eltWidth;
     size_t indexWidth;
+    uint8_t tiled = 0;
+    // There are at least 16 valid index elements on both sides of this tile.
+    uint8_t interior = 0;
 };
 
 /**

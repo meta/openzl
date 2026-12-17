@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -90,6 +91,19 @@ class TokenizeCase : public KernelCase {
 
     void setup() override
     {
+#if __CUDACC_VER_MAJOR__ >= 13
+        int device = 0;
+        int major  = 0;
+        ZL_CUDA_CHECK(cudaGetDevice(&device));
+        ZL_CUDA_CHECK(cudaDeviceGetAttribute(
+                &major, cudaDevAttrComputeCapabilityMajor, device));
+        if (major >= 10) {
+            launchRuns_  = launchTokenizeRuns<true>;
+            launchTiles_ = launchTokenizeTiles<true>;
+            runInfo_     = tokenizeDecodeLaunchInfo<true>;
+            tileInfo_    = tokenizeTileLaunchInfo<true>;
+        }
+#endif
         alphabet_d_ = deviceAlloc<uint8_t>(alphabet_.size() + inputOffset_);
         indices_d_  = deviceAlloc<uint8_t>(indices_.size() + inputOffset_);
         output_d_   = deviceAlloc<uint8_t>(outputBytes_);
@@ -104,10 +118,12 @@ class TokenizeCase : public KernelCase {
                 indices_.size(),
                 cudaMemcpyHostToDevice));
 
-        std::vector<TokenizeRange> ranges;
-        ranges.reserve(runs_.size());
+        std::vector<TokenizeRange> runs;
+        std::vector<TokenizeRange> tiles;
+        runs.reserve(runs_.size());
+        const size_t threshold = tokenizeSplitThreshold(totalElts_);
         for (const Run& run : runs_) {
-            ranges.push_back(
+            describeTokenizeRange(
                     {
                             alphabet_d_.get() + inputOffset_ + run.alphabet,
                             indices_d_.get() + inputOffset_ + run.indices,
@@ -116,20 +132,38 @@ class TokenizeCase : public KernelCase {
                             run.numElts,
                             eltWidth_,
                             indexWidth_,
+                    },
+                    threshold,
+                    [&](const TokenizeRange& range) {
+                        (range.tiled ? tiles : runs).push_back(range);
                     });
         }
-        ranges_d_ = deviceAlloc<TokenizeRange>(ranges.size());
-        ZL_CUDA_CHECK(cudaMemcpy(
-                ranges_d_.get(),
-                ranges.data(),
-                ranges.size() * sizeof(TokenizeRange),
-                cudaMemcpyHostToDevice));
+        shortRuns_d_ = upload(runs);
+        tiles_d_     = upload(tiles);
+        shortCount_  = static_cast<uint32_t>(runs.size());
+        tileCount_   = static_cast<uint32_t>(tiles.size());
+        compactFixed2_ = runs.size() >= kMinCompactFixed2Runs
+                && std::all_of(runs.begin(), runs.end(), [](const TokenizeRange& r) {
+                       return isCompactFixed2Run(
+                               r.nbElts, r.eltWidth, r.indexWidth, r.alphabetSize);
+                   });
+        smallFixedTiles_ = !tiles.empty()
+                && std::all_of(tiles.begin(), tiles.end(), [](const TokenizeRange& r) {
+                       return isSmallFixed2Tile(
+                               r.nbElts, r.eltWidth, r.indexWidth, r.alphabetSize);
+                   });
+        std::printf(
+                "  %s: %u whole runs, %u tiles (split threshold %zu elements)\n",
+                name().c_str(),
+                shortCount_,
+                tileCount_,
+                threshold);
     }
 
     void launch(cudaStream_t stream) override
     {
-        launchTokenizeRuns(
-                ranges_d_.get(), static_cast<uint32_t>(runs_.size()), stream);
+        launchRuns_(shortRuns_d_.get(), shortCount_, stream, compactFixed2_);
+        launchTiles_(tiles_d_.get(), tileCount_, stream, smallFixedTiles_);
     }
 
     Workload workload() const override
@@ -170,15 +204,38 @@ class TokenizeCase : public KernelCase {
 
     int blockSize() const override
     {
-        return tokenizeDecodeLaunchInfo().blockSize;
+        return (tileCount_ == 0 ? runInfo_(compactFixed2_)
+                               : tileInfo_(smallFixedTiles_)).blockSize;
     }
 
     int maxActiveBlocksPerSM() const override
     {
-        return tokenizeDecodeLaunchInfo().maxActiveBlocksPerSM;
+        if (shortCount_ != 0 && tileCount_ != 0) {
+            return 0;
+        }
+        return (tileCount_ == 0 ? runInfo_(compactFixed2_)
+                               : tileInfo_(smallFixedTiles_))
+                .maxActiveBlocksPerSM;
     }
 
    private:
+    static DevicePtr<TokenizeRange> upload(const std::vector<TokenizeRange>& ranges)
+    {
+        if (ranges.empty()) {
+            return {};
+        }
+        if (ranges.size() > std::numeric_limits<uint32_t>::max()) {
+            throw std::length_error("too many benchmark tokenize descriptors");
+        }
+        auto device = deviceAlloc<TokenizeRange>(ranges.size());
+        ZL_CUDA_CHECK(cudaMemcpy(
+                device.get(),
+                ranges.data(),
+                ranges.size() * sizeof(TokenizeRange),
+                cudaMemcpyHostToDevice));
+        return device;
+    }
+
     size_t eltWidth_;
     size_t indexWidth_;
     size_t alphabetSize_;
@@ -191,7 +248,20 @@ class TokenizeCase : public KernelCase {
     DevicePtr<uint8_t> alphabet_d_;
     DevicePtr<uint8_t> indices_d_;
     DevicePtr<uint8_t> output_d_;
-    DevicePtr<TokenizeRange> ranges_d_;
+    DevicePtr<TokenizeRange> shortRuns_d_;
+    DevicePtr<TokenizeRange> tiles_d_;
+    uint32_t shortCount_ = 0;
+    uint32_t tileCount_  = 0;
+    bool compactFixed2_  = false;
+    bool smallFixedTiles_ = false;
+    decltype(&launchTokenizeRuns<false>) launchRuns_ =
+            launchTokenizeRuns<false>;
+    decltype(&launchTokenizeTiles<false>) launchTiles_ =
+            launchTokenizeTiles<false>;
+    decltype(&tokenizeDecodeLaunchInfo<false>) runInfo_ =
+            tokenizeDecodeLaunchInfo<false>;
+    decltype(&tokenizeTileLaunchInfo<false>) tileInfo_ =
+            tokenizeTileLaunchInfo<false>;
 };
 
 bool runShape(

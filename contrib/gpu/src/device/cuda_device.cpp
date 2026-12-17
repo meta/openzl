@@ -32,6 +32,26 @@ void clearLastError()
     (void)cudaGetLastError();
 }
 
+bool currentDeviceSupportsTokenizeSectorStores()
+{
+#if CUDART_VERSION >= 13000
+    const cudaError_t pending = cudaPeekAtLastError();
+    int device                = 0;
+    int major                 = 0;
+    cudaError_t result        = cudaGetDevice(&device);
+    if (result == cudaSuccess) {
+        result = cudaDeviceGetAttribute(
+                &major, cudaDevAttrComputeCapabilityMajor, device);
+    }
+    if (result != cudaSuccess && cudaPeekAtLastError() != pending) {
+        clearLastError();
+    }
+    return result == cudaSuccess && major >= 10;
+#else
+    return false;
+#endif
+}
+
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
         cudaStream_t stream)
@@ -394,7 +414,8 @@ ZL_Report joinOnCurrentDevice(
 class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
-            : Device(cudaKernelTable(options))
+            : Device(cudaKernelTable(
+                      options, currentDeviceSupportsTokenizeSectorStores()))
     {
     }
 

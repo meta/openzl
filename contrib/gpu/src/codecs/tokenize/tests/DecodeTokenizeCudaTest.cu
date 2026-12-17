@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -17,12 +18,15 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/tokenize/decode_tokenize.cuh"
+#include "contrib/gpu/src/codecs/tokenize/decode_tokenize_binding.hpp"
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/launch_runs.h"
+#include "openzl/codecs/tokenize/decode_tokenize_kernel.h"
 #include "openzl/openzl.hpp"
 #include "openzl/zl_version.h"
 
@@ -172,7 +176,8 @@ struct DeviceRun {
 
 void expectDeviceRunsDecode(const std::vector<DeviceRun>& device)
 {
-    const DecodeKernel& kernel = tokenizeCudaKernels().front();
+    // Exercise the portable path even when the test is running on Blackwell.
+    const DecodeKernel& kernel = tokenizeCudaKernels(false).front();
     std::vector<BoundCodecRun> runs;
     for (const auto& run : device) {
         runs.push_back(run.bound());
@@ -424,6 +429,240 @@ TEST(DecodeTokenizeCudaTest, RoundTripsCpuEncodedDataWithAlignedBuffers)
 TEST(DecodeTokenizeCudaTest, RoundTripsCpuEncodedDataWithMisalignedBuffers)
 {
     expectCpuEncodedRoundTrip(true);
+}
+
+RunData makeIndexedRun(
+        ZL_IDType transform,
+        size_t eltWidth,
+        size_t indexWidth,
+        size_t entries,
+        size_t count)
+{
+    RunData data{
+        .transform  = transform,
+        .eltWidth   = eltWidth,
+        .indexWidth = indexWidth,
+        .alphabet   = std::vector<uint8_t>(entries * eltWidth),
+        .indices    = std::vector<uint8_t>(count * indexWidth),
+        .original   = std::vector<uint8_t>(count * eltWidth),
+    };
+    for (size_t i = 0; i < data.alphabet.size(); ++i) {
+        data.alphabet[i] = static_cast<uint8_t>(i * 73 + i / 251);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        // Include out-of-range codes when the alphabet leaves room for them.
+        const uint64_t index =
+                i % 97 == 96 ? UINT64_MAX : (i * 5197 + i / 193) % entries;
+        std::memcpy(data.indices.data() + i * indexWidth, &index, indexWidth);
+    }
+    EXPECT_TRUE(ZS_tokenizeDecode(
+            data.original.data(),
+            data.alphabet.data(),
+            entries,
+            data.indices.data(),
+            count,
+            eltWidth,
+            indexWidth));
+    return data;
+}
+
+void expectMixedShardsDecode(
+        const std::array<DeviceRun, 4>& deviceRuns,
+        std::array<size_t, 2> descriptorCounts)
+{
+    auto device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    const std::array runs{
+        deviceRuns[0].bound(),
+        deviceRuns[1].bound(),
+        deviceRuns[2].bound(),
+        deviceRuns[3].bound(),
+    };
+    const DecodeKernel* kernel = nullptr;
+    std::array<ShardMeasure, 2> measures;
+    for (size_t i = 0; i < measures.size(); ++i) {
+        const std::array info{ runs[2 * i].info, runs[2 * i + 1].info };
+        std::vector<DecodeShard> shards;
+        ASSERT_FALSE(ZL_isError(device->chooseDecodeShards(info, shards)));
+        ASSERT_EQ(shards.size(), 1u);
+        if (kernel == nullptr) {
+            kernel = shards.front().kernel;
+        }
+        ASSERT_NE(kernel, nullptr);
+        ASSERT_EQ(kernel, shards.front().kernel);
+        ASSERT_FALSE(ZL_isError(kernel->measure(info, measures[i])));
+        EXPECT_EQ(measures[i].scratch.numDescriptors, descriptorCounts[i]);
+        EXPECT_EQ(measures[i].values[0], 1u);
+    }
+    BatchChoices choices;
+    ASSERT_FALSE(ZL_isError(kernel->choose(measures, choices)));
+    ASSERT_EQ(choices.descriptorSize, sizeof(TokenizeRange));
+    EXPECT_EQ(choices.values[0], 2u);
+    const size_t count = descriptorCounts[0] + descriptorCounts[1];
+    std::vector<TokenizeRange> descriptors(count);
+    size_t offset = 0;
+    for (size_t i = 0; i < measures.size(); ++i) {
+        ASSERT_FALSE(ZL_isError(kernel->describe(
+                choices,
+                { runs.data() + 2 * i, 2 },
+                { reinterpret_cast<std::byte*>(descriptors.data() + offset),
+                  descriptorCounts[i] * sizeof(TokenizeRange) })));
+        EXPECT_EQ(descriptors[offset].tiled, 0u);
+        offset += descriptorCounts[i];
+        EXPECT_EQ(descriptors[offset - 1].tiled, 1u);
+    }
+    const auto scratch = deviceAlloc<TokenizeRange>(count);
+    const auto word    = deviceAlloc<uint64_t>(1);
+    const auto status  = deviceAlloc<uint32_t>(1);
+    const auto reports = deviceAlloc<uint64_t>(reportsWordsOf(1));
+    const CudaStream native;
+    std::optional<Stream> stream;
+    ASSERT_FALSE(ZL_isError(device->wrapStream(native.get(), stream)));
+    ASSERT_TRUE(stream.has_value());
+    const size_t bytes = count * sizeof(TokenizeRange);
+    const auto result = stream->launchBatch(
+            *kernel,
+            choices,
+            { reinterpret_cast<const std::byte*>(descriptors.data()), bytes },
+            scratch.get(),
+            bytes,
+            { word.get(), status.get(), reports.get() });
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    ZL_CUDA_CHECK(cudaStreamSynchronize(native.get()));
+    for (const auto& run : deviceRuns) {
+        run.expectOriginalBytes();
+    }
+}
+
+TEST(DecodeTokenizeCudaTest, RoutesMixedNumericShards)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_numeric;
+    const std::array runs{
+        makeIndexedRun(codec, 8, 1, 256, 65539),
+        makeIndexedRun(codec, 8, 2, 256, 4096),
+        makeIndexedRun(codec, 8, 4, 256, 4093),
+        makeIndexedRun(codec, 4, 2, 32768, 32789),
+    };
+    const std::array deviceRuns{
+        // Full interior tiles can use shifted vector loads, but the last
+        // three indices end exactly at the end of the allocation.
+        DeviceRun{ runs[0], { 1, 1, 0 } },
+        DeviceRun{ runs[1], {} },
+        DeviceRun{ runs[2], {} },
+        DeviceRun{ runs[3], {} },
+    };
+    // 4096 is the whole-run cutoff for both shards; tiles are 2048 elements.
+    expectMixedShardsDecode(deviceRuns, { 34, 18 });
+}
+
+TEST(DecodeTokenizeCudaTest, TiledNumericGathersHandleShiftedPacketEdges)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_numeric;
+    const std::array runs{
+        makeIndexedRun(codec, 8, 2, 256, 65539),
+        makeIndexedRun(codec, 8, 2, 256, 37),
+        makeIndexedRun(codec, 4, 2, 32768, 32789),
+        makeIndexedRun(codec, 4, 2, 32768, 29),
+    };
+    // Exercise full tiles as well as the short final tiles. DeviceRun leaves
+    // no readable padding after each index array or dictionary.
+    for (const auto offsets :
+         { RunOffsets{ 0, 0, 0 },
+           RunOffsets{ 1, 1, 0 },
+           RunOffsets{ 3, 3, 8 },
+           RunOffsets{ 1, 1, 1 } }) {
+        const std::array deviceRuns{
+            DeviceRun{ runs[0], offsets },
+            DeviceRun{ runs[1], {} },
+            DeviceRun{ runs[2], offsets },
+            DeviceRun{ runs[3], {} },
+        };
+        expectMixedShardsDecode(deviceRuns, { 34, 18 });
+    }
+}
+
+TEST(DecodeTokenizeCudaTest, RoutesMixedFixedShards)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_fixed;
+    const std::array runs{
+        makeIndexedRun(codec, 2, 1, 62, 18007),
+        makeIndexedRun(codec, 2, 1, 24, 128),
+        makeIndexedRun(codec, 3, 1, 62, 18007),
+        makeIndexedRun(codec, 3, 1, 62, 517),
+    };
+    const std::array deviceRuns{
+        DeviceRun{ runs[0], {} },
+        DeviceRun{ runs[1], { 1, 1, 1 } },
+        DeviceRun{ runs[2], { 1, 1, 0 } },
+        DeviceRun{ runs[3], {} },
+    };
+    expectMixedShardsDecode(deviceRuns, { 10, 10 });
+    const std::array offsetRuns{
+        DeviceRun{ runs[0], { 1, 1, 0 } },
+        DeviceRun{ runs[1], { 1, 1, 0 } },
+        DeviceRun{ runs[2], { 0, 1, 1 } },
+        DeviceRun{ runs[3], { 1, 3, 1 } },
+    };
+    expectMixedShardsDecode(offsetRuns, { 10, 10 });
+
+    // Both shards now have only small two-byte tiles. The dedicated launch
+    // must handle an offset dictionary and indices and an unaligned output.
+    for (size_t outputOffset : { 0, 1 }) {
+        const std::array smallFixedTiles{
+            DeviceRun{ runs[0], {} },
+            DeviceRun{ runs[1], {} },
+            DeviceRun{ runs[0], { 1, 1, outputOffset } },
+            DeviceRun{ runs[1], { 1, 1, 0 } },
+        };
+        expectMixedShardsDecode(smallFixedTiles, { 10, 10 });
+    }
+}
+
+TEST(DecodeTokenizeCudaTest, DecodesCompactRunsWithMixedAlignment)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_fixed;
+    constexpr size_t kRuns = 41;
+    std::vector<RunData> data;
+    std::vector<DeviceRun> deviceRuns;
+    std::vector<TokenizeRange> ranges;
+    data.reserve(kRuns);
+    deviceRuns.reserve(kRuns);
+    ranges.reserve(kRuns);
+    for (size_t i = 0; i < kRuns; ++i) {
+        data.push_back(makeIndexedRun(codec, 2, 1, 24 + i % 9, 128));
+        // Most outputs fit sector stores; one warp must instead take the
+        // ordinary path. The last group contains only one valid descriptor.
+        deviceRuns.emplace_back(data.back(), RunOffsets{ i % 2, i % 4, i == 6 });
+        const auto range = asTokenizeRange(deviceRuns.back().bound());
+        ASSERT_TRUE(range.has_value());
+        ranges.push_back(*range);
+    }
+    const auto ranges_d = deviceAlloc<TokenizeRange>(kRuns);
+    ZL_CUDA_CHECK(cudaMemcpy(
+            ranges_d.get(),
+            ranges.data(),
+            kRuns * sizeof(TokenizeRange),
+            cudaMemcpyHostToDevice));
+    const CudaStream stream;
+    bool sectors = false;
+#if __CUDACC_VER_MAJOR__ >= 13
+    int ordinal = 0;
+    int major   = 0;
+    ZL_CUDA_CHECK(cudaGetDevice(&ordinal));
+    ZL_CUDA_CHECK(cudaDeviceGetAttribute(
+            &major, cudaDevAttrComputeCapabilityMajor, ordinal));
+    sectors = major >= 10;
+#endif
+    if (sectors) {
+        launchTokenizeRuns<true>(ranges_d.get(), kRuns, stream.get(), true);
+    } else {
+        launchTokenizeRuns<false>(ranges_d.get(), kRuns, stream.get(), true);
+    }
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    for (const auto& run : deviceRuns) {
+        run.expectOriginalBytes();
+    }
 }
 
 } // namespace
