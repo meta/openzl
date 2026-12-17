@@ -196,6 +196,7 @@ cpp_unittest(
         "../codecs/zstd:zstd_test_frames",
         "../common:cuda_error",
         "../common:cuda_raii",
+        "../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
         ":corrupt_frames",
         ":decompress_cuda",

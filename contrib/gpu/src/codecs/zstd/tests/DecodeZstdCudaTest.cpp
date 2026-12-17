@@ -13,10 +13,12 @@
 #include "contrib/gpu/src/codecs/zstd/decode_zstd_cuda.hpp"
 #include "contrib/gpu/src/codecs/zstd/plan_zstd_output.hpp"
 #include "contrib/gpu/src/codecs/zstd/tests/zstd_test_frames.h"
+#include "contrib/gpu/src/codecs/zstd/zstd_decode_cuda.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/wire_format.h"
@@ -125,8 +127,9 @@ ZL_Report decodeBatch(
 void expectDecodesUnevenBatch(const DecodeKernel& kernel)
 {
     std::vector<std::unique_ptr<DeviceZstdRun>> runs;
-    const size_t sizes[]    = { 300000, 1, 70000, 1234567 };
-    const unsigned levels[] = { 3, 1, 19, 5 };
+    // 16383 and 16384 bytes: just below and at kZstdPointerJumpMinBytes.
+    const size_t sizes[]    = { 300000, 1, 70000, 1234567, 16383, 16384 };
+    const unsigned levels[] = { 3, 1, 19, 5, 3, 3 };
     std::vector<BoundCodecRun> batch;
     for (size_t i = 0; i < std::size(sizes); ++i) {
         runs.push_back(
@@ -208,11 +211,115 @@ TEST(DecodeZstdCudaTest, EachPartTakesTheScratchOfItsOwnFrames)
     EXPECT_LT(whole.at(0).extraBytes, 4 * onlyLarge.at(0).extraBytes);
 }
 
+TEST(DecodeZstdCudaTest,
+     AShardOfSerialFramesReservesItsPartOfThePointerJumpState)
+{
+    // Protects the scratch of a merged batch with pointer jumping: the shards
+    // of a merged batch reserve at least the scratch of the whole batch, also
+    // when every frame of one shard is below kZstdPointerJumpMinBytes, so
+    // that it takes no jump positions. The test fails if such a shard
+    // reserves no pointer-jump state, while the merged batch takes the repeat
+    // offsets of its blocks and a base for each of its frames.
+    std::vector<std::unique_ptr<DeviceZstdRun>> runs;
+    std::vector<CodecRunInfo> serial;
+    for (unsigned i = 0; i < 64; ++i) {
+        runs.push_back(
+                std::make_unique<DeviceZstdRun>(
+                        i % 2 == 0 ? std::string{}
+                                   : test::makeCompressibleBytes(1000, i),
+                        3));
+        serial.push_back(runs.back()->run.info);
+    }
+    const DeviceZstdRun jumping{
+        test::makeCompressibleBytes(kZstdPointerJumpMinBytes, 0), 3
+    };
+    std::vector<CodecRunInfo> all = serial;
+    all.push_back(jumping.run.info);
+    const DecodeKernel& cuda =
+            zstdCudaKernels(ZstdMatchResolution::pointerJump)[0];
+
+    const std::vector<ShardScratch> parts =
+            partScratch(cuda, { serial, { jumping.run.info } });
+    const std::vector<ShardScratch> whole = partScratch(cuda, { all });
+
+    EXPECT_GE(
+            parts.at(0).extraBytes + parts.at(1).extraBytes,
+            whole.at(0).extraBytes);
+}
+
 TEST(DecodeZstdCudaTest, CudaComesFirstAndDecodesAnUnevenBatch)
 {
     ASSERT_FALSE(zstdCudaKernels().empty());
     EXPECT_EQ(std::string{ zstdCudaKernels().front().name }, "zstd.cuda");
     expectDecodesUnevenBatch(zstdCudaKernels().front());
+}
+
+TEST(DecodeZstdCudaTest, EveryMatchResolutionDecodesAnUnevenBatch)
+{
+    // Protects the match-resolution option of the zstd kernels: each mode
+    // decodes a batch of frames of 1 byte to 1.2 MB byte-exact, with frames
+    // just below and at kZstdPointerJumpMinBytes. The test fails if a mode
+    // decodes in scratch that its measure did not reserve, or decodes a
+    // frame to other bytes.
+    for (const ZstdMatchResolution resolution :
+         { ZstdMatchResolution::serial, ZstdMatchResolution::pointerJump }) {
+        const DecodeKernel& cuda = zstdCudaKernels(resolution)[0];
+        ASSERT_EQ(std::string{ cuda.name }, "zstd.cuda");
+        expectDecodesUnevenBatch(cuda);
+    }
+}
+
+TEST(DecodeZstdCudaTest, PointerJumpingFromSixteenKiBIsTheDefault)
+{
+    // Protects the default match resolution: frames of at least 16 KiB
+    // resolve their matches by pointer jumping, and smaller frames execute
+    // serially. Serial execution stays selectable and reserves no
+    // pointer-jump state. The test fails if the default of CudaDeviceOptions
+    // or of zstdCudaKernels changes, if a frame below 16 KiB takes jump
+    // positions or a frame of 16 KiB takes none, or if a serial measure
+    // reserves the state.
+    EXPECT_EQ(
+            CudaDeviceOptions{}.zstdMatchResolution,
+            ZstdMatchResolution::pointerJump);
+    const DeviceZstdRun run{ test::makeCompressibleBytes(300000, 0), 3 };
+    const auto measureOf = [](const DecodeKernel& kernel,
+                              const DeviceZstdRun& r) {
+        ShardMeasure measure;
+        EXPECT_FALSE(ZL_isError(kernel.measure({ &r.run.info, 1 }, measure)));
+        return measure;
+    };
+    const auto extraBytesOf = [&](const DecodeKernel& kernel) {
+        return measureOf(kernel, run).scratch.extraBytes;
+    };
+    const DeviceKernelTable table = cudaKernelTable(CudaDeviceOptions{});
+    const DecodeKernel& byDefaultKernel =
+            table.decode[ZL_StandardTransformID_zstd].front();
+    const DeviceZstdRun below{
+        test::makeCompressibleBytes(kZstdPointerJumpMinBytes - 1, 1), 3
+    };
+    const DeviceZstdRun at{
+        test::makeCompressibleBytes(kZstdPointerJumpMinBytes, 2), 3
+    };
+
+    const size_t byDefault = extraBytesOf(byDefaultKernel);
+    const size_t serial =
+            extraBytesOf(zstdCudaKernels(ZstdMatchResolution::serial)[0]);
+    const size_t jump =
+            extraBytesOf(zstdCudaKernels(ZstdMatchResolution::pointerJump)[0]);
+
+    EXPECT_EQ(byDefault, jump);
+    EXPECT_EQ(extraBytesOf(zstdCudaKernels()[0]), jump);
+    // values[3] holds the jump positions of the measured frames.
+    EXPECT_EQ(measureOf(byDefaultKernel, below).values[3], 0u);
+    EXPECT_EQ(
+            measureOf(byDefaultKernel, at).values[3], kZstdPointerJumpMinBytes);
+    // The decoder scratch without pointer-jump state, and one status.
+    EXPECT_EQ(
+            serial,
+            zstdDecodeDeviceScratchBytes(1, zstdFrameScratchBudget(300000))
+                    + sizeof(ZstdFrameStatus));
+    // About 5 bytes per content byte of the run.
+    EXPECT_GE(jump, serial + 5 * 300000);
 }
 
 } // namespace

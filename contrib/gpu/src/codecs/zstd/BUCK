@@ -105,7 +105,10 @@ cpp_library(
         ":decode_zstd_binding",
         ":zstd_decode_cuda",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":zstd_frame",
+    ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
@@ -182,6 +185,7 @@ cpp_unittest(
         "fbsource//third-party/googletest:gtest",
         ":decode_zstd_cuda",
         ":plan_zstd_output",
+        ":zstd_decode_cuda",
         ":zstd_test_frames",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],

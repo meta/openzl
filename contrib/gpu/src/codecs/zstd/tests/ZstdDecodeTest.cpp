@@ -76,12 +76,15 @@ void expectFailureReportsMatchStatuses(const GpuResult& r)
 /**
  * Every source and destination gets its own exact-size allocation, so
  * compute-sanitizer sees any access outside a frame. With @p unaligned,
- * frame i starts i % 8 bytes into its allocation.
+ * frame i starts i % 8 bytes into its allocation. The block pipeline
+ * resolves the matches of each frame of at least @p jumpMinBytes content
+ * bytes by pointer jumping.
  */
 GpuResult decodeOnGpuWith(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
-        bool unaligned)
+        bool unaligned,
+        uint64_t jumpMinBytes = kZstdNoPointerJump)
 {
     const size_t n = frames.size();
     std::vector<DevicePtr<uint8_t>> srcs;
@@ -117,11 +120,17 @@ GpuResult decodeOnGpuWith(
             cudaMemset(reports_d.get(), 0xFF, reportWords * sizeof(uint64_t)));
     FailureOutputs failure = testkit::withUnreadFrameStatuses(failure_d.get());
     failure.reports_d      = reports_d.get();
-    const size_t scratchBytes          = zstdDecodeScratchBytes(descs);
+    const size_t scratchBytes = zstdDecodeScratchBytes(descs, jumpMinBytes);
     const DevicePtr<uint8_t> scratch_d = deviceAlloc<uint8_t>(scratchBytes + 1);
     GpuResult r;
     r.report = decodeZstdFramesCuda(
-            descs, statuses_d.get(), failure, scratch_d.get(), scratchBytes, 0);
+            descs,
+            statuses_d.get(),
+            failure,
+            scratch_d.get(),
+            scratchBytes,
+            0,
+            jumpMinBytes);
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
     r.statuses.resize(n);
     ZL_CUDA_CHECK(cudaMemcpy(
@@ -155,8 +164,9 @@ GpuResult decodeOnGpuWith(
     return r;
 }
 
-/// Decodes with all three decode paths and expects the same results.
-/// @returns the pipeline's result.
+/// Decodes with all three decode paths, and in the pipeline both serially and
+/// with pointer jumping for every frame, and expects the same results.
+/// @returns the pipeline's serial result.
 GpuResult decodeOnGpu(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
@@ -168,9 +178,13 @@ GpuResult decodeOnGpu(
     const GpuResult twoWarp = decodeOnGpuWith(frames, dstSizes, unaligned);
     zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
     GpuResult pipe = decodeOnGpuWith(frames, dstSizes, unaligned);
+    const GpuResult jump =
+            decodeOnGpuWith(frames, dstSizes, unaligned, /*jumpMinBytes=*/0);
     zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
-    for (const auto& [name, other] : { std::pair{ "two-warp kernel", &twoWarp },
-                                       std::pair{ "warp kernel", &warp } }) {
+    for (const auto& [name, other] :
+         { std::pair{ "two-warp kernel", &twoWarp },
+           std::pair{ "warp kernel", &warp },
+           std::pair{ "pipeline with pointer jumping", &jump } }) {
         EXPECT_EQ(ZL_isError(other->report), ZL_isError(pipe.report)) << name;
         for (size_t i = 0; i < frames.size(); ++i) {
             EXPECT_EQ(pipe.statuses[i], other->statuses[i])
@@ -237,6 +251,65 @@ std::vector<uint8_t> literalHeavyData(size_t size, uint64_t seed)
                 out.begin() + (pos - 4096),
                 out.begin() + (pos - 4096 + 64),
                 out.begin() + pos);
+    }
+    return out;
+}
+
+/// Each 64-byte segment repeats the previous one with its first byte
+/// changed, so each match copies the bytes of the previous match: one chain
+/// of matches through the whole frame.
+std::vector<uint8_t> matchChainData(size_t size, uint64_t seed)
+{
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> out = makeData(DataKind::random, 64, seed);
+    while (out.size() < size) {
+        std::vector<uint8_t> segment(out.end() - 64, out.end());
+        segment[0] = (uint8_t)rng();
+        out.insert(out.end(), segment.begin(), segment.end());
+    }
+    out.resize(size);
+    return out;
+}
+
+/// Random literals between runs of a pattern of 1 to 15 bytes: matches with
+/// an offset below their length, many longer than 256 bytes, and one run of
+/// 300000 bytes of one byte.
+std::vector<uint8_t> overlapData(size_t size, uint64_t seed)
+{
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> out;
+    out.insert(out.end(), 300000, (uint8_t)rng());
+    while (out.size() < size) {
+        std::vector<uint8_t> pattern(1 + rng() % 15);
+        for (uint8_t& b : pattern) {
+            b = (uint8_t)rng();
+        }
+        const size_t reps = 2 + rng() % 4000 / pattern.size();
+        for (size_t r = 0; r < reps; ++r) {
+            out.insert(out.end(), pattern.begin(), pattern.end());
+        }
+        for (int k = 0; k < 8; ++k) {
+            out.push_back((uint8_t)rng());
+        }
+    }
+    out.resize(size);
+    return out;
+}
+
+/// 700000 random bytes, then copies of parts of them: matches of up to the
+/// largest length whose sources lie many blocks back and cross block
+/// boundaries.
+std::vector<uint8_t> farMatchData(uint64_t seed)
+{
+    constexpr size_t kBase   = 700000;
+    std::vector<uint8_t> out = makeData(DataKind::random, kBase, seed);
+    std::mt19937_64 rng(seed);
+    for (int k = 0; k < 12; ++k) {
+        const size_t len = 20000 + rng() % 120000;
+        const size_t pos = rng() % (kBase - len);
+        std::vector<uint8_t> part(out.begin() + pos, out.begin() + pos + len);
+        out.insert(out.end(), part.begin(), part.end());
+        out.push_back((uint8_t)rng());
     }
     return out;
 }
@@ -379,6 +452,37 @@ TEST_F(ZstdDecodeTest, CorpusCoversFormatFeatures)
     EXPECT_GT(f.literalHeavyBlocks, 0u);
 }
 
+TEST(ZstdDecodeMatchTest, AdversarialMatchesDecodeByteExact)
+{
+    // Frames whose matches stress the match resolution: a chain of one match
+    // per 64 bytes through the whole frame (also in 4 KiB blocks, which
+    // start each block with a repeat offset from the previous block),
+    // overlapping matches with offsets 1 to 15, and long matches whose
+    // sources lie many blocks back. Every decode path and both match
+    // resolutions of the pipeline must give the original bytes. This fails
+    // if a pointer chain ends at a wrong byte, if an overlapping match reads
+    // its own unwritten bytes, or if a repeat offset or a source in an
+    // earlier block resolves to another position.
+    LibzstdParams fast;
+    fast.level     = 1;
+    fast.windowLog = 22;
+    LibzstdParams strong;
+    strong.level     = 19;
+    strong.windowLog = 22;
+    LibzstdParams smallBlocks;
+    smallBlocks.windowLog  = 22;
+    smallBlocks.flushEvery = 4096;
+    const std::vector<HostFrame> frames{
+        libzstdFrame(matchChainData(1 << 20, 11), fast),
+        libzstdFrame(matchChainData(1 << 20, 12), smallBlocks),
+        libzstdFrame(matchChainData(200000, 13), strong),
+        libzstdFrame(overlapData(1 << 20, 14), fast),
+        libzstdFrame(overlapData(700000, 15), strong),
+        libzstdFrame(farMatchData(16), fast),
+    };
+    expectDecodesExactly(frames);
+}
+
 TEST_F(ZstdDecodeTest, StandardFramesWithMagicDecode)
 {
     std::vector<HostFrame> frames;
@@ -502,7 +606,9 @@ TEST(ZstdDecodeOpenZLTest, OpenZLZstdStreamsDecodeByteExact)
 }
 
 /// zstdDecodeScratchBytes of @p frames, which reads only the content sizes.
-size_t scratchBytesOf(const std::vector<HostFrame>& frames)
+size_t scratchBytesOf(
+        const std::vector<HostFrame>& frames,
+        uint64_t jumpMinBytes = kZstdNoPointerJump)
 {
     std::vector<ZstdFrame> descs;
     for (const HostFrame& f : frames) {
@@ -513,7 +619,119 @@ size_t scratchBytesOf(const std::vector<HostFrame>& frames)
                            f.content.size(),
                            f.magicless });
     }
-    return zstdDecodeScratchBytes(descs);
+    return zstdDecodeScratchBytes(descs, jumpMinBytes);
+}
+
+TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
+{
+    // Protects the size of the pointer-jump state: 5 bytes per position (the
+    // content size of each frame, rounded up to 4), plus the repeat offsets
+    // of the blocks and one base per frame. The test fails if the state is
+    // sized from the sequence budget, which gives every frame 192 more
+    // positions, or if serial decodes take the state too.
+    std::vector<HostFrame> frames;
+    for (uint64_t seed = 0; seed < 64; ++seed) {
+        frames.push_back(libzstdFrame(
+                makeData(DataKind::text, 1001, 300 + seed), LibzstdParams{}));
+    }
+    frames.push_back(libzstdFrame(
+            makeData(DataKind::text, 1 << 20, 31), LibzstdParams{}));
+    size_t positions = 0;
+    size_t blocks    = 0;
+    for (const HostFrame& f : frames) {
+        const size_t size = f.content.size();
+        positions += (size + 3) / 4 * 4;
+        blocks += zstdFrameScratchBudget(size).blocks;
+    }
+
+    const size_t serial = scratchBytesOf(frames);
+    const size_t jump   = scratchBytesOf(frames, /*jumpMinBytes=*/0);
+
+    // Each of the 4 regions rounds up to the 256-byte scratch alignment.
+    const size_t exact = 5 * positions + 12 * blocks + 4 * (frames.size() + 1);
+    EXPECT_GE(jump - serial, exact);
+    EXPECT_LE(jump - serial, exact + 4 * 256);
+}
+
+TEST(ZstdDecodeScratchTest, FramesBelowTheJumpMinimumTakeNoJumpPositions)
+{
+    // Protects the jump minimum of a launch: a frame below it takes no
+    // positions of the pointer-jump state and executes serially, and a frame
+    // at it takes its content size. With a minimum of 0, an empty frame takes
+    // 4 positions. The test fails if the minimum is off by one, or if a frame
+    // below it takes positions.
+    EXPECT_EQ(
+            zstdFrameScratchBudget(
+                    kZstdPointerJumpMinBytes - 1, kZstdPointerJumpMinBytes)
+                    .jumpPositions,
+            0u);
+    EXPECT_EQ(
+            zstdFrameScratchBudget(
+                    kZstdPointerJumpMinBytes, kZstdPointerJumpMinBytes)
+                    .jumpPositions,
+            kZstdPointerJumpMinBytes);
+    EXPECT_EQ(
+            zstdFrameScratchBudget(0, kZstdPointerJumpMinBytes).jumpPositions,
+            0u);
+    EXPECT_EQ(zstdFrameScratchBudget(0, 0).jumpPositions, 4u);
+    EXPECT_EQ(zstdFrameScratchBudget(1 << 20).jumpPositions, 0u);
+}
+
+TEST(ZstdDecodeMatchTest, FramesBelowTheJumpMinimumDecodeNextToJumpingFrames)
+{
+    // Protects pointer jumping with the default minimum: thousands of small
+    // frames with empty jump ranges lie between frames just below, at, and
+    // above kZstdPointerJumpMinBytes, in one pipeline launch. The test fails
+    // if the resolve kernel finds the wrong frame for a position past the
+    // empty ranges, or if a frame decodes to other bytes.
+    // 200000 is not a multiple of kJumpTile (4096), so the tile that ends
+    // frame 1500 crosses the 999 empty-range frames into frame 2500 and
+    // exercises jumpFrameAt's mid-tile search.
+    const std::vector<size_t> large = { kZstdPointerJumpMinBytes - 1,
+                                        200000,
+                                        kZstdPointerJumpMinBytes };
+    std::vector<HostFrame> frames;
+    for (size_t i = 0; i < 3000; ++i) {
+        if (i % 1000 == 500) {
+            frames.push_back(libzstdFrame(
+                    makeData(DataKind::text, large[i / 1000], 700 + i),
+                    LibzstdParams{}));
+        } else {
+            frames.push_back(libzstdFrame(
+                    makeData(DataKind::text, 300 + i % 97, 900 + i),
+                    LibzstdParams{}));
+        }
+    }
+    zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
+
+    const GpuResult r = decodeOnGpuWith(
+            frames, contentSizes(frames), false, kZstdPointerJumpMinBytes);
+
+    zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
+    ASSERT_FALSE(ZL_isError(r.report));
+    for (size_t i = 0; i < frames.size(); ++i) {
+        EXPECT_EQ(r.statuses[i], ZstdFrameStatus::ok)
+                << "frame " << i << ": " << zstdFrameStatusName(r.statuses[i]);
+        EXPECT_TRUE(r.outputs[i] == frames[i].content) << "frame " << i;
+    }
+}
+
+TEST(ZstdDecodeScratchTest, JumpPositionsPastThirtyTwoBitsTakeTheSerialScratch)
+{
+    // Protects the fallback of pointer jumping to serial execution: a pointer
+    // holds 32 bits, so a budget with 2^32 - 4096 jump positions or more
+    // reserves no pointer-jump state, also when the count wraps in 64 bits.
+    // The test fails if such a budget reserves the state, whose positions
+    // the pointers cannot address.
+    ZstdScratchBudget budget = zstdFrameScratchBudget(1 << 20);
+    const size_t serial      = zstdDecodeDeviceScratchBytes(1, budget);
+
+    budget.jumpPositions = (uint64_t{ 1 } << 32) - 4100;
+    EXPECT_GT(zstdDecodeDeviceScratchBytes(1, budget), serial);
+    budget.jumpPositions = (uint64_t{ 1 } << 32) - 4096;
+    EXPECT_EQ(zstdDecodeDeviceScratchBytes(1, budget), serial);
+    budget.jumpPositions = UINT64_MAX - 3;
+    EXPECT_EQ(zstdDecodeDeviceScratchBytes(1, budget), serial);
 }
 
 TEST(ZstdDecodeScratchTest, EachFrameTakesTheScratchOfItsOwnSize)
@@ -729,6 +947,74 @@ HostFrame huffmanLog12Frame(size_t numLiterals)
     f.content   = literals;
     f.magicless = true;
     return f;
+}
+
+/**
+ * A single-segment frame of one 128 KiB block whose literal lengths add up to
+ * 2^32: 32672 RLE literals and 32800 sequences of RLE codes (literal length
+ * code 35, offset code 0, match length code 0). The first 32768 sequences
+ * take 131008 literals each and the last 32 take 65536, and each sequence has
+ * a match of 3 bytes at offset 1. A 32-bit literal cursor wraps to 0, and the
+ * 98400 match bytes and the 32672 literals fill the block, so only the
+ * literal checks of the execution can reject the frame.
+ */
+HostFrame wrappingLiteralsFrame()
+{
+    constexpr uint32_t kContent  = 128 * 1024;
+    constexpr uint32_t kLiterals = 32672;
+    constexpr uint32_t kSeqs     = 32800;
+    BitWriter bw;
+    // The decoder reads the first sequence from the end of the stream. Each
+    // sequence has only the 16 extra bits of its literal length.
+    for (uint32_t i = kSeqs; i-- > 0;) {
+        bw.add(i < 32768 ? 131008 - 65536 : 0, 16);
+    }
+    const std::vector<uint8_t> stream = bw.finish();
+    const uint32_t litHdr             = 1 | (3 << 2) | (kLiterals << 4);
+    const uint32_t seqCount           = kSeqs - 0x7F00;
+    std::vector<uint8_t> block        = {
+        (uint8_t)litHdr,
+        (uint8_t)(litHdr >> 8),
+        (uint8_t)(litHdr >> 16),
+        'a', // the RLE literal byte
+        0xFF,
+        (uint8_t)seqCount,
+        (uint8_t)(seqCount >> 8),
+        0x54, // RLE modes for the three codes
+        35,
+        0,
+        0,
+    };
+    block.insert(block.end(), stream.begin(), stream.end());
+    HostFrame f;
+    // Single segment, 4-byte content size.
+    f.frame           = { 0xA0,
+                          (uint8_t)kContent,
+                          (uint8_t)(kContent >> 8),
+                          (uint8_t)(kContent >> 16),
+                          (uint8_t)(kContent >> 24) };
+    const uint32_t bh = 1 | (2 << 1) | ((uint32_t)block.size() << 3);
+    f.frame.insert(
+            f.frame.end(),
+            { (uint8_t)bh, (uint8_t)(bh >> 8), (uint8_t)(bh >> 16) });
+    f.frame.insert(f.frame.end(), block.begin(), block.end());
+    f.magicless = true;
+    return f;
+}
+
+TEST(ZstdDecodeMatchTest, LiteralLengthsPastTwoToThe32AreCorrupt)
+{
+    // Protects the stop of each execution at the first failed sub-batch of a
+    // block. The literal lengths of this frame add up to 2^32. A kernel
+    // that adds them after a failed check wraps its 32-bit cursors back into
+    // the block, passes the checks of a later sub-batch, and writes far
+    // outside the frame. The test fails if a path decodes the frame, or if a
+    // write outside the frame faults.
+    const GpuResult r =
+            decodeOnGpu({ wrappingLiteralsFrame() }, { 128 * 1024 }, false);
+
+    ASSERT_FALSE(ZL_isError(r.report));
+    EXPECT_EQ(r.statuses.at(0), ZstdFrameStatus::corruption);
 }
 
 TEST(ZstdDecodeErrorTest, TrailingFramesDecodeWhereLibzstdDecodesThem)

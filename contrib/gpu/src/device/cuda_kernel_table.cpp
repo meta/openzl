@@ -19,7 +19,7 @@ void setKernels(
 
 } // namespace
 
-DeviceKernelTable cudaKernelTable()
+DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
 {
     DeviceKernelTable kernels{};
     kernels[UtilityKernel::compressedChecksum] =
@@ -30,7 +30,9 @@ DeviceKernelTable cudaKernelTable()
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
-    setKernels(table[ZL_StandardTransformID_zstd], zstdCudaKernels());
+    setKernels(
+            table[ZL_StandardTransformID_zstd],
+            zstdCudaKernels(options.zstdMatchResolution));
     return kernels;
 }
 

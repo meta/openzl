@@ -36,10 +36,18 @@ size_t extraBytesOf(size_t numFrames, const ZstdScratchBudget& budget)
 
 /**
  * Sets @c values[0] to the content size of the largest frame of @p runs, and
- * @c values[1] and @c values[2] to the sums of the block and sequence budgets
- * of the frames. Each frame takes the budget of its own size, so the scratch
- * of @p runs does not depend on the other parts.
+ * @c values[1], @c values[2], and @c values[3] to the sums of the block,
+ * sequence, and pointer-jump budgets of the frames. Each frame takes the
+ * budget of its own size, so the scratch of @p runs does not depend on the
+ * other parts. Only the frames that pointer-jump take positions, so serial
+ * execution reserves no pointer-jump state.
+ *
+ * A merged batch with jumping frames takes the repeat offsets of all its
+ * blocks and a base for each of its frames. So with pointer jumping, a part
+ * whose frames all execute serially reserves the scratch of 4 positions,
+ * which holds those for its own frames.
  */
+template <ZstdMatchResolution kResolution>
 ZL_Report measureCudaRuns(
         poly::span<const CodecRunInfo> runs,
         ShardMeasure& measure)
@@ -49,18 +57,25 @@ ZL_Report measureCudaRuns(
     for (const CodecRunInfo& run : runs) {
         const size_t dstSize = zstdFrameInfoOf(run)->dstSize;
         measure.values[0]    = std::max<uint64_t>(measure.values[0], dstSize);
-        budget += zstdFrameScratchBudget(dstSize);
+        budget +=
+                zstdFrameScratchBudget(dstSize, zstdJumpMinBytes(kResolution));
+    }
+    ZstdScratchBudget reserved = budget;
+    if (kResolution == ZstdMatchResolution::pointerJump
+        && reserved.jumpPositions == 0) {
+        reserved.jumpPositions = 4;
     }
     measure.values[1] = budget.blocks;
     measure.values[2] = budget.seqs;
+    measure.values[3] = budget.jumpPositions;
     measure.scratch   = { .numDescriptors = runs.size(),
-                          .extraBytes     = extraBytesOf(runs.size(), budget) };
+                          .extraBytes     = extraBytesOf(runs.size(), reserved) };
     return ZL_returnSuccess();
 }
 
 /**
  * Sets @c values[0] to the content size of the largest frame of every part,
- * which chooses the decode path, and @c values[1] and @c values[2] to the
+ * which chooses the decode path, and @c values[1] to @c values[3] to the
  * sums of the budgets of every part.
  */
 ZL_Report chooseCudaLaunch(
@@ -73,13 +88,16 @@ ZL_Report chooseCudaLaunch(
         choices.values[0] = std::max(choices.values[0], part.values[0]);
         choices.values[1] += part.values[1];
         choices.values[2] += part.values[2];
+        choices.values[3] += part.values[3];
     }
     return ZL_returnSuccess();
 }
 
 ZstdScratchBudget budgetOf(const BatchChoices& choices)
 {
-    return { .blocks = choices.values[1], .seqs = choices.values[2] };
+    return { .blocks        = choices.values[1],
+             .seqs          = choices.values[2],
+             .jumpPositions = choices.values[3] };
 }
 
 ZL_Report describeCudaRuns(
@@ -113,9 +131,11 @@ ZL_Report describeCudaRuns(
  * Copies the frames to the start of @p scratch_d and decodes them with the
  * CUDA decoder in one call, because its pipeline needs many frames and blocks
  * to fill the GPU. The decoder's scratch and the statuses follow the frames.
- * The decoder reports each failed frame to @p failure, and nothing reads the
- * statuses on the host.
+ * The budget of @p choices has pointer-jump positions only if the shards
+ * measured them, with the jump minimum of @p kResolution. The decoder reports
+ * each failed frame to @p failure, and nothing reads the statuses on the host.
  */
+template <ZstdMatchResolution kResolution>
 ZL_Report launchCudaFrames(
         const BatchChoices& choices,
         poly::span<const std::byte> descriptors_h,
@@ -160,22 +180,32 @@ ZL_Report launchCudaFrames(
             failure,
             scratchBase_d + extraAt,
             decoderBytes,
-            cudaStream);
+            cudaStream,
+            zstdJumpMinBytes(kResolution));
 }
+
+/// The zstd kernel for @p kResolution.
+template <ZstdMatchResolution kResolution>
+constexpr DecodeKernel kKernels[] = {
+    { .name     = "zstd.cuda",
+      .accepts  = acceptsCuda,
+      .measure  = measureCudaRuns<kResolution>,
+      .choose   = chooseCudaLaunch,
+      .describe = describeCudaRuns,
+      .launch   = launchCudaFrames<kResolution> },
+};
 
 } // namespace
 
-poly::span<const DecodeKernel> zstdCudaKernels()
+poly::span<const DecodeKernel> zstdCudaKernels(ZstdMatchResolution resolution)
 {
-    static constexpr DecodeKernel kKernels[] = {
-        { .name     = "zstd.cuda",
-          .accepts  = acceptsCuda,
-          .measure  = measureCudaRuns,
-          .choose   = chooseCudaLaunch,
-          .describe = describeCudaRuns,
-          .launch   = launchCudaFrames },
-    };
-    return kKernels;
+    switch (resolution) {
+        case ZstdMatchResolution::pointerJump:
+            return kKernels<ZstdMatchResolution::pointerJump>;
+        case ZstdMatchResolution::serial:
+        default:
+            return kKernels<ZstdMatchResolution::serial>;
+    }
 }
 
 } // namespace openzl::gpu

@@ -20,9 +20,11 @@
 #include "contrib/gpu/src/codecs/zstd/tests/zstd_test_frames.h"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/corrupt_frames.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
+#include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
@@ -1473,6 +1475,96 @@ TEST(GpuDecompressEndToEndTest, DecodesHostFramesThatArePartlyPinned)
     EXPECT_EQ(lastError, cudaSuccess);
     ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
     EXPECT_EQ(decoded, (std::vector<std::string>{ bytes, bytes }));
+}
+
+/// A per-call device memory provider that keeps the size of each request.
+class SizeRecordingProvider final : public DeviceMemoryProvider {
+   public:
+    std::vector<size_t> sizes;
+
+    ZL_Report acquire(
+            const Stream& stream,
+            size_t size,
+            size_t alignment,
+            std::byte*& block_d) override
+    {
+        sizes.push_back(size);
+        return perCall_.acquire(stream, size, alignment, block_d);
+    }
+
+    void release(const Stream& stream, std::byte* block_d) noexcept override
+    {
+        perCall_.release(stream, block_d);
+    }
+
+   private:
+    PerCallDeviceMemoryProvider perCall_;
+};
+
+/**
+ * Decodes @p frame_h, which decodes to @p expected, on a CUDA device with
+ * @p options, and @returns the bytes that the decode requests from its memory
+ * provider.
+ */
+size_t requestedDeviceBytes(
+        const std::string& frame_h,
+        const std::string& expected,
+        const CudaDeviceOptions& options)
+{
+    const std::unique_ptr<Device> device = makeCurrentCudaDevice(options);
+    SizeRecordingProvider memory;
+    DCtx dctx;
+    dctx.refDevice(*device);
+    dctx.refMemoryProvider(&memory);
+    const DevicePtr<std::byte> dst_d = deviceAlloc<std::byte>(expected.size());
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    const ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                      .frameStatuses_d = statuses_d.get() };
+    const poly::span<std::byte> dst{ dst_d.get(), expected.size() };
+    const ZL_GPU_Frame source{ .src_d   = nullptr,
+                               .src_h   = frame_h.data(),
+                               .srcSize = frame_h.size() };
+
+    const ZL_Report result =
+            dctx.decompress({ &dst, 1 }, {}, status, { &source, 1 }, nullptr);
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+
+    EXPECT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(deviceValue(failure_d.get()), 0u);
+    EXPECT_EQ(deviceBytes(dst_d.get(), expected.size()), expected);
+    size_t total = 0;
+    for (const size_t size : memory.sizes) {
+        total += size;
+    }
+    return total;
+}
+
+TEST(GpuDecompressEndToEndTest,
+     DefaultZstdDecodeRequestsThePointerJumpWorkspace)
+{
+    // Protects the default match resolution of zstd: a 1 MiB frame resolves
+    // its matches by pointer jumping, so a device with default options
+    // requests about 5 bytes more per decompressed zstd byte from its memory
+    // provider than serial execution. The test fails if the default changes,
+    // or if a serial decode reserves the pointer-jump state.
+    const std::string values = test::makeCompressibleBytes(1 << 20, 5);
+    const std::string frame  = test::makeZstdFrame(values);
+
+    const size_t byDefault = requestedDeviceBytes(frame, values, {});
+    const size_t serial    = requestedDeviceBytes(
+            frame,
+            values,
+            { .zstdMatchResolution = ZstdMatchResolution::serial });
+    const size_t jump = requestedDeviceBytes(
+            frame,
+            values,
+            { .zstdMatchResolution = ZstdMatchResolution::pointerJump });
+
+    EXPECT_EQ(byDefault, jump);
+    EXPECT_GE(jump, serial + 5 * values.size());
 }
 
 TEST(GpuDecompressEndToEndTest, ReportsEachCorruptZstdFrame)

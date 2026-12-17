@@ -73,7 +73,10 @@ cpp_library(
         "../common:cuda_launch",
         "../common:failure_report",
     ],
-    exported_deps = [":device"],
+    exported_deps = [
+        "../codecs/zstd:zstd_frame",
+        ":device",
+    ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
