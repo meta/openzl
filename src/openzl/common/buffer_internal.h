@@ -18,12 +18,16 @@
 #ifndef ZSTRONG_COMMON_BUFFER_INTERNAL_H
 #define ZSTRONG_COMMON_BUFFER_INTERNAL_H
 
+#include <stddef.h>
+
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
 #include "openzl/common/vector.h"
 #include "openzl/shared/mem.h" // ZL_memcpy
 #include "openzl/shared/portability.h"
 #include "openzl/zl_buffer.h" // WBuffer
 #include "openzl/zl_errors.h" // ZL_Report
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 
