@@ -18,12 +18,17 @@
 
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/graph_builders.h"
+#include "contrib/gpu/testkit/graph_from_text.h"
 #include "contrib/gpu/testkit/graph_text.h"
 #include "contrib/gpu/testkit/nimble_graph.h"
 #include "contrib/gpu/testkit/parse_plan.h"
+#include "openzl/codecs/bitpack/common_bitpack_kernel.h"
+#include "openzl/codecs/partition/common_partition.h"
+#include "openzl/codecs/zl_partition.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
+#include "openzl/shared/bits.h"
 #include "openzl/shared/mem.h"
 
 namespace openzl::gpu::testkit {
@@ -65,6 +70,11 @@ constexpr uint32_t kMaxOffsetCodes = 24;
 // writes an extra match length.
 constexpr uint32_t kMaxMatchLengthCode = 15;
 
+// Bounds intermediate expansion from nested bitunpack nodes. Two levels of
+// 1-bit unpacking expand 64x; frame_factory.cpp uses matching retry bounds.
+constexpr size_t kMaxBitunpackExpansion = 64;
+constexpr size_t kMaxBitunpackBytes     = size_t{ 256 } << 20;
+
 [[noreturn]] void unsupported(const GraphNode& node, const std::string& why)
 {
     throw std::invalid_argument(
@@ -84,6 +94,74 @@ uint64_t widthMask(size_t width)
     return width >= 8 ? ~uint64_t{ 0 } : (uint64_t{ 1 } << (8 * width)) - 1;
 }
 
+// Largest all-ones bitmask (2^k - 1) that does not exceed `limit`.
+uint64_t bitMaskAtMost(uint64_t limit)
+{
+    if (limit == UINT64_MAX || ((limit + 1) & limit) == 0) {
+        return limit;
+    }
+    uint64_t mask = 0;
+    while (mask <= (limit - 1) / 2) {
+        mask = (mask << 1) | 1;
+    }
+    return mask;
+}
+
+bool hasConstrainedCodec(const GraphNode& node)
+{
+    switch (node.codec) {
+        case ZL_StandardTransformID_divide_by: {
+            const auto divisor = codecParameters(node).divisor;
+            if (divisor && *divisor > 1) {
+                return true;
+            }
+            break;
+        }
+        case ZL_StandardTransformID_bitSplit: {
+            const auto widths = codecParameters(node).widths;
+            size_t totalBits  = 0;
+            for (const uint8_t b : widths) {
+                totalBits += b;
+            }
+            if (totalBits < 8 * node.width) {
+                return true;
+            }
+            break;
+        }
+        case ZL_StandardTransformID_range_pack:
+            if (node.children.size() == 1
+                && (node.children[0].width > 1
+                    || node.children[0].width < node.width)) {
+                return true;
+            }
+            break;
+        case ZL_StandardTransformID_partition:
+        case ZL_StandardTransformID_quantize_offsets:
+            return true;
+        default:
+            break;
+    }
+    for (const GraphNode& child : node.children) {
+        if (hasConstrainedCodec(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasBitunpack(const GraphNode& node)
+{
+    if (node.codec == ZL_StandardTransformID_bitunpack) {
+        return true;
+    }
+    for (const GraphNode& child : node.children) {
+        if (hasBitunpack(child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint64_t eltAt(const std::string& s, size_t i, size_t width)
 {
     return ZL_readLE64_N(s.data() + i * width, width);
@@ -93,6 +171,64 @@ void setElt(std::string& s, size_t i, size_t width, uint64_t value)
 {
     ZL_writeLE64_N(s.data() + i * width, value, width);
 }
+
+template <class T>
+size_t packAligned(
+        void* dst,
+        size_t dstCapacity,
+        const std::string& values,
+        size_t n,
+        uint8_t bits,
+        uint64_t mask)
+{
+    std::vector<T> aligned(n);
+    for (size_t i = 0; i < n; ++i) {
+        aligned[i] = static_cast<T>(eltAt(values, i, sizeof(T)) & mask);
+    }
+    return ZS_bitpackEncode(
+            dst, dstCapacity, aligned.data(), n, sizeof(T), bits);
+}
+
+size_t packAlignedValues(
+        void* dst,
+        size_t dstCapacity,
+        const std::string& values,
+        size_t n,
+        size_t width,
+        uint8_t bits,
+        uint64_t mask)
+{
+    switch (width) {
+        case 1:
+            return packAligned<uint8_t>(
+                    dst, dstCapacity, values, n, bits, mask);
+        case 2:
+            return packAligned<uint16_t>(
+                    dst, dstCapacity, values, n, bits, mask);
+        case 4:
+            return packAligned<uint32_t>(
+                    dst, dstCapacity, values, n, bits, mask);
+        case 8:
+            return packAligned<uint64_t>(
+                    dst, dstCapacity, values, n, bits, mask);
+        default:
+            throw std::logic_error("invalid bitunpack element width");
+    }
+}
+
+struct DepthScope {
+    int& depth;
+    explicit DepthScope(int& d) : depth(d)
+    {
+        ++depth;
+    }
+    ~DepthScope()
+    {
+        --depth;
+    }
+    DepthScope(const DepthScope&)            = delete;
+    DepthScope& operator=(const DepthScope&) = delete;
+};
 
 // A count in [low, high] that grows with `entropy`.
 size_t scaled(double entropy, size_t low, size_t high)
@@ -112,40 +248,99 @@ std::geometric_distribution<size_t> geometricWithMean(double mean)
 
 class Generator {
    public:
-    Generator(double entropy, std::mt19937_64& rng, const GraphHints& hints)
-            : entropy_{ entropy }, rng_{ rng }, hints_{ hints }
+    Generator(
+            double entropy,
+            std::mt19937_64& rng,
+            const GraphHints& hints,
+            size_t maxIntermediateBytes)
+            : entropy_{ entropy },
+              maxIntermediateBytes_{ maxIntermediateBytes },
+              rng_{ rng },
+              hints_{ hints }
     {
     }
 
     // Returns `numElts` elements of the stream that `node` regenerates.
-    std::string make(const GraphNode& node, size_t numElts)
+    // `valueLimit` bounds values for codecs that can preserve parent narrowing
+    // without post-generation masking or modulo breaking child invariants.
+    std::string make(
+            const GraphNode& node,
+            size_t numElts,
+            uint64_t valueLimit = UINT64_MAX)
     {
         if (node.stored()) {
             return uniform(numElts * node.width);
         }
+        const auto checkNarrowing = [&] {
+            if (valueLimit < widthMask(node.width)
+                && hasConstrainedCodec(node)) {
+                unsupported(
+                        node,
+                        "narrowed parent cannot preserve constrained child "
+                        "invariants");
+            }
+        };
         switch (node.codec) {
+            case ZL_StandardTransformID_zigzag: {
+                checkNarrowing();
+                const auto encoded = make(node.children.at(0), numElts);
+                std::string out(encoded.size(), '\0');
+                for (size_t i = 0; i < numElts; ++i) {
+                    const uint64_t z = eltAt(encoded, i, node.width);
+                    const uint64_t v = (z >> 1) ^ (uint64_t{ 0 } - (z & 1));
+                    setElt(out, i, node.width, v);
+                }
+                return out;
+            }
+            case ZL_StandardTransformID_divide_by:
+                return multiplied(node, numElts, valueLimit);
+            case ZL_StandardTransformID_float_deconstruct:
+                checkNarrowing();
+                return floatValues(node, numElts);
+            case ZL_StandardTransformID_bitunpack:
+                checkNarrowing();
+                return packedBytes(node, numElts);
+            case ZL_StandardTransformID_bitSplit:
+                return joinedFields(node, numElts, valueLimit);
+            case ZL_StandardTransformID_partition:
+                return partitionValues(node, numElts, valueLimit);
+            case ZL_StandardTransformID_lz4:
+                return windowed(numElts, 1 - entropy_, rng_);
             case ZL_StandardTransformID_convert_struct_to_serial:
             case ZL_StandardTransformID_convert_struct_to_num_le:
             case ZL_StandardTransformID_convert_num_to_struct_le:
             case ZL_StandardTransformID_convert_serial_to_num_le:
             case ZL_StandardTransformID_convert_num_to_serial_le:
+                checkNarrowing();
                 return conversion(node, numElts);
             case ZL_StandardTransformID_delta_int:
+                checkNarrowing();
                 return delta(node, numElts);
             case ZL_StandardTransformID_transpose_split:
+                checkNarrowing();
                 return transpose(node, numElts);
             case ZL_StandardTransformID_splitn:
             case ZL_StandardTransformID_splitn_struct:
             case ZL_StandardTransformID_splitn_num:
-                return splitBlocks(node, numElts);
+                return splitBlocks(node, numElts, valueLimit);
             case ZL_StandardTransformID_tokenize_numeric:
+                checkNarrowing();
                 return tokenized(node, numElts, /* sorted */ true);
             case ZL_StandardTransformID_tokenize_fixed:
+                checkNarrowing();
                 return tokenized(node, numElts, /* sorted */ false);
             case ZL_StandardTransformID_field_lz:
+                checkNarrowing();
                 return fieldLz(node, numElts);
             case ZL_StandardTransformID_range_pack:
-                return rangePacked(node, numElts);
+                if (valueLimit < widthMask(node.width)
+                    && hasConstrainedCodec(node.children.at(0))) {
+                    unsupported(
+                            node,
+                            "narrowed parent cannot preserve constrained child "
+                            "invariants");
+                }
+                return rangePacked(node, numElts, valueLimit);
             case ZL_StandardTransformID_constant_serial:
             case ZL_StandardTransformID_constant_fixed:
                 return constant(node, numElts);
@@ -183,11 +378,22 @@ class Generator {
                 return flat(numElts * node.width, scaled(entropy_, 2, 64));
             case ZL_StandardTransformID_quantize_offsets: {
                 // quantize_offsets rejects an offset of 0.
+                const uint64_t maxVal =
+                        std::min(widthMask(node.width), valueLimit);
+                if (maxVal == 0) {
+                    unsupported(
+                            node, "quantize_offsets requires nonzero values");
+                }
                 std::string out = narrow(numElts, node.width);
                 for (size_t i = 0; i < numElts; ++i) {
-                    if (eltAt(out, i, node.width) == 0) {
-                        setElt(out, i, node.width, 1);
+                    uint64_t v = eltAt(out, i, node.width);
+                    if (v > maxVal) {
+                        v %= maxVal + 1;
                     }
+                    if (v == 0) {
+                        v = 1;
+                    }
+                    setElt(out, i, node.width, v);
                 }
                 return out;
             }
@@ -212,6 +418,185 @@ class Generator {
         return out;
     }
 
+    std::string multiplied(const GraphNode& node, size_t n, uint64_t valueLimit)
+    {
+        // Bound the last quotient once. Reducing an intermediate product
+        // modulo a limit can destroy divisibility by the next divisor.
+        const GraphNode* child = &node;
+        const uint64_t limit   = widthMask(node.width);
+        uint64_t product       = 1;
+        while (child->codec == ZL_StandardTransformID_divide_by) {
+            const auto divisor = codecParameters(*child).divisor;
+            if (!divisor) {
+                if (child == &node) {
+                    return make(child->children[0], n, valueLimit);
+                }
+                // Stop accumulating explicit divisors at a nested default GCD
+                // node; the encoder computes the GCD of the outer quotient.
+                break;
+            }
+            if (*divisor > limit / product) {
+                unsupported(node, "divisor product exceeds element range");
+            }
+            product *= *divisor;
+            child = child->children.data();
+        }
+        const uint64_t effectiveLimit = std::min(limit, valueLimit);
+        const uint64_t maxQ           = effectiveLimit / product;
+        std::string out               = make(*child, n, maxQ);
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t q = eltAt(out, i, node.width);
+            if (q > maxQ) {
+                q %= maxQ + 1;
+            }
+            setElt(out, i, node.width, q * product);
+        }
+        return out;
+    }
+
+    std::string floatValues(const GraphNode& node, size_t n)
+    {
+        const size_t sfWidth    = node.children[0].width;
+        const unsigned fracBits = sfWidth == 3 ? 23 : sfWidth == 2 ? 10 : 7;
+        const unsigned expBits  = sfWidth == 2 ? 5 : 8;
+        const uint64_t sfLimit  = (uint64_t{ 1 } << (fracBits + 1)) - 1;
+        const uint64_t expLimit = (uint64_t{ 1 } << expBits) - 1;
+        const auto signFrac     = make(node.children[0], n, sfLimit);
+        const auto exponent     = make(node.children[1], n, expLimit);
+        std::string out(n * node.width, '\0');
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t sf  = eltAt(signFrac, i, sfWidth);
+            const uint64_t exp = eltAt(exponent, i, 1) & ((1u << expBits) - 1);
+            const uint64_t fraction = (sf >> 1) & ((1u << fracBits) - 1);
+            setElt(out,
+                   i,
+                   node.width,
+                   ((sf & 1) << (8 * node.width - 1)) | (exp << fracBits)
+                           | fraction);
+        }
+        return out;
+    }
+
+    std::string packedBytes(const GraphNode& node, size_t bytes)
+    {
+        const auto bits = codecParameters(node).bits;
+        if (bytes > SIZE_MAX / 8) {
+            unsupported(node, "bitunpack input size overflows");
+        }
+        if ((bytes * 8) % bits >= 8) {
+            if (variableLengthDepth_ > 0) {
+                rejectDraw(node, "packed size leaves a whole unused byte");
+            }
+            unsupported(node, "packed size leaves a whole unused byte");
+        }
+        const size_t n = bytes * 8 / bits;
+        const size_t w = node.children[0].width;
+        if (n > std::string{}.max_size() / w || n >= UINT64_MAX / 64) {
+            unsupported(node, "bitunpack input size overflows");
+        }
+        // Full-width bitunpack (bits == 8 * w) does not expand; return the
+        // child's little-endian bytes directly without extra copies.
+        if (bits == 8 * w && ZL_isLittleEndian()) {
+            return make(node.children[0], n);
+        }
+        // Nested unpacking can expand the intermediate stream by a factor
+        // of eight at each step. Enforce both the relative and absolute memory
+        // limits before allocating the child.
+        if (n > maxIntermediateBytes_ / w) {
+            if (variableLengthDepth_ > 0) {
+                rejectDraw(
+                        node,
+                        "bitunpack intermediate stream exceeds memory limit");
+            }
+            unsupported(
+                    node, "bitunpack intermediate stream exceeds memory limit");
+        }
+        const auto mask    = UINT64_MAX >> (64 - bits);
+        std::string values = make(node.children[0], n, mask);
+        // Reserve 16 bytes before dst so ZS_bitpackEncode's backward limit
+        // pointer arithmetic stays inside the allocated array on short buffers.
+        constexpr size_t kPackHeadroom = 16;
+        const size_t bound             = ZS_bitpackEncodeBound(n, bits);
+        std::vector<char> padded(kPackHeadroom + bound, '\0');
+        if (packAlignedValues(
+                    padded.data() + kPackHeadroom,
+                    bound,
+                    values,
+                    n,
+                    w,
+                    bits,
+                    mask)
+            != bytes) {
+            throw std::logic_error("bitunpack packed size mismatch");
+        }
+        std::string out(padded.data() + kPackHeadroom, bytes);
+        const auto tail = (bytes * 8) % bits;
+        if (tail) {
+            out.back() |= static_cast<char>(rng_() << (8 - tail));
+        }
+        return out;
+    }
+
+    std::string
+    joinedFields(const GraphNode& node, size_t n, uint64_t valueLimit)
+    {
+        const auto widths = codecParameters(node).widths;
+        const uint64_t safeLimit =
+                bitMaskAtMost(std::min(widthMask(node.width), valueLimit));
+        std::string out(n * node.width, '\0');
+        unsigned shift = 0;
+        for (size_t k = 0; k < widths.size(); ++k) {
+            const auto mask = UINT64_MAX >> (64 - widths[k]);
+            const uint64_t fieldLimit =
+                    shift < 64 ? ((safeLimit >> shift) & mask) : 0;
+            const auto field = make(node.children[k], n, fieldLimit);
+            for (size_t i = 0; i < n; ++i) {
+                const auto v =
+                        eltAt(field, i, node.children[k].width) & fieldLimit;
+                setElt(out,
+                       i,
+                       node.width,
+                       eltAt(out, i, node.width) | (v << shift));
+            }
+            shift += widths[k];
+        }
+        return out;
+    }
+
+    std::string
+    partitionValues(const GraphNode& node, size_t n, uint64_t valueLimit)
+    {
+        const auto p = codecParameters(node);
+        const ZL_PartitionParams custom{ p.start,
+                                         p.sizes.size(),
+                                         p.sizes.data() };
+        const auto& params = p.preset
+                ? *ZL_PartitionParams_getPreset(
+                          static_cast<ZL_PartitionParamsPreset>(*p.preset))
+                : custom;
+        std::array<uint64_t, ZL_PARTITION_MAX_PARTITIONS> bases{};
+        ZL_PartitionParams_computeBasesU64(&params, bases.data());
+        const auto maxValue = std::min(widthMask(node.width), valueLimit);
+        if (bases[0] > maxValue) {
+            unsupported(node, "partition values exceed parent range");
+        }
+        size_t count = params.numPartitions;
+        while (count > 1 && bases[count - 1] > maxValue) {
+            --count;
+        }
+        const auto buckets = make(node.children[0], n, count - 1);
+        std::string out(n * node.width, '\0');
+        for (size_t i = 0; i < n; ++i) {
+            const size_t bucket  = static_cast<uint8_t>(buckets[i]) % count;
+            const uint64_t base  = bases[bucket];
+            const auto maxOffset = std::min(
+                    params.partitionSizes[bucket] - 1, maxValue - base);
+            const uint64_t offset = rng_() % (maxOffset + 1);
+            setElt(out, i, node.width, base + offset);
+        }
+        return out;
+    }
+
     std::string conversion(const GraphNode& node, size_t numElts)
     {
         const GraphNode& child = node.children.at(0);
@@ -224,10 +609,27 @@ class Generator {
 
     std::string delta(const GraphNode& node, size_t numElts)
     {
-        std::string out   = make(node.children.at(0), numElts);
         const size_t w    = node.width;
         const uint64_t mk = widthMask(w);
-        uint64_t sum      = 0;
+        if (hasBitunpack(node.children.at(0))) {
+            // EI_delta_int stores element 0 in the header and emits numElts - 1
+            // deltas, so a descendant bitunpack receives (numElts - 1) * w
+            // bytes.
+            if (numElts == 0) {
+                return {};
+            }
+            const std::string diffs = make(node.children[0], numElts - 1);
+            std::string out(numElts * w, '\0');
+            uint64_t sum = rng_() & mk;
+            setElt(out, 0, w, sum);
+            for (size_t i = 1; i < numElts; ++i) {
+                sum = (sum + eltAt(diffs, i - 1, w)) & mk;
+                setElt(out, i, w, sum);
+            }
+            return out;
+        }
+        std::string out = make(node.children.at(0), numElts);
+        uint64_t sum    = 0;
         for (size_t i = 0; i < numElts; ++i) {
             sum = (sum + eltAt(out, i, w)) & mk;
             setElt(out, i, w, sum);
@@ -251,7 +653,8 @@ class Generator {
         return out;
     }
 
-    std::string splitBlocks(const GraphNode& node, size_t numElts)
+    std::string
+    splitBlocks(const GraphNode& node, size_t numElts, uint64_t valueLimit)
     {
         if (node.children.size() != 1) {
             unsupported(node, "a split codec with several block graphs");
@@ -264,7 +667,7 @@ class Generator {
         for (size_t b = 0; b < numBlocks; ++b) {
             const size_t elts =
                     b + 1 < numBlocks ? blockElts : numElts - b * blockElts;
-            out += make(node.children[0], elts);
+            out += make(node.children[0], elts, valueLimit);
         }
         return out;
     }
@@ -580,23 +983,14 @@ class Generator {
     alphabet(const GraphNode& child, size_t count, size_t width, bool sorted)
     {
         // The alphabet subtree regenerates distinct values, which rarely
-        // repeat, so a field_lz under it finds few matches.
-        struct AlphabetScope {
-            int& depth;
-            explicit AlphabetScope(int& d) : depth(d)
-            {
-                ++depth;
-            }
-            ~AlphabetScope()
-            {
-                --depth;
-            }
-            AlphabetScope(const AlphabetScope&)            = delete;
-            AlphabetScope& operator=(const AlphabetScope&) = delete;
-        } scope{ alphabetDepth_ };
+        // repeat, so a field_lz under it finds few matches. Its length also
+        // depends on the draw and entropy.
+        DepthScope scope{ alphabetDepth_ };
+        DepthScope varScope{ variableLengthDepth_ };
         const uint64_t mk = widthMask(width);
         std::vector<uint64_t> values(count);
-        if (sorted && child.codec == ZL_StandardTransformID_delta_int) {
+        if (sorted && child.codec == ZL_StandardTransformID_delta_int
+            && !hasBitunpack(child.children.at(0))) {
             // Sum positive gaps from the delta subtree, so that delta sees
             // gaps of that subtree's model.
             const std::string gaps = make(child.children.at(0), count);
@@ -1266,8 +1660,14 @@ class Generator {
         }
         const size_t numLiterals = static_cast<size_t>(
                 std::count(slots.begin(), slots.end(), ParseSlot::literal));
-        std::string literals = make(node.children[0], numLiterals);
-        size_t next          = 0;
+        std::string literals;
+        if (numElts >= 64) {
+            DepthScope varScope{ variableLengthDepth_ };
+            literals = make(node.children[0], numLiterals);
+        } else {
+            literals = make(node.children[0], numLiterals);
+        }
+        size_t next = 0;
         // field_lz's minimum match, in values.
         const size_t gram = w == 1 ? 4 : w == 2 ? 2 : 1;
         std::unordered_set<uint64_t> grams;
@@ -1317,20 +1717,33 @@ class Generator {
 
     // range_pack subtracts the minimum, so the input is the child's values
     // plus a base that keeps them inside the element width.
-    std::string rangePacked(const GraphNode& node, size_t numElts)
+    std::string
+    rangePacked(const GraphNode& node, size_t numElts, uint64_t valueLimit)
     {
         const GraphNode& child = node.children.at(0);
         if (child.width > node.width) {
             unsupported(node, "range_pack cannot widen its values");
         }
-        std::string packed = make(child, numElts);
+        const uint64_t limit = std::min(widthMask(node.width), valueLimit);
+        const uint64_t packedLimit = std::min(widthMask(child.width), limit);
+        if (child.width > 1 && packedLimit < widthMask(child.width / 2) + 1) {
+            unsupported(node, "range_pack width exceeds parent range");
+        }
+        std::string packed = make(child, numElts, packedLimit);
+        if (packedLimit < widthMask(child.width)) {
+            for (size_t i = 0; i < numElts; ++i) {
+                const uint64_t v = eltAt(packed, i, child.width);
+                if (v > packedLimit) {
+                    setElt(packed, i, child.width, v % (packedLimit + 1));
+                }
+            }
+        }
         // range_pack picks its output width from the range of the values,
         // so the range must need more than half of the child width. One
         // value that is not the minimum moves up, or one that is not the
         // maximum moves down, so that the range reaches that size.
         if (child.width > 1 && numElts > 1) {
-            const uint64_t mask = widthMask(child.width);
-            uint64_t low = mask, high = 0;
+            uint64_t low = packedLimit, high = 0;
             size_t lowAt = 0, highAt = 0;
             for (size_t i = 0; i < numElts; ++i) {
                 const uint64_t v = eltAt(packed, i, child.width);
@@ -1345,17 +1758,20 @@ class Generator {
             }
             const uint64_t need = widthMask(child.width / 2) + 1;
             if (high - low < need) {
-                if (low <= mask - need) {
+                if (low <= packedLimit - need) {
                     setElt(packed, lowAt == 0 ? 1 : 0, child.width, low + need);
-                } else {
+                } else if (high >= need) {
                     setElt(packed,
                            highAt == 0 ? 1 : 0,
                            child.width,
                            high - need);
+                } else {
+                    setElt(packed, 0, child.width, 0);
+                    setElt(packed, 1, child.width, need);
                 }
             }
         }
-        const uint64_t room = widthMask(node.width) - widthMask(child.width);
+        const uint64_t room = limit - packedLimit;
         const uint64_t base = room == 0 ? 0 : rng_() % (room + 1);
         std::string out(numElts * node.width, '\0');
         for (size_t i = 0; i < numElts; ++i) {
@@ -1779,21 +2195,79 @@ class Generator {
     std::map<std::pair<size_t, double>, double> patternShareFit_;
     std::map<std::pair<size_t, double>, double> exponentFit_;
     double entropy_;
+    size_t maxIntermediateBytes_;
     // How many alphabet() calls the current subtree is inside.
     int alphabetDepth_ = 0;
+    // How many draw-dependent-length producers (tokenize alphabet, field_lz)
+    // the current subtree is inside.
+    int variableLengthDepth_ = 0;
     // offsetCodesFor() results by (1000 * bits, stream length).
     std::map<std::pair<long, size_t>, uint32_t> offsetCodes_;
     std::mt19937_64& rng_;
     const GraphHints& hints_;
 };
 
+bool isLeafModelCodec(uint32_t codec)
+{
+    switch (codec) {
+        case ZL_StandardTransformID_lz4:
+        case ZL_StandardTransformID_zstd:
+        case ZL_StandardTransformID_fse_v2:
+        case ZL_StandardTransformID_huffman_v2:
+        case ZL_StandardTransformID_pivco_huffman:
+        case ZL_StandardTransformID_huffman_struct_v2:
+        case ZL_StandardTransformID_flatpack:
+        case ZL_StandardTransformID_quantize_offsets:
+        case ZL_StandardTransformID_quantize_lengths:
+        case ZL_StandardTransformID_bitpack_serial:
+        case ZL_StandardTransformID_bitpack_int:
+        case ZL_StandardTransformID_fse_ncount:
+        case ZL_StandardTransformID_constant_serial:
+        case ZL_StandardTransformID_constant_fixed:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Element widths that the generator reads and writes with ZL_readLE64_N(),
 // and the widths that a codec's inputs and outputs must share. Graph text that
-// breaks them would make a codec read past the stream of its child.
-void checkWidths(const GraphNode& node)
+// breaks them would make a codec read past the stream of its child. Also
+// enforces conservative preflight bitunpack expansion and memory ceilings
+// before any allocation, including beneath leaf-model codecs whose generator
+// skips child recursion.
+void checkWidths(
+        const GraphNode& node,
+        size_t rootBytes,
+        double bitunpackFactor   = 1.0,
+        bool underVariableLength = false,
+        bool inLeafModel         = false)
 {
     if (node.width == 0 || node.width > 8) {
         unsupported(node, "element widths must be 1 to 8 bytes");
+    }
+    const auto params = codecParameters(node);
+    if (node.codec == ZL_StandardTransformID_bitunpack) {
+        const size_t childWidth = node.children[0].width;
+        bitunpackFactor *= static_cast<double>(8 * childWidth)
+                / static_cast<double>(params.bits);
+        if (bitunpackFactor
+            > static_cast<double>(kMaxBitunpackExpansion) + 1e-9) {
+            unsupported(node, "bitunpack expansion exceeds limit");
+        }
+        if (params.bits < 8 * childWidth
+            && (!underVariableLength || inLeafModel)
+            && static_cast<double>(rootBytes) * bitunpackFactor
+                    > static_cast<double>(kMaxBitunpackBytes) + 1e-9) {
+            unsupported(
+                    node, "bitunpack intermediate stream exceeds memory limit");
+        }
+    }
+    if (node.codec == ZL_StandardTransformID_divide_by && !params.divisor
+        && hasConstrainedCodec(node.children[0])) {
+        unsupported(
+                node,
+                "auto-GCD divide_by does not support constrained child codecs");
     }
     const auto sameWidth = [&](size_t child) {
         if (child < node.children.size()
@@ -1821,8 +2295,27 @@ void checkWidths(const GraphNode& node)
         default:
             break;
     }
-    for (const GraphNode& child : node.children) {
-        checkWidths(child);
+    const double childFactor =
+            node.codec == ZL_StandardTransformID_transpose_split
+            ? bitunpackFactor / static_cast<double>(node.width)
+            : bitunpackFactor;
+    const bool nodeIsLeaf = inLeafModel || isLeafModelCodec(node.codec);
+    for (size_t i = 0; i < node.children.size(); ++i) {
+        const bool childVarLen = underVariableLength
+                || (i == 0
+                    && (node.codec == ZL_StandardTransformID_tokenize_numeric
+                        || node.codec == ZL_StandardTransformID_tokenize_fixed
+                        || node.codec == ZL_StandardTransformID_field_lz));
+        // fieldLz() recurses into child 0 (literals) only; children 1..4 are
+        // skipped by the generator just like leaf-model codecs.
+        const bool childInLeaf = nodeIsLeaf
+                || (node.codec == ZL_StandardTransformID_field_lz && i > 0);
+        checkWidths(
+                node.children[i],
+                rootBytes,
+                childFactor,
+                childVarLen,
+                childInLeaf);
     }
 }
 
@@ -1876,13 +2369,18 @@ std::string makeGraphInput(
         throw std::invalid_argument(
                 "zstd_rep_share and zstd_near_share add up to more than 1");
     }
-    checkWidths(node);
+    checkWidths(node, bytes);
     if (bytes % node.width != 0) {
         throw std::invalid_argument(
                 std::to_string(bytes) + " bytes do not fill elements of "
                 + std::to_string(node.width) + " bytes");
     }
-    return Generator{ entropy, rng, hints }.make(node, bytes / node.width);
+    const size_t maxIntermediateBytes =
+            bytes > kMaxBitunpackBytes / kMaxBitunpackExpansion
+            ? kMaxBitunpackBytes
+            : bytes * kMaxBitunpackExpansion;
+    return Generator{ entropy, rng, hints, maxIntermediateBytes }.make(
+            node, bytes / node.width);
 }
 
 } // namespace openzl::gpu::testkit

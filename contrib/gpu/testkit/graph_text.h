@@ -25,6 +25,8 @@ struct GraphNode {
     bool split = false;
     // The codec's outputs in slot order.
     std::vector<GraphNode> children;
+    // Optional encoder settings in a profile. Reflection reports only shape.
+    std::string parameter{};
 
     bool stored() const
     {
@@ -35,7 +37,7 @@ struct GraphNode {
     {
         return codec == other.codec && type == other.type
                 && width == other.width && split == other.split
-                && children == other.children;
+                && children == other.children && parameter == other.parameter;
     }
 
     bool operator!=(const GraphNode& other) const
@@ -49,8 +51,10 @@ struct GraphNode {
 // codec ("c" prefix).
 GraphNode parseGraphText(std::string_view text);
 
-// Writes `node` as decodeGraphShape() does: the children of a split codec
-// are sorted and joined with '|'.
+// Retains encoder settings and sorts split blocks as decodeGraphShape() does.
 std::string graphText(const GraphNode& node);
+
+// Omits encoder settings when comparing the graph with decodeGraphShape().
+std::string graphShape(const GraphNode& node);
 
 } // namespace openzl::gpu::testkit

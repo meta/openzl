@@ -25,7 +25,28 @@
 namespace openzl::gpu::testkit {
 
 struct ProfileRow {
-    // Decode graph text, as decodeGraphShape() writes it.
+    // A graph can specify one encoder setting per node, after its type.
+    // Examples: 34:b{bits=13}(10:n2(b)), 53:n4{divisor=7}(10:n4(b)),
+    // 63:n2{widths=7+8+1}(10:n1(b),10:n1(b),10:n1(b)), 62:b{level=1}(b),
+    // 64:n4{preset=0}(10:n1(b),b) or 64:n2{custom=0+16+240}(10:n1(b),b).
+    // Bitunpack defaults to the full child width. Its input must leave less
+    // than one unused byte. Expanding bitunpack intermediates are capped at
+    // 64x the root size and 256 MiB (checked conservatively before generation
+    // from root size and transpose lane division, including beneath leaf-model
+    // codecs whose generator skips child recursion). Divide by defaults to the
+    // GCD; an automatic divisor does not support constrained child codecs
+    // (explicit divisor > 1, partition, partial-coverage bitSplit,
+    // quantize_offsets, or range_pack with output width > 1 or narrower than
+    // its input). LZ4 uses the compressor level by default. A partition needs
+    // a preset (0, 1 or 2) or the first value followed by bucket sizes, and a
+    // stored offset stream. BitSplit needs field widths, least significant
+    // first, and one common successor graph across all fields (direct storage
+    // or one shared width-compatible graph). Narrowing parents (bitunpack,
+    // bitSplit, divide_by, partition, float16 deconstruction) reject
+    // constrained subtrees whose invariants cannot be preserved within their
+    // bit or range bounds. Float deconstruction uses the sign/fraction width:
+    // 1 byte for BF16, 2 for F16, 3 for F32. Zigzag uses the numeric stream
+    // width.
     std::string graph;
     // Decoded bytes of each frame.
     size_t decodedBytes = 0;
@@ -133,9 +154,9 @@ struct ProfileFrames {
 inline constexpr uint64_t kMaxProfileBytes = uint64_t{ 16 } << 30;
 
 // Makes the frames of `rows`, in row order. Each frame decodes to its raw
-// bytes, and its decodeGraphShape() is the row's graph after
-// withEntropyCodecs(). A row that fails keeps no frames and reports its
-// error in ProfileFrames::rows; other rows go on. Rows fail for graph text
+// bytes. Its decodeGraphShape() matches the row after withEntropyCodecs()
+// and removal of encoder settings. A row that fails keeps no frames and reports
+// its error in ProfileFrames::rows; other rows go on. Rows fail for graph text
 // with several root streams, custom codecs, string streams, or a split codec
 // whose blocks have different graphs. Throws std::invalid_argument, and makes
 // no frames, if the rows hold more than kMaxProfileBytes. The frames depend
