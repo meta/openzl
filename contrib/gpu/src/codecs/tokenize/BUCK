@@ -94,8 +94,11 @@ cpp_unittest(
     deps = [
         "../../../../..:zstronglib",
         "../../../../../cpp:openzl_cpp",
+        "../../../testkit:launch_runs",
         "../../../testkit:testkit",
         "../../common:cuda_raii",
+        "../../common:unread_frame_statuses",
+        "../../device:cuda_device",
         "fbsource//third-party/googletest:gtest",
         ":decode_tokenize_cuda",
     ],

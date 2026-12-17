@@ -13,12 +13,16 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
+#include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
+#include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/openzl.hpp"
 #include "openzl/zl_version.h"
 
@@ -170,22 +174,31 @@ void expectDeviceRunsDecode(const std::vector<DeviceRun>& device)
 {
     const DecodeKernel& kernel = tokenizeCudaKernels().front();
     std::vector<BoundCodecRun> runs;
-    std::vector<CodecRunInfo> info;
     for (const auto& run : device) {
         runs.push_back(run.bound());
         ASSERT_TRUE(kernel.accepts(runs.back().info)) << "run " << runs.size();
-        info.push_back(runs.back().info);
     }
 
     const CudaStream stream;
-    ScratchSize scratchSize;
-    ASSERT_FALSE(ZL_isError(kernel.scratchSize(info, scratchSize)));
-    const auto scratch = deviceAlloc<uint8_t>(scratchSize.bytes);
-    const ZL_Report result =
-            kernel.decode(runs, scratch.get(), scratchSize.bytes, stream.get());
+    const auto cudaDevice = makeCurrentCudaDevice();
+    ASSERT_NE(cudaDevice, nullptr);
+    std::optional<Stream> wrapped;
+    ASSERT_FALSE(ZL_isError(cudaDevice->wrapStream(stream.get(), wrapped)));
+    ASSERT_TRUE(wrapped.has_value());
+    const auto failure_d = deviceAlloc<uint64_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    const ZL_Report result = testkit::launchRuns(
+            *wrapped,
+            kernel,
+            runs,
+            testkit::withUnreadFrameStatuses(failure_d.get()));
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    uint64_t failure = 0;
+    ZL_CUDA_CHECK(cudaMemcpy(
+            &failure, failure_d.get(), sizeof(failure), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(failure, 0u);
     for (size_t i = 0; i < device.size(); ++i) {
         SCOPED_TRACE(i);
         device[i].expectOriginalBytes();
