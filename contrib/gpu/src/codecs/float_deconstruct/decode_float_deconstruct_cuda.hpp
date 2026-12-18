@@ -8,14 +8,15 @@
 namespace openzl::gpu {
 
 /**
- * Returns the CUDA runtime's `float_deconstruct` kernels.
+ * Returns the CUDA runtime's standalone `float_deconstruct` kernels, one for
+ * each element type: `float_deconstruct.bf16.cuda`,
+ * `float_deconstruct.f32.cuda`, and `float_deconstruct.f16.cuda`. Each kernel
+ * accepts only runs of its element type, so dispatch places mixed runs of one
+ * wave into separate batches.
  *
- * `float_deconstruct.bf16.cuda` splits each run into fixed-size element slices
- * to balance work across GPU thread blocks. Each descriptor represents one
- * slice, and one launch runs `bf16DeconDecode` over all slices in the batch.
- * Destinations must be 2-byte aligned (guaranteed by layout); inputs may start
- * at any byte offset. Slices use vectorized loads and stores when addresses
- * permit.
+ * Each kernel requires a destination aligned for one element, which layout
+ * guarantees, and accepts stored inputs at any byte offset. One descriptor
+ * describes each run and one launch decodes the merged batch.
  */
 poly::span<const DecodeKernel> floatDeconstructCudaKernels();
 

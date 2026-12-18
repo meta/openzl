@@ -23,8 +23,8 @@
 #include "openzl/openzl.hpp"
 #include "openzl/zl_reflection.h"
 
+#include "contrib/gpu/src/codecs/float_deconstruct/bf16_decode_launch.cuh"
 #include "contrib/gpu/src/codecs/float_deconstruct/bf16_decon_element_ranges.cuh"
-#include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_bf16.cuh"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/testkit/frame_factory.h"
 
@@ -169,23 +169,35 @@ struct Bf16Frames {
 
 const std::vector<size_t> kUnevenSizes = { 50000, 1, 200000, 12345, 7 };
 
-// A single range whose size is not a multiple of the vector width, with a small
-// slice size that forces many slices plus a ragged tail: exercises both the
-// vectorized body and the scalar tail.
-TEST(DecodeBf16Test, SizesScratchForASliceLimitNearSizeMax)
+TEST(DecodeBf16Test, DecodesEachRangeWholeForATileLimitNearSizeMax)
 {
-    // A caller can pass a slice limit near SIZE_MAX to mean "no limit". This
-    // fails if the slice count wraps to 0, so the reported scratch is smaller
-    // than the decode needs.
-    const size_t nbElts = 8;
-    const size_t hugeSliceLimit =
-            SIZE_MAX - 3; // a multiple of the vector width
-    EXPECT_EQ(openzl::gpu::sliceCount(nbElts, hugeSliceLimit), 1);
-    EXPECT_EQ(
-            bf16DeconDecodeScratchBytes(&nbElts, 1, hugeSliceLimit),
-            sizeof(Bf16DeconElementRange));
+    // A caller can pass a tile limit near SIZE_MAX to mean "no limit". Fails
+    // if the tile count wraps to 0, splits a range into multiple tiles, or
+    // races when launched on a non-blocking stream.
+    const Bf16Frames frames(kUnevenSizes, 10);
+    const size_t hugeTileLimit = SIZE_MAX - 3; // multiple of vector width
+    const DeviceBf16DeconElementRanges dev(toHostElementRanges(frames.ranges));
+    const Bf16DecodePlan plan(
+            dev.ranges().data(), dev.numRanges(), hugeTileLimit);
+    EXPECT_EQ(plan.numTiles(), dev.numRanges());
+
+    cudaStream_t nonBlocking = nullptr;
+    ZL_CUDA_CHECK(
+            cudaStreamCreateWithFlags(&nonBlocking, cudaStreamNonBlocking));
+    plan.launch(nonBlocking);
+    ZL_CUDA_CHECK(cudaStreamSynchronize(nonBlocking));
+    ZL_CUDA_CHECK(cudaStreamDestroy(nonBlocking));
+
+    std::vector<std::vector<uint16_t>> gpu(dev.numRanges());
+    for (uint32_t c = 0; c < dev.numRanges(); ++c) {
+        gpu[c] = dev.download(c);
+    }
+    frames.expectDecoded(gpu);
 }
 
+// A single range whose size is not a multiple of the vector width, with a small
+// tile size that forces many tiles plus a ragged tail: exercises both the
+// vectorized body and the scalar tail.
 TEST(DecodeBf16Test, SingleRangeMatchesOpenZLDecoder)
 {
     const Bf16Frames frames({ 100002 }, 3);
@@ -203,12 +215,12 @@ TEST(DecodeBf16Test, MultiRangeBatchMatchesOpenZLDecoder)
     frames.expectDecoded(gpuDecode(frames.ranges, 4096));
 }
 
-// The production default slice size.
+// Decodes with the maximum tile size kFloatDeconMaxTileElts.
 TEST(DecodeBf16Test, DefaultSliceSizeMatchesOpenZLDecoder)
 {
     const Bf16Frames frames({ 300000 }, 4);
 
-    frames.expectDecoded(gpuDecode(frames.ranges, kBf16DefaultMaxSliceElts));
+    frames.expectDecoded(gpuDecode(frames.ranges, kFloatDeconMaxTileElts));
 }
 
 // Inputs stored in a frame start at any offset, and a later chunk's output can

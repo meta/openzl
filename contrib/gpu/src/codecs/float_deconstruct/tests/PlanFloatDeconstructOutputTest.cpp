@@ -264,7 +264,7 @@ TEST(PlanFloatDeconstructOutputTest, RejectsOutputCapacityOverflow)
     const ZL_Report result =
             planFloatDeconstructOutputs(codec, inputs, outputs, nullptr);
 
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_integerOverflow);
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_corruption);
     EXPECT_EQ(outputs[0].shape.type, originalOutputs[0].shape.type);
     EXPECT_EQ(outputs[0].shape.numElts, originalOutputs[0].shape.numElts);
     EXPECT_EQ(outputs[0].shape.eltWidth, originalOutputs[0].shape.eltWidth);
@@ -280,6 +280,49 @@ TEST(PlanFloatDeconstructOutputTest, RejectsOutputCapacityOverflow)
     EXPECT_EQ(
             outputs[0].alias->offsetBytes,
             originalOutputs[0].alias->offsetBytes);
+}
+
+TEST(PlanFloatDeconstructOutputTest, RejectsMismatchedElementCountsAsCorruption)
+{
+    // Both input streams must carry the same element count; a mismatch from a
+    // corrupt frame header must fail planning with corruption. Fails if
+    // planning accepts unequal element counts or returns a non-corruption code.
+    const std::array<StreamPlanningInput, 2> inputs{
+        StreamPlanningInput{
+                .shape = {
+                        .type     = ZL_Type_struct,
+                        .numElts  = 4,
+                        .eltWidth = 1,
+                },
+                .availableStorage = {
+                        .dataBytes          = 4,
+                        .stringLengthsBytes = 0,
+                },
+        },
+        StreamPlanningInput{
+                .shape = {
+                        .type     = ZL_Type_serial,
+                        .numElts  = 5,
+                        .eltWidth = 1,
+                },
+                .availableStorage = {
+                        .dataBytes          = 5,
+                        .stringLengthsBytes = 0,
+                },
+        },
+    };
+    const std::array codecHeader_h{ std::byte{ 1 } };
+    const CodecDecodePlanningContext codec{
+        .transform          = kFloatDeconstructTransform,
+        .frameFormatVersion = 21,
+        .codecHeader_h      = codecHeader_h,
+    };
+    std::array<CodecDecodeOutputPlan, 1> outputs{};
+
+    const ZL_Report result =
+            planFloatDeconstructOutputs(codec, inputs, outputs, nullptr);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_corruption);
 }
 
 } // namespace
