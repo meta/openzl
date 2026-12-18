@@ -180,7 +180,13 @@ __device__ void warpCopyForward(
         const uint8_t* lo,
         const uint8_t* hi)
 {
-    using W       = WarpOps<kWarp>;
+    using W = WarpOps<kWarp>;
+    // A short copy can end at the buffer boundary. Check its length before
+    // adding the alignment offset to the source pointer.
+    if (n < kWordCopyMin) {
+        warpCopyBytes<kWarp>(dst, src, n, lane);
+        return;
+    }
     uint32_t head = alignHead4(dst);
     WordSource ws = wordSource(src + head);
     // The first aligned word starts below lo. Four more head bytes keep the
@@ -189,14 +195,11 @@ __device__ void warpCopyForward(
         head += 4;
         ws = wordSource(src + head);
     }
-    if (n < kWordCopyMin || n < head + 8) {
-        warpCopyBytes<kWarp>(dst, src, n, lane);
-        return;
-    }
     const uint32_t words = readableWords(ws, (n - head) / 4, hi);
-    // A head write cannot reach the body's source bytes, because dst <= src.
-    if ((uint32_t)lane < head) {
-        dst[lane] = src[lane];
+    // With a short gap between src and dst, one lane can overwrite
+    // another lane's head byte. Read the entire head before writing it.
+    if (head != 0) {
+        warpCopyBytes<kWarp>(dst, src, head, lane);
     }
     uint32_t* const dw         = reinterpret_cast<uint32_t*>(dst + head);
     constexpr uint32_t kUnroll = 4;
@@ -1811,6 +1814,16 @@ decodeFrameWarp(const ZstdFrame& f, WarpScratch& ws, int lane)
     return ZstdFrameStatus::ok;
 }
 
+// Blocks of the same frame can fail concurrently. The status does not
+// publish other data. A stale ok lets an independent block finish its work.
+using StatusRef = cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+
+__device__ inline bool frameOkForBlock(uint32_t& status)
+{
+    return StatusRef(status).load(cuda::memory_order_relaxed)
+            == (uint32_t)ZstdFrameStatus::ok;
+}
+
 /**
  * Writes @p status as the final status of zstd frame @p fi. A status other
  * than ok also reports corruption to @p failure, with the index of the
@@ -1825,7 +1838,7 @@ __device__ inline void writeFinalStatus(
         const ZstdFrame& f,
         FailureOutputs failure)
 {
-    statuses[fi] = (uint32_t)status;
+    StatusRef(statuses[fi]).store((uint32_t)status, cuda::memory_order_relaxed);
     if (status != ZstdFrameStatus::ok) {
         reportDecodeFailure(
                 failure, ZL_ErrorCode_corruption, f.frameIndex, f.reportRank);
@@ -2625,7 +2638,7 @@ __global__ void __launch_bounds__(kSeqLanes) decodeSeqBlocksKernel(
          w += gridDim.x * blockDim.x) {
         const uint32_t gb = pl.seqBlocks_d[w];
         const uint32_t fi = pl.blocks_d[gb].frame;
-        if (statuses[fi] != (uint32_t)ZstdFrameStatus::ok) {
+        if (!frameOkForBlock(statuses[fi])) {
             continue;
         }
         const ZstdFrame f  = frames[fi];
@@ -2815,7 +2828,7 @@ __device__ void readHufBlockTree(
     slot.gb           = ~0u;
     const uint32_t gb = pl.hufBlocks_d[w];
     const uint32_t fi = pl.blocks_d[gb].frame;
-    if (statuses[fi] != (uint32_t)ZstdFrameStatus::ok) {
+    if (!frameOkForBlock(statuses[fi])) {
         return;
     }
     const ZstdFrame f           = frames[fi];
@@ -3005,7 +3018,9 @@ __global__ void __launch_bounds__(kWarp) placeLiteralsKernel(
         }
         const uint32_t gb = pl.placeBlocks_d[w];
         const uint32_t fi = pl.blocks_d[gb].frame;
-        if (statuses[fi] != (uint32_t)ZstdFrameStatus::ok) {
+        // All lanes must agree before the warp computes the prefix sums.
+        const bool ok = lane == 0 && frameOkForBlock(statuses[fi]);
+        if (!W::shfl(ok, 0)) {
             continue;
         }
         const ZstdFrame f  = frames[fi];
@@ -3271,7 +3286,8 @@ __global__ void __launch_bounds__(kWarp, 16) executeFramesKernel(
         if (fi >= numFrames) {
             break;
         }
-        if (statuses[fi] != (uint32_t)ZstdFrameStatus::ok) {
+        const bool ready = lane == 0 && frameOkForBlock(statuses[fi]);
+        if (!W::shfl(ready, 0)) {
             continue;
         }
         const ZstdFrame f = frames[fi];
@@ -4157,7 +4173,7 @@ __global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
                 const uint32_t fi = pl.blocks_d[pl.seqBlocks_d[sWork]].frame;
                 // Another CTA can mark the frame failed at any time, so one
                 // thread reads the status for the whole CTA.
-                sOk = statuses[fi] == (uint32_t)ZstdFrameStatus::ok
+                sOk = frameOkForBlock(statuses[fi])
                         && isJumpFrame(js.base_d, fi, frames[fi].dstSize);
             }
         }

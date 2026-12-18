@@ -7,6 +7,11 @@
 
 #include <cuda_runtime.h>
 
+#ifndef ZSTD_STATIC_LINKING_ONLY
+#    define ZSTD_STATIC_LINKING_ONLY // ZSTD_compressSequences
+#endif
+#include <zstd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -572,6 +577,53 @@ TEST(ZstdDecodeCopyTest, RunsAtTheCopyLimitsDecodeByteExact)
     ASSERT_EQ(raw.huf1Stream + raw.huf4Streams, 0u);
 
     expectDecodesExactly(frames);
+}
+
+// The Huffman decoder writes the literals three bytes above their final
+// positions. If lane 3 overwrites the first literal before lane 0 reads it,
+// the output starts with the fourth literal instead of the first. This
+// checks the result of the overlapping copy, not the order of lane accesses.
+TEST(ZstdDecodeCopyTest, OverlappingHuffmanHeadPreservesFirstLiteral)
+{
+    constexpr unsigned kLiterals = 8192;
+    HostFrame f;
+    std::mt19937_64 rng(42);
+    f.content.resize(kLiterals + 3);
+    for (unsigned i = 0; i < kLiterals; ++i) {
+        f.content[i] = (uint8_t)('A' + rng() % 40);
+    }
+    f.content[0] = 'A';
+    f.content[3] = 'B';
+    std::copy_n(
+            f.content.data() + kLiterals - 64, 3, f.content.data() + kLiterals);
+
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(
+            ZSTD_createCCtx(), ZSTD_freeCCtx);
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_FALSE(ZSTD_isError(
+            ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_minMatch, 3)));
+    ASSERT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(
+            ctx.get(), ZSTD_c_format, ZSTD_f_zstd1_magicless)));
+    const ZSTD_Sequence seq{ 64, kLiterals, 3, 0 };
+    f.frame.resize(ZSTD_compressBound(f.content.size()));
+    const size_t n = ZSTD_compressSequences(
+            ctx.get(),
+            f.frame.data(),
+            f.frame.size(),
+            &seq,
+            1,
+            f.content.data(),
+            f.content.size());
+    ASSERT_FALSE(ZSTD_isError(n)) << ZSTD_getErrorName(n);
+    f.frame.resize(n);
+    test::FrameFeatures features;
+    ASSERT_TRUE(
+            test::inspectFrame(
+                    f.frame.data(), f.frame.size(), f.magicless, features));
+    ASSERT_EQ(features.huf4Streams, 1u);
+    ASSERT_EQ(features.literalHeavyBlocks, 1u);
+    ASSERT_EQ(features.sequences, 1u);
+    expectDecodesExactly({ f });
 }
 
 TEST(ZstdDecodeOpenZLTest, OpenZLZstdStreamsDecodeByteExact)
