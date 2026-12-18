@@ -8,6 +8,8 @@
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
+#include "contrib/gpu/src/codecs/zigzag/plan_zigzag_output.hpp"
+#include "contrib/gpu/src/codecs/zigzag/zigzag.hpp"
 #include "contrib/gpu/src/codecs/zstd/plan_zstd_output.hpp"
 #include "openzl/common/wire_format.h"
 
@@ -47,9 +49,11 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
     };
-    registry[ZL_StandardTransformID_zstd] = { 3,
-                                              planZstdOutputs,
-                                              kZstdInputPrefixMax };
+    registry[ZL_StandardTransformID_zigzag] = { kZigzagMinFormatVersion,
+                                                planZigzagOutputs };
+    registry[ZL_StandardTransformID_zstd]   = { 3,
+                                                planZstdOutputs,
+                                                kZstdInputPrefixMax };
     return registry;
 }();
 

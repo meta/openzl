@@ -69,6 +69,7 @@ cpp_library(
         "../../../..:zstronglib",
         "../checksum:cuda_checksum",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
+        "../codecs/zigzag:decode_zigzag_cuda",
         "../codecs/zstd:decode_zstd_cuda",
         "../common:cuda_launch",
         "../common:failure_report",
