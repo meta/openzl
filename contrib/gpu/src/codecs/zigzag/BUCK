@@ -1,0 +1,175 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+# Zigzag slice descriptor and pure element decode, free of CUDA headers so that
+# host and device code share them.
+cpp_library(
+    # @autodeps-skip
+    name = "zigzag",
+    headers = relative_headers(["zigzag.hpp"]),
+    header_namespace = "",
+)
+
+# Output sizing for standard zigzag numeric streams.
+cpp_library(
+    # @autodeps-skip
+    name = "plan_zigzag_output",
+    srcs = ["plan_zigzag_output.cpp"],
+    headers = relative_headers(["plan_zigzag_output.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":zigzag",
+    ],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_zigzag_output_test",
+    srcs = ["tests/PlanZigzagOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../planning:codec_decode_registry",
+        "fbsource//third-party/googletest:gtest",
+        ":plan_zigzag_output",
+    ],
+)
+
+# Validates zigzag codec runs and builds kernel arguments; runtime-neutral.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_zigzag_binding",
+    srcs = ["decode_zigzag_binding.cpp"],
+    headers = relative_headers(["decode_zigzag_binding.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":zigzag",
+    ],
+)
+
+# Encoded zigzag streams from real OpenZL frames, for decoder tests.
+cpp_library(
+    # @autodeps-skip
+    name = "zigzag_test_frames",
+    srcs = ["tests/zigzag_test_frames.cpp"],
+    headers = relative_headers(["tests/zigzag_test_frames.h"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_zigzag_binding_test",
+    srcs = ["tests/DecodeZigzagBindingTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_zigzag_binding",
+        ":zigzag_test_frames",
+    ],
+)
+
+# CUDA decode kernels for 1-, 2-, 4-, and 8-byte zigzag streams.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_zigzag_cuda",
+    srcs = ["decode_zigzag_cuda.cu"],
+    headers = relative_headers(["decode_zigzag_cuda.hpp"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_launch",
+        ":decode_zigzag_binding",
+        ":zigzag",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_zigzag_cuda_test",
+    srcs = ["tests/DecodeZigzagCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../testkit:launch_runs",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../common:unread_frame_statuses",
+        "../../device:cuda_device",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_zigzag_cuda",
+        ":zigzag_test_frames",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "zigzag_end_to_end_test",
+    srcs = ["tests/ZigzagEndToEndTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../decompress:decompress_cuda",
+        "../../decompress:decompress_on_gpu",
+        "../../planning:decode_planner",
+        "fbsource//third-party/googletest:gtest",
+        ":zigzag_test_frames",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
