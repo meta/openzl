@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <string>
@@ -27,7 +29,10 @@
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
+#include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
 #include "openzl/openzl.hpp"
 #include "openzl/zl_version.h"
@@ -69,6 +74,55 @@ TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructInTwoChunks)
 
     ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
     EXPECT_EQ(decoded, bytesOf(values));
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
+{
+    for (int width : { 2, 4, 8, 17 }) {
+        SCOPED_TRACE(width);
+        const size_t recordBytes = static_cast<size_t>(width);
+        const size_t shortBytes  = 17 * recordBytes;
+        const size_t longBytes   = 513 * recordBytes;
+        std::string values(shortBytes + longBytes, '\0');
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<char>((37 * i) ^ (i / 128));
+        }
+
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        const GraphID transpose = testkit::transposeSplit(
+                compressor,
+                std::vector<GraphID>(recordBytes, graphs::Store{}()));
+        const GraphID graph =
+                nodes::ConvertSerialToStruct(width)(compressor, transpose);
+        const auto frame = testkit::makeMultiChunkFrame(
+                compressor,
+                { { shortBytes, graph }, { longBytes, graph } },
+                Input::refSerial(values));
+
+        const auto codecs = testkit::standardCodecsPerChunk(frame);
+        ASSERT_EQ(codecs.size(), 2u);
+        for (const auto& chunk : codecs) {
+            ASSERT_EQ(
+                    std::count(
+                            chunk.begin(),
+                            chunk.end(),
+                            ZL_StandardTransformID_transpose_split),
+                    1);
+        }
+
+        ZL_ErrorCode code = ZL_ErrorCode_no_error;
+        auto decoded = testkit::decompressOnGpu(frame, values.size(), code);
+        EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        if (code == ZL_ErrorCode_no_error) {
+            EXPECT_EQ(decoded, values);
+        }
+        decoded = testkit::decompressHostFrameOnGpu(frame, values.size(), code);
+        EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        if (code == ZL_ErrorCode_no_error) {
+            EXPECT_EQ(decoded, values);
+        }
+    }
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)

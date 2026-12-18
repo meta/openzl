@@ -1,0 +1,156 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_transpose_split_output",
+    srcs = ["plan_transpose_split_output.cpp"],
+    headers = relative_headers(["plan_transpose_split_output.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_transpose_split_binding",
+    srcs = ["decode_transpose_split_binding.cpp"],
+    headers = relative_headers(["decode_transpose_split_binding.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":plan_transpose_split_output",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_transpose_split",
+    srcs = [
+        "decode_transpose_split.cu",
+        "decode_transpose_split_staged.cu",
+        "decode_transpose_split_wide.cu",
+    ],
+    headers = relative_headers([
+        "decode_transpose_split.cuh",
+        "decode_transpose_split_staged.cuh",
+        "decode_transpose_split_wide.cuh",
+    ]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../common:cuda_error",
+        "../../common:cuda_launch",
+    ],
+    exported_deps = [":decode_transpose_split_binding"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_transpose_split_cuda",
+    srcs = ["decode_transpose_split_cuda.cpp"],
+    headers = relative_headers(["decode_transpose_split_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_error",
+        ":decode_transpose_split",
+        ":decode_transpose_split_binding",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "transpose_split_test_frames",
+    srcs = ["tests/transpose_split_test_frames.cpp"],
+    headers = relative_headers(["tests/transpose_split_test_frames.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_transpose_split_output_test",
+    srcs = ["tests/PlanTransposeSplitOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../planning:codec_decode_registry",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_transpose_split_binding",
+        ":plan_transpose_split_output",
+        ":transpose_split_test_frames",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_transpose_split_cuda_test",
+    srcs = ["tests/DecodeTransposeSplitCudaTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_raii",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_transpose_split",
+        ":decode_transpose_split_cuda",
+        ":transpose_split_test_frames",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_binary(
+    # @autodeps-skip
+    name = "bench_decode_transpose_split",
+    srcs = ["bench/bench_decode_transpose_split.cu"],
+    keep_gpu_sections = True,
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        "../../bench:gpu_bench",
+        "../../common:cuda_raii",
+        ":decode_transpose_split",
+        ":decode_transpose_split_cuda",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
