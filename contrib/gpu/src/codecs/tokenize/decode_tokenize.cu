@@ -671,6 +671,7 @@ stageDictionaryPrefix(const TokenizeRange& run, uint8_t* prefix, size_t bytes)
     syncGroup<GroupThreads>();
 }
 
+template <typename Value>
 __device__ __forceinline__ void directWideDictionary(const TokenizeRange& run)
 {
     // For a large alphabet, most lookups miss the shared prefix. Keep
@@ -678,8 +679,8 @@ __device__ __forceinline__ void directWideDictionary(const TokenizeRange& run)
     // global lookups before consuming their results.
     constexpr int kUnroll = 8;
     const auto* index      = reinterpret_cast<const uint16_t*>(run.indices);
-    const auto* alphabet   = reinterpret_cast<const uint32_t*>(run.alphabet);
-    auto* output           = reinterpret_cast<uint32_t*>(run.dst);
+    const auto* alphabet   = reinterpret_cast<const Value*>(run.alphabet);
+    auto* output           = reinterpret_cast<Value*>(run.dst);
     size_t i               = threadIdx.x;
     for (; i + (kUnroll - 1) * kThreads < run.nbElts; i += kUnroll * kThreads) {
         uint16_t keys[kUnroll];
@@ -687,7 +688,7 @@ __device__ __forceinline__ void directWideDictionary(const TokenizeRange& run)
         for (int j = 0; j < kUnroll; ++j) {
             keys[j] = index[i + j * kThreads];
         }
-        uint32_t values[kUnroll];
+        Value values[kUnroll];
 #pragma unroll
         for (int j = 0; j < kUnroll; ++j) {
             const size_t key = dictionaryEntry(keys[j], run.alphabetSize);
@@ -893,7 +894,8 @@ __device__ bool tryDecodeSectorTile(const TokenizeRange& run, uint8_t* prefix)
         }
         return true;
     }
-    if (isWide32BitGather(run.eltWidth, run.indexWidth, run.alphabetSize)) {
+    if (isWideDictionaryGather<uint32_t>(
+                run.eltWidth, run.indexWidth, run.alphabetSize)) {
         const unsigned skew =
                 reinterpret_cast<uintptr_t>(run.alphabet) % sizeof(uint32_t);
         if (skew == 0 && !alignedFor<uint16_t>(run.indices)) {
@@ -1109,11 +1111,19 @@ __device__ void decodeRange(const TokenizeRange& run, uint8_t* prefix)
             }
         }
 #endif
-        if (isWide32BitGather(run.eltWidth, run.indexWidth, run.alphabetSize)
+        if (isWideDictionaryGather<uint32_t>(
+                    run.eltWidth, run.indexWidth, run.alphabetSize)
             && alignedFor<uint16_t>(run.indices)
             && alignedFor<uint32_t>(run.alphabet)
             && alignedFor<uint32_t>(run.dst)) {
-            return directWideDictionary(run);
+            return directWideDictionary<uint32_t>(run);
+        }
+        if (isWideDictionaryGather<uint64_t>(
+                    run.eltWidth, run.indexWidth, run.alphabetSize)
+            && alignedFor<uint16_t>(run.indices)
+            && alignedFor<uint64_t>(run.alphabet)
+            && alignedFor<uint64_t>(run.dst)) {
+            return directWideDictionary<uint64_t>(run);
         }
         if (tryDecodeCachedU64<GroupThreads>(run, prefix)) {
             return;
@@ -1145,7 +1155,7 @@ __device__ void decodeRange(const TokenizeRange& run, uint8_t* prefix)
     decodeByIndexWidth<GroupThreads>(run, prefix);
 }
 
-template <bool SectorStores, bool CompactFixed2>
+template <bool SectorStores, TokenizeShortPath Path>
 __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeRuns(
         const TokenizeRange* runs,
         uint32_t numRuns)
@@ -1153,7 +1163,7 @@ __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeRuns(
     const unsigned warp = threadIdx.x / kWarpThreads;
     __shared__ WarpDictionary dictionaries[kWarpsPerBlock];
 #if OPENZL_TOKENIZE_HAS_SECTOR_STORES
-    if constexpr (SectorStores && CompactFixed2) {
+    if constexpr (SectorStores && Path == TokenizeShortPath::compactFixed2) {
         constexpr unsigned groups = kThreads / kCompactLanes;
         constexpr unsigned kCompactRunsPerWarp = kWarpThreads / kCompactLanes;
         __shared__ uint32_t smallTables[groups][32];
@@ -1200,20 +1210,89 @@ __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeRuns(
             if (run.nbElts == 0) {
                 continue;
             }
+#if OPENZL_TOKENIZE_HAS_SECTOR_STORES
+            if constexpr (SectorStores && Path == TokenizeShortPath::sectorFixed2) {
+                if (isFixed2SectorRun(
+                            run.nbElts, run.eltWidth, run.indexWidth, run.alphabetSize)
+                    && alignedFor<uint16_t>(run.alphabet)
+                    && alignedFor<uint4>(run.indices)
+                    && alignedFor<ulonglong4_32a>(run.dst)) {
+                    decodeAlignedFixed2<kWarpThreads>(run);
+                    continue;
+                }
+            }
+#endif
             decodeRange<kWarpThreads, SectorStores>(run, dictionaries[warp].bytes);
         }
     }
 }
 
 template <bool SectorStores>
-auto tokenizeShortKernel(bool compactFixed2)
+auto tokenizeShortKernel(TokenizeShortPath path)
 {
     if constexpr (SectorStores) {
-        if (compactFixed2) {
-            return decodeTokenizeRuns<true, true>;
+        if (path == TokenizeShortPath::compactFixed2) {
+            return decodeTokenizeRuns<true, TokenizeShortPath::compactFixed2>;
+        }
+        if (path == TokenizeShortPath::sectorFixed2) {
+            return decodeTokenizeRuns<true, TokenizeShortPath::sectorFixed2>;
         }
     }
-    return decodeTokenizeRuns<SectorStores, false>;
+    return decodeTokenizeRuns<SectorStores, TokenizeShortPath::generic>;
+}
+
+// One packed load and one packed store per lane for tiny byte-indexed
+// ranges. Skip dictionary staging when the range fits in one block step.
+template <typename Value>
+__device__ void decodeTinyByteKeys(const TokenizeRange& run)
+{
+    constexpr size_t kElts = 4;
+    const auto* alphabet = reinterpret_cast<const Value*>(run.alphabet);
+    auto* out            = reinterpret_cast<Value*>(run.dst);
+    size_t head          = 0;
+    if constexpr (sizeof(Value) <= 4) {
+        using Pack = PackedWord<kElts * sizeof(Value)>;
+        if (alignedFor<uint32_t>(run.indices) && alignedFor<Pack>(out)) {
+            const auto* indices = reinterpret_cast<const uint32_t*>(run.indices);
+            auto* packets       = reinterpret_cast<Pack*>(out);
+            const size_t groups = run.nbElts / kElts;
+            const size_t g      = threadIdx.x;
+            if (g < groups) {
+                const uint32_t keys = indices[g];
+                Value values[kElts];
+#pragma unroll
+                for (size_t j = 0; j < kElts; ++j) {
+                    const auto key = static_cast<uint8_t>(keys >> (8 * j));
+                    values[j] = alphabet[dictionaryEntry(key, run.alphabetSize)];
+                }
+                Pack packet;
+                memcpy(&packet, values, sizeof(packet));
+                packets[g] = packet;
+            }
+            head = groups * kElts;
+        }
+    }
+    for (size_t i = head + threadIdx.x; i < run.nbElts; i += kThreads) {
+        out[i] = alphabet[dictionaryEntry(run.indices[i], run.alphabetSize)];
+    }
+}
+
+template <typename Value>
+__device__ bool tryDecodeLatencyTile(const TokenizeRange& run)
+{
+    if (run.eltWidth != sizeof(Value) || !alignedFor<Value>(run.alphabet)
+        || !alignedFor<Value>(run.dst)) {
+        return false;
+    }
+    if (run.indexWidth == 1 && run.nbElts <= 4 * kThreads) {
+        decodeTinyByteKeys<Value>(run);
+        return true;
+    }
+    if (run.indexWidth == 2 && alignedFor<uint16_t>(run.indices)) {
+        directWideDictionary<Value>(run);
+        return true;
+    }
+    return false;
 }
 
 template <bool SectorStores>
@@ -1224,6 +1303,23 @@ __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeTiles
     __shared__ WarpDictionary dictionary;
     for (size_t i = blockIdx.x; i < numTiles; i += gridDim.x) {
         decodeRange<kThreads, SectorStores>(tiles[i], dictionary.bytes);
+    }
+}
+
+template <bool SectorStores>
+__global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeTilesLatency(
+        const TokenizeRange* ranges,
+        uint32_t numRanges)
+{
+    __shared__ WarpDictionary dictionary;
+    for (size_t i = blockIdx.x; i < numRanges; i += gridDim.x) {
+        const auto run = ranges[i];
+        if (tryDecodeLatencyTile<uint16_t>(run)
+            || tryDecodeLatencyTile<uint32_t>(run)
+            || tryDecodeLatencyTile<uint64_t>(run)) {
+            continue;
+        }
+        decodeRange<kThreads, SectorStores>(run, dictionary.bytes);
     }
 }
 
@@ -1259,10 +1355,13 @@ __global__ __launch_bounds__(kThreads, kMinBlocksPerSM) void decodeTokenizeTiles
 }
 
 template <bool SectorStores>
-auto tokenizeTiledKernel(bool smallFixed2)
+auto tokenizeTiledKernel(TokenizeTilePath path)
 {
+    if (path == TokenizeTilePath::lowLatency) {
+        return decodeTokenizeTilesLatency<SectorStores>;
+    }
     if constexpr (SectorStores) {
-        if (smallFixed2) {
+        if (path == TokenizeTilePath::smallFixed2) {
             return decodeTokenizeTilesFixed2;
         }
     }
@@ -1276,16 +1375,17 @@ void launchTokenizeRuns(
         const TokenizeRange* runs_d,
         uint32_t numRuns,
         cudaStream_t stream,
-        bool compactFixed2)
+        TokenizeShortPath path)
 {
     if (numRuns == 0) {
         return;
     }
-    const unsigned runsPerBlock = SectorStores && compactFixed2
+    const unsigned runsPerBlock =
+            SectorStores && path == TokenizeShortPath::compactFixed2
             ? kThreads / kCompactLanes
             : kWarpsPerBlock;
     const uint32_t blocks = static_cast<uint32_t>(sliceCount(numRuns, runsPerBlock));
-    const auto kernel = tokenizeShortKernel<SectorStores>(compactFixed2);
+    const auto kernel = tokenizeShortKernel<SectorStores>(path);
     // When runs differ in size, some blocks finish their share early.
     // Queue extra blocks so those SMs can pick up work while the longer
     // blocks finish, without increasing the number of resident blocks.
@@ -1298,9 +1398,9 @@ void launchTokenizeRuns(
 }
 
 template <bool SectorStores>
-KernelLaunchInfo tokenizeDecodeLaunchInfo(bool compactFixed2)
+KernelLaunchInfo tokenizeDecodeLaunchInfo(TokenizeShortPath path)
 {
-    const auto kernel = tokenizeShortKernel<SectorStores>(compactFixed2);
+    const auto kernel = tokenizeShortKernel<SectorStores>(path);
     return launchInfoFor(
             reinterpret_cast<const void*>(kernel), kThreads);
 }
@@ -1310,14 +1410,14 @@ void launchTokenizeTiles(
         const TokenizeRange* tiles_d,
         uint32_t numTiles,
         cudaStream_t stream,
-        bool smallFixed2)
+        TokenizeTilePath path)
 {
     if (numTiles == 0) {
         return;
     }
     // Sustained runs benefit from more queued work than the short path.
     constexpr uint32_t kTileGridWaves = 8;
-    const auto kernel = tokenizeTiledKernel<SectorStores>(smallFixed2);
+    const auto kernel = tokenizeTiledKernel<SectorStores>(path);
     const auto resident = fillGpuGrid(
             reinterpret_cast<const void*>(kernel), kThreads);
     const auto grid = std::min(numTiles, kTileGridWaves * resident);
@@ -1326,24 +1426,24 @@ void launchTokenizeTiles(
 }
 
 template <bool SectorStores>
-KernelLaunchInfo tokenizeTileLaunchInfo(bool smallFixed2)
+KernelLaunchInfo tokenizeTileLaunchInfo(TokenizeTilePath path)
 {
     return launchInfoFor(
-            reinterpret_cast<const void*>(tokenizeTiledKernel<SectorStores>(smallFixed2)),
+            reinterpret_cast<const void*>(tokenizeTiledKernel<SectorStores>(path)),
             kThreads);
 }
 
 template void launchTokenizeRuns<false>(
-        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+        const TokenizeRange*, uint32_t, cudaStream_t, TokenizeShortPath);
 template void launchTokenizeRuns<true>(
-        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+        const TokenizeRange*, uint32_t, cudaStream_t, TokenizeShortPath);
 template void launchTokenizeTiles<false>(
-        const TokenizeRange*, uint32_t, cudaStream_t, bool);
+        const TokenizeRange*, uint32_t, cudaStream_t, TokenizeTilePath);
 template void launchTokenizeTiles<true>(
-        const TokenizeRange*, uint32_t, cudaStream_t, bool);
-template KernelLaunchInfo tokenizeDecodeLaunchInfo<false>(bool);
-template KernelLaunchInfo tokenizeDecodeLaunchInfo<true>(bool);
-template KernelLaunchInfo tokenizeTileLaunchInfo<false>(bool);
-template KernelLaunchInfo tokenizeTileLaunchInfo<true>(bool);
+        const TokenizeRange*, uint32_t, cudaStream_t, TokenizeTilePath);
+template KernelLaunchInfo tokenizeDecodeLaunchInfo<false>(TokenizeShortPath);
+template KernelLaunchInfo tokenizeDecodeLaunchInfo<true>(TokenizeShortPath);
+template KernelLaunchInfo tokenizeTileLaunchInfo<false>(TokenizeTilePath);
+template KernelLaunchInfo tokenizeTileLaunchInfo<true>(TokenizeTilePath);
 
 } // namespace openzl::gpu

@@ -556,6 +556,39 @@ TEST(DecodeTokenizeCudaTest, RoutesMixedNumericShards)
     expectMixedShardsDecode(deviceRuns, { 34, 18 });
 }
 
+TEST(DecodeTokenizeCudaTest, FusesShortAndTiledNumericRangesInSmallBatches)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_numeric;
+    const std::array runs{
+        makeIndexedRun(codec, 4, 2, 1025, 4097),
+        makeIndexedRun(codec, 4, 1, 197, 511),
+        makeIndexedRun(codec, 8, 2, 1153, 4403),
+        makeIndexedRun(codec, 8, 2, 1153, 1275),
+    };
+    constexpr uint64_t tiny = tokenizeShortFlags(128, 4, 1, 64);
+    constexpr uint64_t medium = tokenizeShortFlags(511, 4, 1, 197);
+    EXPECT_TRUE(useTokenizeLatencyTiles(2, 8, tiny));
+    EXPECT_TRUE(useTokenizeLatencyTiles(2, 2, medium));
+    EXPECT_TRUE(useTokenizeLatencyTiles(1024, 1056, medium));
+    EXPECT_FALSE(useTokenizeLatencyTiles(2, 2, tiny));
+    EXPECT_FALSE(useTokenizeLatencyTiles(512, 512, medium));
+    EXPECT_FALSE(useTokenizeLatencyTiles(1024, 1056, tiny));
+    EXPECT_FALSE(useTokenizeLatencyTiles(0, 8, medium));
+    EXPECT_FALSE(useTokenizeLatencyTiles(1, 16384, medium));
+    for (const auto offsets :
+         { RunOffsets{}, RunOffsets{ 1, 1, 0 }, RunOffsets{ 0, 0, 1 } }) {
+        const std::array deviceRuns{
+            DeviceRun{ runs[0], offsets },
+            DeviceRun{ runs[1], offsets },
+            DeviceRun{ runs[2], offsets },
+            DeviceRun{ runs[3], offsets },
+        };
+        // Each shard describes its short run first, but all eight
+        // descriptors must work together in the same block-based launch.
+        expectMixedShardsDecode(deviceRuns, { 4, 4 });
+    }
+}
+
 TEST(DecodeTokenizeCudaTest, TiledNumericGathersHandleShiftedPacketEdges)
 {
     constexpr auto codec = ZL_StandardTransformID_tokenize_numeric;
@@ -582,18 +615,41 @@ TEST(DecodeTokenizeCudaTest, TiledNumericGathersHandleShiftedPacketEdges)
     }
 }
 
+TEST(DecodeTokenizeCudaTest, TilesWideU64BelowTheDefaultCutoff)
+{
+    constexpr auto codec = ZL_StandardTransformID_tokenize_numeric;
+    const std::array runs{
+        makeIndexedRun(codec, 8, 2, 4096, 2049),
+        makeIndexedRun(codec, 8, 2, 4096, 1024),
+        makeIndexedRun(codec, 8, 2, 4096, 4097),
+        makeIndexedRun(codec, 8, 2, 4095, 4096),
+    };
+    // At 32 KiB of dictionary data the short-run cutoff is 1024, but
+    // the tiled work size remains 2048 elements for these small shards.
+    for (const auto offsets :
+         { RunOffsets{ 0, 0, 0 }, RunOffsets{ 1, 1, 0 }, RunOffsets{ 0, 0, 1 } }) {
+        const std::array deviceRuns{
+            DeviceRun{ runs[0], offsets },
+            DeviceRun{ runs[1], {} },
+            DeviceRun{ runs[2], offsets },
+            DeviceRun{ runs[3], {} },
+        };
+        expectMixedShardsDecode(deviceRuns, { 3, 4 });
+    }
+}
+
 TEST(DecodeTokenizeCudaTest, RoutesMixedFixedShards)
 {
     constexpr auto codec = ZL_StandardTransformID_tokenize_fixed;
     const std::array runs{
         makeIndexedRun(codec, 2, 1, 62, 18007),
-        makeIndexedRun(codec, 2, 1, 24, 128),
+        makeIndexedRun(codec, 2, 1, 64, 517),
         makeIndexedRun(codec, 3, 1, 62, 18007),
         makeIndexedRun(codec, 3, 1, 62, 517),
     };
     const std::array deviceRuns{
         DeviceRun{ runs[0], {} },
-        DeviceRun{ runs[1], { 1, 1, 1 } },
+        DeviceRun{ runs[1], {} },
         DeviceRun{ runs[2], { 1, 1, 0 } },
         DeviceRun{ runs[3], {} },
     };
@@ -655,9 +711,11 @@ TEST(DecodeTokenizeCudaTest, DecodesCompactRunsWithMixedAlignment)
     sectors = major >= 10;
 #endif
     if (sectors) {
-        launchTokenizeRuns<true>(ranges_d.get(), kRuns, stream.get(), true);
+        launchTokenizeRuns<true>(
+                ranges_d.get(), kRuns, stream.get(), TokenizeShortPath::compactFixed2);
     } else {
-        launchTokenizeRuns<false>(ranges_d.get(), kRuns, stream.get(), true);
+        launchTokenizeRuns<false>(
+                ranges_d.get(), kRuns, stream.get(), TokenizeShortPath::compactFixed2);
     }
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
     for (const auto& run : deviceRuns) {

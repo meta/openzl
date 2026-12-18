@@ -23,8 +23,9 @@ namespace openzl::gpu {
  * This caps the cache, not the alphabet. A 16-bit index can address 65,536
  * entries, but only 512 four-byte values (or 256 eight-byte values) fit in
  * the prefix. Lookups outside the prefix read the original alphabet in
- * global memory. Eligible tiled runs with four-byte values, 16-bit indices,
- * and at least 8,192 entries bypass the prefix and gather directly.
+ * global memory. Eligible tiled runs with 16-bit indices and a dictionary
+ * of at least 32 KiB (8,192 four-byte or 4,096 eight-byte values) bypass the
+ * prefix and gather directly.
  */
 poly::span<const DecodeKernel> tokenizeCudaKernels(bool sectorStores);
 

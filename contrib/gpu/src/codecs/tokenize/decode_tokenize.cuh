@@ -25,12 +25,32 @@ inline size_t tokenizeSplitThreshold(size_t totalElts)
     return (target + 3) & ~size_t{ 3 };
 }
 
-__host__ __device__ constexpr bool isWide32BitGather(
+template <typename Value>
+__host__ __device__ constexpr bool isWideDictionaryGather(
         size_t valueWidth,
         size_t indexWidth,
         size_t alphabetSize)
 {
-    return valueWidth == 4 && indexWidth == 2 && alphabetSize >= 8192;
+    constexpr size_t kWideDictionaryBytes = 32 * 1024;
+    return valueWidth == sizeof(Value) && indexWidth == sizeof(uint16_t)
+            && alphabetSize >= kWideDictionaryBytes / sizeof(Value);
+}
+
+inline bool isTiledTokenizeRun(
+        size_t numElts,
+        size_t threshold,
+        size_t valueWidth,
+        size_t indexWidth,
+        size_t alphabetSize)
+{
+    // Little of a wide 64-bit dictionary fits in the warp's 2 KiB prefix.
+    // Use blocks sooner to avoid a tail of global gathers in a few warps.
+    constexpr size_t kWideU64ShortLimit = 1024;
+    const size_t cutoff = isWideDictionaryGather<uint64_t>(
+                                  valueWidth, indexWidth, alphabetSize)
+            ? std::min(threshold, kWideU64ShortLimit)
+            : threshold;
+    return numElts > cutoff;
 }
 
 __host__ __device__ constexpr bool isCompactFixed2Run(
@@ -45,6 +65,79 @@ __host__ __device__ constexpr bool isCompactFixed2Run(
 
 // Dense batches amortize the work of packing four independent runs per warp.
 constexpr size_t kMinCompactFixed2Runs = size_t{ 1 } << 18;
+
+__host__ __device__ constexpr bool isFixed2SectorRun(
+        size_t numElts,
+        size_t valueWidth,
+        size_t indexWidth,
+        size_t alphabetSize)
+{
+    // One warp's worth of 16-index packets.
+    return numElts >= 512 && valueWidth == 2 && indexWidth == 1
+            && alphabetSize <= 256;
+}
+
+enum class TokenizeShortPath { generic, compactFixed2, sectorFixed2 };
+
+enum TokenizeShortFlag : uint64_t {
+    kHasNonSectorShortRun = 1,
+    kHasNonTinyShortRun   = 2,
+};
+
+constexpr uint64_t tokenizeShortFlags(
+        size_t numElts,
+        size_t valueWidth,
+        size_t indexWidth,
+        size_t alphabetSize)
+{
+    uint64_t flags = 0;
+    if (!isFixed2SectorRun(numElts, valueWidth, indexWidth, alphabetSize)) {
+        flags |= kHasNonSectorShortRun;
+    }
+    // Four positions per lane is one warp packet step.
+    if (numElts > 4 * 32) {
+        flags |= kHasNonTinyShortRun;
+    }
+    return flags;
+}
+
+inline TokenizeShortPath chooseTokenizeShortPath(
+        size_t numRuns,
+        size_t compactRuns,
+        uint64_t shortFlags)
+{
+    if (numRuns >= kMinCompactFixed2Runs && compactRuns == numRuns) {
+        return TokenizeShortPath::compactFixed2;
+    }
+    if (numRuns != 0 && (shortFlags & kHasNonSectorShortRun) == 0) {
+        return TokenizeShortPath::sectorFixed2;
+    }
+    return TokenizeShortPath::generic;
+}
+
+enum class TokenizeTilePath { generic, smallFixed2, lowLatency };
+
+constexpr bool useTokenizeLatencyTiles(
+        size_t numShort,
+        size_t numRanges,
+        uint64_t shortFlags)
+{
+    // In a small merged batch, a block per short run exposes more work than
+    // four runs per block. Short runs and existing tiles can share a launch
+    // without splitting again or rearranging the pre-sized descriptors.
+    constexpr size_t kMaxLatencyDescriptors = 2048;
+    if (numShort == 0 || numRanges > kMaxLatencyDescriptors) {
+        return false;
+    }
+    // 512 short runs already give the warp path 128 blocks. Keep sufficiently
+    // populated uniform launches on that path and avoid spending a full
+    // block on each of many tiny runs.
+    constexpr size_t kPopulatedWarpRuns = 4 * 128;
+    const bool fewShorts = numShort < kPopulatedWarpRuns;
+    const bool hasNonTiny = (shortFlags & kHasNonTinyShortRun) != 0;
+    return numShort == numRanges ? fewShorts && hasNonTiny
+                                 : fewShorts || hasNonTiny;
+}
 
 constexpr bool isSmallFixed2Tile(
         size_t numElts,
@@ -78,7 +171,7 @@ inline size_t tokenizeTileElements(
         return 4096;
     }
     // More independent blocks hide the latency of wide dictionary lookups.
-    return isWide32BitGather(valueWidth, indexWidth, alphabetSize)
+    return isWideDictionaryGather<uint32_t>(valueWidth, indexWidth, alphabetSize)
             ? 4096
             : threshold < 16384 ? 8192 : 16384;
 }
@@ -90,7 +183,8 @@ inline size_t tokenizeDescriptorCount(
         size_t indexWidth,
         size_t alphabetSize)
 {
-    return numElts <= threshold
+    return !isTiledTokenizeRun(
+                   numElts, threshold, valueWidth, indexWidth, alphabetSize)
             ? (numElts != 0)
             : sliceCount(
                       numElts,
@@ -101,7 +195,12 @@ inline size_t tokenizeDescriptorCount(
 template <typename Emit>
 void describeTokenizeRange(TokenizeRange run, size_t threshold, Emit emit)
 {
-    if (run.nbElts <= threshold) {
+    if (!isTiledTokenizeRun(
+                run.nbElts,
+                threshold,
+                run.eltWidth,
+                run.indexWidth,
+                run.alphabetSize)) {
         if (run.nbElts != 0) {
             emit(run);
         }
@@ -132,29 +231,33 @@ void describeTokenizeRange(TokenizeRange run, size_t threshold, Emit emit)
  * stream work completes. The dictionary, indices, and destination buffers
  * may be unaligned.
  *
- * Each warp decodes one run at a time unless @p compactFixed2 selects dense
- * fixed-record batches on devices supporting sector stores. The device selects
- * SectorStores at creation. A zero count launches nothing. Throws on CUDA errors.
+ * Each warp decodes one run at a time unless @p path selects the compact
+ * fixed-record variant. On devices supporting sector stores, @p path may
+ * also select a variant for batches of ordinary two-byte runs. The device
+ * selects SectorStores at creation. A zero count launches nothing.
  */
 template <bool SectorStores>
 void launchTokenizeRuns(
         const TokenizeRange* runs_d,
         uint32_t numRuns,
         cudaStream_t stream,
-        bool compactFixed2 = false);
+        TokenizeShortPath path = TokenizeShortPath::generic);
 
-/// Each 128-thread block decodes one tile at a time, sharing a dictionary.
+/// Each 128-thread block decodes one range at a time. The low-latency path
+/// also accepts whole runs so a small merged batch needs only one launch.
 template <bool SectorStores>
 void launchTokenizeTiles(
         const TokenizeRange* tiles_d,
         uint32_t numTiles,
         cudaStream_t stream,
-        bool smallFixed2 = false);
+        TokenizeTilePath path = TokenizeTilePath::generic);
 
 /// Block size and maximum resident blocks per SM on the current device.
 template <bool SectorStores>
-KernelLaunchInfo tokenizeDecodeLaunchInfo(bool compactFixed2 = false);
+KernelLaunchInfo tokenizeDecodeLaunchInfo(
+        TokenizeShortPath path = TokenizeShortPath::generic);
 template <bool SectorStores>
-KernelLaunchInfo tokenizeTileLaunchInfo(bool smallFixed2 = false);
+KernelLaunchInfo tokenizeTileLaunchInfo(
+        TokenizeTilePath path = TokenizeTilePath::generic);
 
 } // namespace openzl::gpu

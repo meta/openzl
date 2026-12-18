@@ -33,6 +33,7 @@ constexpr size_t kMaxDescriptors = std::min(
 constexpr size_t kShortRuns        = 0;
 constexpr size_t kCompactFixedRuns = 1;
 constexpr size_t kSmallFixedTiles  = 2;
+constexpr size_t kShortFlags       = 3;
 
 const CodecRunInfo& runInfo(const CodecRunInfo& run)
 {
@@ -72,6 +73,18 @@ size_t descriptorCount(const CodecRunInfo& run, size_t threshold)
             alphabet.numElts);
 }
 
+bool isTiledRun(const CodecRunInfo& run, size_t threshold)
+{
+    const auto& alphabet = run.inputs[0].shape;
+    const auto& indices  = run.inputs[1].shape;
+    return isTiledTokenizeRun(
+            indices.numElts,
+            threshold,
+            alphabet.eltWidth,
+            indices.eltWidth,
+            alphabet.numElts);
+}
+
 ZL_Report measureRuns(
         poly::span<const CodecRunInfo> runs,
         ShardMeasure& measure)
@@ -88,7 +101,8 @@ ZL_Report measureRuns(
                 kMaxDescriptors - measure.scratch.numDescriptors,
                 temporaryLibraryLimitation);
         measure.scratch.numDescriptors += descriptors;
-        if (count != 0 && count <= threshold) {
+        const bool tiled = isTiledRun(run, threshold);
+        if (count != 0 && !tiled) {
             const auto& alphabet = run.inputs[0].shape;
             ++measure.values[kShortRuns];
             measure.values[kCompactFixedRuns] += isCompactFixed2Run(
@@ -96,7 +110,12 @@ ZL_Report measureRuns(
                     alphabet.eltWidth,
                     run.inputs[1].shape.eltWidth,
                     alphabet.numElts);
-        } else if (count > threshold) {
+            measure.values[kShortFlags] |= tokenizeShortFlags(
+                    count,
+                    alphabet.eltWidth,
+                    run.inputs[1].shape.eltWidth,
+                    alphabet.numElts);
+        } else if (tiled) {
             const auto& alphabet = run.inputs[0].shape;
             const size_t indexWidth = run.inputs[1].shape.eltWidth;
             const size_t tileElts = tokenizeTileElements(
@@ -138,6 +157,7 @@ ZL_Report chooseLaunch(
         choices.values[kShortRuns] += shard.values[kShortRuns];
         choices.values[kCompactFixedRuns] += shard.values[kCompactFixedRuns];
         choices.values[kSmallFixedTiles] += shard.values[kSmallFixedTiles];
+        choices.values[kShortFlags] |= shard.values[kShortFlags];
     }
     return ZL_returnSuccess();
 }
@@ -155,7 +175,7 @@ ZL_Report describeRuns(
     // launch can regroup shards with at most two uploads per shard.
     for (const bool tiled : { false, true }) {
         for (const BoundCodecRun& run : runs) {
-            if ((run.info.inputs[1].shape.numElts > threshold) != tiled) {
+            if (isTiledRun(run.info, threshold) != tiled) {
                 continue;
             }
             const auto range = asTokenizeRange(run);
@@ -214,6 +234,18 @@ ZL_Report launchRuns(
                     cudaMemcpyHostToDevice,
                     cudaStream));
         };
+        const uint64_t shortFlags = choices.values[kShortFlags];
+        if (useTokenizeLatencyTiles(numShort, numRanges, shortFlags)) {
+            // The block kernel accepts both whole runs and tiles in their
+            // original shard order, so there is nothing to partition.
+            upload(0, 0, numRanges);
+            launchTokenizeTiles<SectorStores>(
+                    ranges_d,
+                    static_cast<uint32_t>(numRanges),
+                    cudaStream,
+                    TokenizeTilePath::lowLatency);
+            return ZL_returnSuccess();
+        }
         if (numShort == 0 || numShort == numRanges) {
             upload(0, 0, numRanges);
         } else {
@@ -243,16 +275,20 @@ ZL_Report launchRuns(
         }
         // Any index, including an out-of-range index, selects a dictionary
         // entry under the CPU decoder's rules; there is no failure to report.
-        const bool compact = numShort >= kMinCompactFixed2Runs
-                && choices.values[kCompactFixedRuns] == numShort;
+        const auto path = chooseTokenizeShortPath(
+                numShort,
+                static_cast<size_t>(choices.values[kCompactFixedRuns]),
+                shortFlags);
         launchTokenizeRuns<SectorStores>(
-                ranges_d, static_cast<uint32_t>(numShort), cudaStream, compact);
+                ranges_d, static_cast<uint32_t>(numShort), cudaStream, path);
         const size_t numTiles = numRanges - numShort;
         launchTokenizeTiles<SectorStores>(
                 ranges_d + numShort,
                 static_cast<uint32_t>(numTiles),
                 cudaStream,
-                choices.values[kSmallFixedTiles] == numTiles);
+                choices.values[kSmallFixedTiles] == numTiles
+                        ? TokenizeTilePath::smallFixed2
+                        : TokenizeTilePath::generic);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "%s: allocation failed", kName);
     } catch (const std::exception& e) {
