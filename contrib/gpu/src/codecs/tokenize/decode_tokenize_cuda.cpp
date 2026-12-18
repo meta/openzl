@@ -118,8 +118,8 @@ ZL_Report measureRuns(
         } else if (tiled) {
             const auto& alphabet = run.inputs[0].shape;
             const size_t indexWidth = run.inputs[1].shape.eltWidth;
-            const size_t tileElts = tokenizeTileElements(
-                    threshold, alphabet.eltWidth, indexWidth, alphabet.numElts);
+            const size_t tileElts = tokenizeBlockElements(
+                    count, threshold, alphabet.eltWidth, indexWidth, alphabet.numElts);
             if (isSmallFixed2Tile(
                         tileElts,
                         alphabet.eltWidth,

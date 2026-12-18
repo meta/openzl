@@ -11,7 +11,7 @@ index stream and destination. A descriptor represents either a whole run or
 one tile of a split run. A whole-run descriptor can go to either a warp or a
 block, depending on the launch decision.
 
-## 1. Per shard: whole runs or tiles
+## 1. Per shard: warp runs or block ranges
 
 [`measureRuns()` and `describeRuns()`](decode_tokenize_cuda.cpp) both use the
 shape rules in [`decode_tokenize.cuh`](decode_tokenize.cuh). For each planning
@@ -21,18 +21,21 @@ shard, the CPU sums the **number of indices** across its runs and computes:
 T = round_up_to_multiple_of_4(clamp(ceil(total_indices / 512), 4096, 16384))
 ```
 
-`T` is the default cutoff in elements, not bytes. For **8-byte values, 2-byte
-indices, and an alphabet of at least 32 KiB** (4,096 entries), the whole-run
-cutoff is lowered to **1,024 elements**. Apply the chosen cutoff to each run:
+`T` is the default cutoff in elements, not bytes. Empty runs emit no
+descriptor. Most other runs at or below `T` emit one warp-run descriptor,
+and runs above `T` split into block ranges. Two shapes use blocks even
+when the run fits below the cutoff:
 
-- An empty run emits no descriptor.
-- A run at or below the cutoff emits one whole-run descriptor.
-- A run above the cutoff emits contiguous tile descriptors, all sharing the same
-  alphabet. The last tile can be shorter.
+- **8-byte values, 2-byte indices, and an alphabet larger than 2 KiB**
+  (more than 256 entries) always use block ranges. An aligned range can use the
+  block's direct gather instead of staging a 2 KiB prefix in each warp.
+- **2-byte values, 1-byte indices, at most 256 alphabet entries, and at
+  least 2,048 elements** use the block gather. That is enough for a full
+  16-index packet per thread. At or below `T` the run becomes one block
+  range; above `T` it splits like any other long run.
 
-For tiled runs, `tokenizeTileElements()` chooses the tile size using the
-original `T`, even when the whole-run cutoff was lowered. It applies these
-rules in order:
+When a run splits, its tiles share an alphabet and the last tile can be
+shorter. `tokenizeTileElements()` uses `T` in this order:
 
 1. For 2-byte values, 1-byte indices and at most 256 alphabet entries, use
    2,048 elements if `T <= 4096`, or 4,096 if `4096 < T <= 8192`.
@@ -46,7 +49,9 @@ rules in order:
 These decisions use stream shapes, not the contents of the index stream.
 `measureRuns()` counts descriptors and records launch statistics.
 `describeRuns()` emits the measured descriptors into the supplied host
-workspace, with whole runs first and tiles second within each shard.
+workspace, with warp runs first and block ranges second within each shard.
+The descriptor's `tiled` flag marks the block group, including ranges that
+cover an entire run.
 
 ## 2. Per merged batch: which CUDA kernel launches?
 
@@ -56,59 +61,52 @@ have separate registrations, so their shards are not merged together.
 `chooseLaunch()` combines the shard statistics. The shortcuts below use
 **merged-batch counts**, even though tile sizing was done per shard.
 
-Let `S` be the number of whole-run descriptors and `R` the total number of
-descriptors, including tiles. An empty batch launches nothing.
+Let `S` be the number of warp-run descriptors and `R` the total number of
+descriptors, including block ranges. An empty batch launches nothing.
 
 ### One low-latency launch: `decodeTokenizeTilesLatency`
 
 [`useTokenizeLatencyTiles()`](decode_tokenize.cuh) selects this path only if
-`S > 0` and `R <= 2048`. Of the whole runs, call a run **non-tiny** if it has
+`S > 0` and `R <= 2048`. Of the warp runs, call a run **non-tiny** if it has
 more than 128 elements.
 
-- **Whole runs only (`S == R`):** use this path if `S < 512` **and** there
+- **Warp runs only (`S == R`):** use this path if `S < 512` **and** there
   is a non-tiny run.
-- **Whole runs and tiles (`S < R`):** use this path if `S < 512` **or**
+- **Warp runs and block ranges (`S < R`):** use this path if `S < 512` **or**
   there is a non-tiny run.
 
 [`launchRuns()`](decode_tokenize_cuda.cpp) uploads the descriptors once and
 launches `decodeTokenizeTilesLatency` on the caller's stream. A **128-thread
 block** decodes each descriptor, whether it describes a whole run or a tile.
 This does not split the whole runs again or change existing tile sizes. For
-example, **12 whole runs plus 161 tiles** become 173 block work items in one
+example, **12 warp runs plus 161 tiles** become 173 block work items in one
 launch. A separate warp launch would use only three blocks for the 12 runs.
+The limits only decide whether the groups share a launch. They never send
+the wide numeric or ordinary fixed2 block ranges back to the warp group.
 
 ### Separate throughput paths for the nonempty groups
 
 If the low-latency rule does not match, the launcher groups the descriptors
-into whole runs and tiles in caller-owned device scratch. It enqueues the
-whole-run kernel first, then the tiled kernel if there are tiles. Both use
-the same caller stream.
+into warp runs and block ranges in caller-owned device scratch. It enqueues
+the nonempty groups on the same caller stream, warp group first.
 
-On devices with sector stores enabled, the whole-run group uses the first
-matching choice:
+The warp group normally uses
+`decodeTokenizeRuns<SectorStores, TokenizeShortPath::generic>`, with one warp
+per run (four runs per block). With sector stores enabled, **compact fixed2**
+uses eight lanes per run if there are at least 262,144 warp runs and every
+run has exactly 128 elements, 2-byte values, 1-byte indices and at most
+32 alphabet entries. If any of the four runs in a warp has a destination
+that is not 32-byte aligned, that warp uses the ordinary per-run decoder.
+The **sector fixed2** variant keeps one warp per run and uses packets when
+all warp runs have the fixed2 shape with at least 512 elements. A fixed2
+shape is defined by widths and counts, not by the transform name.
 
-1. **Compact fixed2** → `decodeTokenizeRuns<true, TokenizeShortPath::compactFixed2>` if there
-   are at least 262,144 whole runs and every run has exactly 128 elements,
-   2-byte values, 1-byte indices and at most 32 alphabet entries. Eight
-   lanes handle each run, so four runs share a warp. If any of those runs
-   has a destination that is not 32-byte aligned, that warp uses the
-   ordinary per-run decoder.
-2. **Sector fixed2** → `decodeTokenizeRuns<true, TokenizeShortPath::sectorFixed2>` if every
-   whole run has at least 512 elements, 2-byte values, 1-byte indices
-   and at most 256 alphabet entries. One warp handles each run. The
-   aligned packet path requires a 2-byte-aligned alphabet, 16-byte-aligned
-   indices and a 32-byte-aligned destination.
+In the block group, each block handles one range at a time:
 
-Otherwise it uses `decodeTokenizeRuns<SectorStores, TokenizeShortPath::generic>`,
-with one warp per run (four runs per block at a time). A fixed2 shape is
-defined by widths and counts, not by the transform name.
-
-For the tiled group, each block handles one tile at a time:
-
-- **Small fixed2 tiles** → `decodeTokenizeTilesFixed2` when sector stores are
-  enabled and every tiled run has 2-byte values, 1-byte indices, at most 256
-  alphabet entries and a **planned** tile size of at most 4,096 elements.
-- **All other tiles** → `decodeTokenizeTiles<SectorStores>`.
+- **Small fixed2 block ranges** → `decodeTokenizeTilesFixed2` when sector
+  stores are enabled and every block range has 2-byte values, 1-byte indices,
+  at most 256 alphabet entries and a planned size of at most 4,096 elements.
+- **All other block ranges** → `decodeTokenizeTiles<SectorStores>`.
 
 The [CUDA device](../../device/cuda_device.cpp) selects `SectorStores` at
 creation. Sector-store instructions require SM 100 or newer and NVCC 13 or
@@ -118,9 +116,12 @@ well.
 ## 3. Inside the launch: aligned and fallback gathers
 
 The selected [CUDA kernel](decode_tokenize.cu) checks actual addresses on the
-device. Alignment does not decide the host route. For example, a fixed2
-sector launch can fall back inside the kernel if some runs are unaligned.
+device. Alignment does not decide the host route.
 
+- With a 32-byte-aligned destination, both the fixed2 block and sector
+  warp gathers can use 16-index packets. Aligned inputs can use a packed
+  direct gather; offset inputs stage the alphabet and use shifted loads
+  with bounded tails. Other destination alignments use the generic gather.
 - `decodeTokenizeTilesLatency` first tries a direct gather for 2-, 4- or
   8-byte values when the alphabet and destination are naturally aligned.
   With 2-byte indices, the index stream must also be 2-byte aligned.
@@ -131,8 +132,11 @@ sector launch can fall back inside the kernel if some runs are unaligned.
   byte index at a time without staging the alphabet.
 - `decodeRange()` handles the remaining layouts. It can select fixed3
   packing, sector stores, or cached 64-bit gathers within a launch.
-  Eligible throughput tiles with 4- or 8-byte values, 2-byte indices and
-  alphabets of at least 32 KiB also have a direct gather.
+  Wide 64-bit block ranges with naturally aligned destinations gather
+  directly from aligned or offset inputs. The offset path assembles an
+  unaligned alphabet value from containing words only when both words fit
+  in the alphabet. It unrolls independent lookups to hide load latency.
+  The 4-byte direct gather still requires an alphabet of at least 32 KiB.
 - The general fallback caches up to **2 KiB of complete alphabet entries**
   per warp or block and reads entries outside that prefix from global
   memory. The cache size is not a limit on the supported alphabet size.
