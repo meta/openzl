@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -27,7 +28,10 @@
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
+#include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
 #include "openzl/openzl.hpp"
 #include "openzl/zl_version.h"
@@ -69,6 +73,69 @@ TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructInTwoChunks)
 
     ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
     EXPECT_EQ(decoded, bytesOf(values));
+}
+
+void expectTokenizeInTwoChunks(bool fixed)
+{
+    constexpr size_t kFirstChunkElts  = 513;
+    constexpr size_t kSecondChunkElts = 769;
+    std::vector<uint32_t> values(kFirstChunkElts + kSecondChunkElts);
+    // The chunks use disjoint dictionaries of 64 and 257 entries, so
+    // the CPU encoder emits one- and two-byte indices, respectively.
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t symbol = i < kFirstChunkElts
+                ? i % 64
+                : 512 + (i - kFirstChunkElts) % 257;
+        values[i]           = static_cast<uint32_t>(symbol) * 2654435761u;
+    }
+
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID indices   = testkit::storeNum(compressor);
+    const GraphID tokenize  = fixed
+             ? nodes::TokenizeStruct{}(
+                      compressor, testkit::storeStruct(compressor), indices)
+             : nodes::TokenizeNumeric{}(
+                      compressor, testkit::storeNum(compressor), indices);
+    const GraphID graph     = fixed
+                ? nodes::ConvertSerialToStruct{ sizeof(uint32_t) }(
+                      compressor, tokenize)
+                : nodes::ConvertSerialToNumLE32{}(compressor, tokenize);
+    const size_t size       = values.size() * sizeof(uint32_t);
+    const std::string frame = testkit::makeMultiChunkFrame(
+            compressor,
+            {
+                    testkit::ChunkSpec{ kFirstChunkElts * sizeof(uint32_t),
+                                        graph },
+                    testkit::ChunkSpec{ kSecondChunkElts * sizeof(uint32_t),
+                                        graph },
+            },
+            Input::refSerial(values.data(), size));
+
+    // Confirm both chunks contain the codec, so decoding stored bytes
+    // cannot pass the test without exercising the registered decoder.
+    const uint32_t transform = fixed ? ZL_StandardTransformID_tokenize_fixed
+                                     : ZL_StandardTransformID_tokenize_numeric;
+    const auto codecs        = testkit::standardCodecsPerChunk(frame);
+    ASSERT_EQ(codecs.size(), 2u);
+    for (const auto& chunk : codecs) {
+        ASSERT_EQ(std::count(chunk.begin(), chunk.end(), transform), 1);
+    }
+
+    ZL_ErrorCode code         = ZL_ErrorCode_no_error;
+    const std::string decoded = testkit::decompressOnGpu(frame, size, code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, bytesOf(values));
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesNumericTokenizeInTwoChunks)
+{
+    expectTokenizeInTwoChunks(false);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesFixedTokenizeInTwoChunks)
+{
+    expectTokenizeInTwoChunks(true);
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)
