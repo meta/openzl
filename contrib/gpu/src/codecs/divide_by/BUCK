@@ -1,0 +1,184 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+# divide_by run descriptor and element decode, free of CUDA headers so that
+# host code shares them with the device kernels.
+cpp_library(
+    # @autodeps-skip
+    name = "divide_by",
+    headers = relative_headers(["divide_by.hpp"]),
+    header_namespace = "",
+)
+
+# Host-only varint header validation shared by planning and binding.
+cpp_library(
+    # @autodeps-skip
+    name = "divide_by_header",
+    headers = relative_headers(["divide_by_header.hpp"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        ":divide_by",
+    ],
+)
+
+# CPU output sizing for divide_by (transform ID 53).
+cpp_library(
+    # @autodeps-skip
+    name = "plan_divide_by_output",
+    srcs = ["plan_divide_by_output.cpp"],
+    headers = relative_headers(["plan_divide_by_output.hpp"]) | {"plan_divide_by_output.hpp": "plan_divide_by_output.hpp"},
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":divide_by",
+        ":divide_by_header",
+    ],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+# Runtime-neutral run checks and descriptor builders for divide_by.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_divide_by_binding",
+    srcs = ["decode_divide_by_binding.cpp"],
+    headers = relative_headers(["decode_divide_by_binding.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":divide_by_header",
+    ],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":divide_by",
+    ],
+)
+
+# CUDA decode kernel for divide_by (widths 1, 2, 4, and 8 bytes).
+cpp_library(
+    # @autodeps-skip
+    name = "decode_divide_by_kernel",
+    srcs = ["decode_divide_by_kernel.cu"],
+    headers = relative_headers(["decode_divide_by_kernel.cuh"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:failure_word",
+    ],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        "../../common:cuda_launch",
+        ":divide_by",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The decode kernels of divide_by for the CUDA runtime.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_divide_by_cuda",
+    srcs = ["decode_divide_by_cuda.cpp"],
+    headers = relative_headers(["decode_divide_by_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_divide_by_binding",
+        ":decode_divide_by_kernel",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Encoded divide_by streams from real OpenZL frames, for decoder tests.
+cpp_library(
+    # @autodeps-skip
+    name = "divide_by_test_frames",
+    srcs = ["tests/divide_by_test_frames.cpp"],
+    headers = relative_headers(["tests/divide_by_test_frames.h"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_divide_by_output_test",
+    srcs = ["tests/PlanDivideByOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":plan_divide_by_output",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_divide_by_binding_test",
+    srcs = ["tests/DecodeDivideByBindingTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_divide_by_binding",
+        ":divide_by_test_frames",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_divide_by_cuda_test",
+    srcs = ["tests/DecodeDivideByCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:launch_runs",
+        "../../../testkit:testkit",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../common:failure_report",
+        "../../common:unread_frame_statuses",
+        "../../decompress:decompress",
+        "../../decompress:decompress_cuda",
+        "../../decompress:decompress_on_gpu",
+        "../../device:cuda_device",
+        "../../execution:decode_executor",
+        "../../planning:decode_planner",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_divide_by_cuda",
+        ":divide_by_test_frames",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
