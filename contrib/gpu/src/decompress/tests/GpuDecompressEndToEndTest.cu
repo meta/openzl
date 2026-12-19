@@ -82,7 +82,7 @@ TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
         SCOPED_TRACE(width);
         const size_t recordBytes = static_cast<size_t>(width);
         const size_t shortBytes  = 17 * recordBytes;
-        const size_t longBytes   = 513 * recordBytes;
+        const size_t longBytes   = 8193 * recordBytes;
         std::string values(shortBytes + longBytes, '\0');
         for (size_t i = 0; i < values.size(); ++i) {
             values[i] = static_cast<char>((37 * i) ^ (i / 128));

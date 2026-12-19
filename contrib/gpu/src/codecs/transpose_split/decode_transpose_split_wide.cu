@@ -160,26 +160,42 @@ __device__ __forceinline__ void decodeSlices(
     }
 }
 
+template <bool Block>
 __global__ void transposeSplitWide8Kernel(TransposeSplitDescriptors descriptors)
 {
     extern __shared__ __align__(kCopyBytes) uint8_t tiles[];
     const unsigned lane   = threadIdx.x % kWarp;
     const unsigned warp   = threadIdx.x / kWarp;
-    const unsigned ranges = blockDim.x / kWarp;
+    const unsigned ranges = Block ? 1 : blockDim.x / kWarp;
     auto* const tile      = tiles + warp * 2 * kSlotBytes;
-    for (size_t i = size_t{ blockIdx.x } * ranges + warp; i < descriptors.count;
+    for (size_t i = size_t{ blockIdx.x } * ranges + (Block ? 0 : warp);
+         i < descriptors.count;
          i += size_t{ gridDim.x } * ranges) {
-        const auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
+        auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
+        size_t planeOffset = 0;
+        if constexpr (Block) {
+            constexpr size_t kWarpElts = kTransposeBlockBytes
+                    / (kTransposeBlockThreads / kWarp) / kWidth;
+            static_assert(kWarpElts % kSliceElts == 0);
+            planeOffset = warp * kWarpElts;
+            if (planeOffset >= run.numElts) {
+                continue;
+            }
+            run.numElts = min(run.numElts - planeOffset, kWarpElts);
+            run.dst_d += planeOffset * kWidth;
+        }
         const unsigned plane  = lane / kLanesPerRow;
         const unsigned packet = lane % kLanesPerRow * kCopyBytes;
         const size_t slices   = run.numElts / kSliceElts;
-        decodeSlices(
-                tile,
-                run.planes_d[plane] + packet,
-                run.planes_d[plane + kWidth / 2] + packet,
-                run.dst_d + lane * kStoreBytes,
-                slices,
-                lane);
+        if (!Block || slices != 0) {
+            decodeSlices(
+                    tile,
+                    run.planes_d[plane] + planeOffset + packet,
+                    run.planes_d[plane + kWidth / 2] + planeOffset + packet,
+                    run.dst_d + lane * kStoreBytes,
+                    slices,
+                    lane);
+        }
 
         // A partial slice is smaller than a full warp of vector stores.
         auto* const dst = reinterpret_cast<uint64_t*>(run.dst_d);
@@ -188,7 +204,8 @@ __global__ void transposeSplitWide8Kernel(TransposeSplitDescriptors descriptors)
             uint64_t word = 0;
 #pragma unroll
             for (unsigned b = 0; b < kWidth; ++b) {
-                word |= uint64_t{ run.planes_d[b][elt] } << (8 * b);
+                word |= uint64_t{ run.planes_d[b][planeOffset + elt] }
+                        << (8 * b);
             }
             dst[elt] = word;
         }
@@ -202,8 +219,10 @@ void launchWideTransposeSplit8(
         TransposeSplitDescriptors descriptors,
         cudaStream_t stream)
 {
+    const bool block = launch.schedule == TransposeSplitSchedule::Block;
     ZL_CUDA_CHECK(launchKernel(
-            transposeSplitWide8Kernel,
+            block ? transposeSplitWide8Kernel<true>
+                  : transposeSplitWide8Kernel<false>,
             launch.blocks,
             launch.threads,
             (launch.threads / kWarp) * 2 * kSlotBytes,

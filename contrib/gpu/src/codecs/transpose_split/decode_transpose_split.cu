@@ -21,50 +21,45 @@ namespace {
 
 constexpr unsigned kWarp = 32;
 
-template <typename Index>
-__device__ void
-decodeBytes(const TransposeSplitRange& run, Index bytes, Index width)
+template <bool Packed2>
+__device__ void decode(
+        const TransposeSplitDescriptor& descriptor,
+        unsigned lane,
+        unsigned lanes)
 {
-    // Neighboring lanes write neighboring bytes regardless of width.
-    for (Index byte = threadIdx.x; byte < bytes;) {
-        const Index elt   = byte / width;
-        const Index plane = byte - elt * width;
-        run.dst_d[byte]   = run.planes_d[plane][elt];
-        if (bytes - byte <= kTransposeBlockThreads) {
-            break;
-        }
-        byte += kTransposeBlockThreads;
-    }
-}
-
-__global__ void transposeSplitKernel(TransposeSplitDescriptors descriptors)
-{
-    for (size_t i = blockIdx.x; i < descriptors.count; i += gridDim.x) {
-        const auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
-        const size_t bytes = run.numElts * run.eltWidth;
-        if (bytes <= UINT32_MAX) {
-            decodeBytes(
-                    run,
-                    static_cast<uint32_t>(bytes),
-                    static_cast<uint32_t>(run.eltWidth));
-        } else {
-            decodeBytes(run, bytes, run.eltWidth);
-        }
-    }
-}
-
-__global__ void transposeSplitPackedKernel(
-        TransposeSplitDescriptors descriptors)
-{
-    for (size_t i = blockIdx.x; i < descriptors.count; i += gridDim.x) {
-        const auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
+    const auto run = transposeSplitRange(descriptor);
+    if constexpr (Packed2) {
         const auto* const lo = run.planes_d[0];
         const auto* const hi = run.planes_d[1];
         auto* const dst      = reinterpret_cast<uint16_t*>(run.dst_d);
-        for (size_t elt = threadIdx.x; elt < run.numElts;
-             elt += kTransposeBlockThreads) {
+        for (unsigned elt = lane; elt < descriptor.numElts; elt += lanes) {
             dst[elt] = static_cast<uint16_t>(lo[elt] | (hi[elt] << 8));
         }
+    } else {
+        const unsigned width = descriptor.numPlanes;
+        const unsigned bytes = descriptor.numElts * width;
+        // Neighboring lanes write neighboring bytes within a plane group.
+        for (unsigned byte = lane; byte < bytes; byte += lanes) {
+            const unsigned elt   = byte / width;
+            const unsigned plane = byte - elt * width;
+            const size_t out     = descriptor.dstStride == width
+                        ? byte
+                        : size_t{ elt } * descriptor.dstStride + plane;
+            run.dst_d[out]       = run.planes_d[plane][elt];
+        }
+    }
+}
+
+template <bool Block, bool Packed2>
+__global__ void transposeSplitKernel(TransposeSplitDescriptors descriptors)
+{
+    constexpr unsigned lanes  = Block ? kTransposeBlockThreads : kWarp;
+    constexpr unsigned ranges = kTransposeBlockThreads / lanes;
+    for (size_t i = size_t{ blockIdx.x } * ranges + threadIdx.x / lanes;
+         i < descriptors.count;
+         i += size_t{ gridDim.x } * ranges) {
+        decode<Packed2>(
+                transposeSplitAt(descriptors, i), threadIdx.x % lanes, lanes);
     }
 }
 
@@ -88,9 +83,11 @@ __global__ void uploadDescriptorWords(
 TransposeSplitLaunch planTransposeSplitLaunch(
         uint32_t count,
         uint8_t flags,
+        TransposeSplitSchedule schedule,
         bool staged,
         bool wideStores)
 {
+    const bool block      = schedule == TransposeSplitSchedule::Block;
     const bool bulkOnly   = (flags & kTransposeNeedsBounded) == 0;
     const bool width8Only = (flags & kTransposeNotWidth8) == 0;
     const bool aligned    = (flags & kTransposeSkewedPlanes) == 0;
@@ -100,20 +97,21 @@ TransposeSplitLaunch planTransposeSplitLaunch(
         path = flags & kTransposeNotPacked2 ? TransposeSplitPath::Bytes
                                             : TransposeSplitPath::Packed2;
     } else if (
-            aligned && width8Only && bulkOnly && wideStores
+            aligned && width8Only && (block || bulkOnly) && wideStores
             && (flags & kTransposeSkewedOutput32) == 0) {
         path    = TransposeSplitPath::Wide8;
-        threads = 64;
+        threads = block ? kTransposeBlockThreads : 64;
     } else {
-        path    = aligned ? TransposeSplitPath::Staged
-                          : TransposeSplitPath::Shifted;
-        threads = aligned && width8Only ? kTransposeBlockThreads : 64;
+        path = aligned ? TransposeSplitPath::Staged
+                       : TransposeSplitPath::Shifted;
+        threads =
+                block || (aligned && width8Only) ? kTransposeBlockThreads : 64;
     }
-    const unsigned ranges = staged ? threads / kWarp : 1;
+    const unsigned ranges = block ? 1 : threads / kWarp;
     const uint32_t blocks = count == 0
             ? 0
             : std::min(1 + (count - 1) / ranges, kTransposeMaxBlocks);
-    return { path, blocks, threads, bulkOnly };
+    return { path, schedule, blocks, threads, bulkOnly };
 }
 
 void launchTransposeSplit(
@@ -124,12 +122,16 @@ void launchTransposeSplit(
     if (launch.blocks == 0) {
         return;
     }
+    const bool block = launch.schedule == TransposeSplitSchedule::Block;
     switch (launch.path) {
         case TransposeSplitPath::Bytes:
         case TransposeSplitPath::Packed2: {
-            const auto kernel = launch.path == TransposeSplitPath::Packed2
-                    ? transposeSplitPackedKernel
-                    : transposeSplitKernel;
+            const bool packed = launch.path == TransposeSplitPath::Packed2;
+            const auto kernel = block
+                    ? (packed ? transposeSplitKernel<true, true>
+                              : transposeSplitKernel<true, false>)
+                    : (packed ? transposeSplitKernel<false, true>
+                              : transposeSplitKernel<false, false>);
             ZL_CUDA_CHECK(launchKernel(
                     kernel,
                     launch.blocks,

@@ -15,9 +15,13 @@
 
 namespace openzl::gpu {
 
-inline constexpr uint32_t kTransposeMaxBlocks    = 65535;
-inline constexpr unsigned kTransposeBlockThreads = 128;
-inline constexpr size_t kTransposeStageBytes     = 1024;
+inline constexpr uint32_t kTransposeMaxBlocks       = 65535;
+inline constexpr unsigned kTransposeBlockThreads    = 128;
+inline constexpr size_t kTransposeMaxPlanesPerRange = 8;
+inline constexpr size_t kTransposeStageBytes        = 1024;
+inline constexpr size_t kTransposeBlockBytes        = 8192;
+inline constexpr size_t kTransposeWarpBytes         = 16384;
+inline constexpr size_t kTransposeFallbackWarpBytes = 1024;
 
 inline bool usesTransposeSplitStaging(size_t width)
 {
@@ -32,14 +36,15 @@ enum TransposeSplitFlags : uint8_t {
     kTransposeNeedsBounded   = 1u << 4,
 };
 
-/// One whole run, followed by the device addresses of its byte planes.
-/// Each batch uses the same stride, sized to its widest run.
+/// A descriptor header followed by the device addresses of its byte planes.
+/// Each batch uses the same stride, sized to its largest plane group. A wide
+/// record can use several ranges writing disjoint bytes of the same records.
 struct TransposeSplitDescriptor {
     uint8_t* dst_d;
-    size_t numElts;
-    uint32_t numPlanes;
+    uint32_t dstStride;
+    uint16_t numElts;
+    uint8_t numPlanes;
     uint8_t flags;
-    uint8_t reserved[3]{};
 };
 
 struct TransposeSplitDescriptors {
@@ -67,10 +72,12 @@ transposeSplitRange(const TransposeSplitDescriptor& descriptor)
 }
 #endif
 
+enum class TransposeSplitSchedule { Warp, Block };
 enum class TransposeSplitPath { Bytes, Packed2, Staged, Shifted, Wide8 };
 
 struct TransposeSplitLaunch {
     TransposeSplitPath path;
+    TransposeSplitSchedule schedule;
     uint32_t blocks;
     unsigned threads;
     bool bulkOnly;
@@ -81,6 +88,7 @@ struct TransposeSplitLaunch {
 TransposeSplitLaunch planTransposeSplitLaunch(
         uint32_t count,
         uint8_t flags,
+        TransposeSplitSchedule schedule,
         bool staged,
         bool wideStores);
 
