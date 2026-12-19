@@ -194,16 +194,19 @@ GpuResult decodeOnGpu(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
         bool unaligned,
-        bool checkJumpWrites = false)
+        bool checkMissedWrites = false)
 {
     zstd::setDecodePathForTesting(zstd::DecodePath::warpPerFrame);
-    const GpuResult warp = decodeOnGpuWith(frames, dstSizes, unaligned);
+    const GpuResult warp = decodeOnGpuWith(
+            frames, dstSizes, unaligned, kZstdNoPointerJump, checkMissedWrites);
     zstd::setDecodePathForTesting(zstd::DecodePath::twoWarp);
-    const GpuResult twoWarp = decodeOnGpuWith(frames, dstSizes, unaligned);
+    const GpuResult twoWarp = decodeOnGpuWith(
+            frames, dstSizes, unaligned, kZstdNoPointerJump, checkMissedWrites);
     zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
-    GpuResult pipe       = decodeOnGpuWith(frames, dstSizes, unaligned);
+    GpuResult pipe = decodeOnGpuWith(
+            frames, dstSizes, unaligned, kZstdNoPointerJump, checkMissedWrites);
     const GpuResult jump = decodeOnGpuWith(
-            frames, dstSizes, unaligned, /*jumpMinBytes=*/0, checkJumpWrites);
+            frames, dstSizes, unaligned, /*jumpMinBytes=*/0, checkMissedWrites);
     zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
     for (const auto& [name, other] :
          { std::pair{ "two-warp kernel", &twoWarp },
@@ -424,10 +427,10 @@ std::vector<HostFrame>* ZstdDecodeTest::corpus_ = nullptr;
 
 void expectDecodesExactly(
         const std::vector<HostFrame>& frames,
-        bool checkJumpWrites = false)
+        bool checkMissedWrites = false)
 {
     const GpuResult r =
-            decodeOnGpu(frames, contentSizes(frames), true, checkJumpWrites);
+            decodeOnGpu(frames, contentSizes(frames), true, checkMissedWrites);
     ASSERT_FALSE(ZL_isError(r.report));
     for (size_t i = 0; i < frames.size(); ++i) {
         EXPECT_EQ(r.statuses[i], ZstdFrameStatus::ok)
@@ -543,7 +546,7 @@ TEST(ZstdDecodeMatchTest, AdversarialMatchesDecodeByteExact)
     ASSERT_LE(
             shortFeatures.maxBlocksInFrame,
             zstdFrameScratchBudget(shortStreams.content.size()).blocks);
-    expectDecodesExactly(frames, /*checkJumpWrites=*/true);
+    expectDecodesExactly(frames, /*checkMissedWrites=*/true);
 }
 
 TEST_F(ZstdDecodeTest, StandardFramesWithMagicDecode)
@@ -986,7 +989,7 @@ TEST(ZstdDecodeErrorTest, UnsupportedAndMalformedFramesReportStatus)
     }
 }
 
-/// Appends Huffman codes LSB first, as libzstd's bit container does.
+/// Appends bits LSB first for a zstd reverse bitstream.
 struct BitWriter {
     std::vector<uint8_t> bytes;
     uint64_t acc = 0;
@@ -1012,6 +1015,70 @@ struct BitWriter {
         return bytes;
     }
 };
+
+// Every sequence copies eight new literals and then three bytes from a
+// repeat offset. Values 2 and 3 rotate different entries into the first slot.
+// The RLE tables have zero-bit state updates. Each sequence reads one offset
+// bit.
+HostFrame repeatOffsetFrame(uint32_t count)
+{
+    const uint32_t literalSize = 8 * count;
+    const uint32_t outputSize  = literalSize + 3 * count;
+    const uint32_t litHeader   = (literalSize << 4) | 12;
+    std::vector<uint8_t> block = { (uint8_t)litHeader,
+                                   (uint8_t)(litHeader >> 8),
+                                   (uint8_t)(litHeader >> 16) };
+    for (uint32_t i = 0; i < literalSize; ++i) {
+        block.push_back((uint8_t)i);
+    }
+    block.insert(
+            block.end(),
+            { (uint8_t)(0x80 + (count >> 8)), (uint8_t)count, 0x54, 8, 1, 0 });
+    BitWriter bits;
+    for (uint32_t i = count; i-- > 0;) {
+        bits.add(i % 3 == 0, 1);
+    }
+    const auto stream = bits.finish();
+    block.insert(block.end(), stream.begin(), stream.end());
+    const uint32_t bh  = ((uint32_t)block.size() << 3) | 5;
+    const uint32_t fcs = outputSize - 256;
+    HostFrame f;
+    f.frame = { 0x60,        (uint8_t)fcs,       (uint8_t)(fcs >> 8),
+                (uint8_t)bh, (uint8_t)(bh >> 8), (uint8_t)(bh >> 16) };
+    f.frame.insert(f.frame.end(), block.begin(), block.end());
+    return f;
+}
+
+// A tile boundary must preserve repeat history. The byte comparison fails
+// if the decoder rotates the history incorrectly or loses the final sequence.
+TEST(ZstdDecodeMatchTest, RepeatOffsetsSurviveFullAndPartialTiles)
+{
+    std::vector<HostFrame> frames;
+    // The two-warp path starts with 32 sequences. At 4128 sequences, the
+    // rest of the stream ends on a full 128-sequence tile.
+    for (uint32_t count : { 4095u, 4096u, 4128u, 4097u }) {
+        auto f = repeatOffsetFrame(count);
+        ASSERT_TRUE(
+                test::decompressLibzstd(
+                        f.frame.data(),
+                        f.frame.size(),
+                        true,
+                        11 * count,
+                        f.content));
+        frames.push_back(std::move(f));
+    }
+    expectDecodesExactly(frames, /*checkMissedWrites=*/true);
+
+    // Move the end mark up one bit without changing the section size. A
+    // decoder that accepts an unconsumed bit would report success here.
+    frames.back().frame.back() <<= 1;
+    const auto r = decodeOnGpu(frames, contentSizes(frames), true);
+    ASSERT_FALSE(ZL_isError(r.report));
+    EXPECT_EQ(r.statuses.at(0), ZstdFrameStatus::ok);
+    EXPECT_EQ(r.statuses.at(1), ZstdFrameStatus::ok);
+    EXPECT_EQ(r.statuses.at(2), ZstdFrameStatus::ok);
+    EXPECT_EQ(r.statuses.at(3), ZstdFrameStatus::corruption);
+}
 
 /**
  * Huffman literals with table log 12, which libzstd accepts but never writes.
