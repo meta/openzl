@@ -29,6 +29,8 @@ cpp_library(
         "../../../..:zstronglib",
         "../codecs/constant:plan_constant_output",
         "../codecs/conversion:plan_conversion_output",
+        "../codecs/divide_by:divide_by",
+        "../codecs/divide_by:plan_divide_by_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
         "../codecs/tokenize:plan_tokenize_output",
         "../codecs/zigzag:plan_zigzag_output",

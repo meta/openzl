@@ -8,6 +8,8 @@
 
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
+#include "contrib/gpu/src/codecs/divide_by/divide_by.hpp"
+#include "contrib/gpu/src/codecs/divide_by/plan_divide_by_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
 #include "contrib/gpu/src/codecs/tokenize/plan_tokenize_output.hpp"
 #include "contrib/gpu/src/codecs/zigzag/plan_zigzag_output.hpp"
@@ -51,15 +53,18 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
     };
+    registry[ZL_StandardTransformID_zigzag]    = { kZigzagMinFormatVersion,
+                                                   planZigzagOutputs };
+    registry[ZL_StandardTransformID_divide_by] = { kDivideByMinFormatVersion,
+                                                   planDivideByOutputs };
+    registry[ZL_StandardTransformID_zstd]      = { 3,
+                                                   planZstdOutputs,
+                                                   kZstdInputPrefixMax };
+
     registry[ZL_StandardTransformID_tokenize_fixed]   = { 8,
                                                           planTokenizeOutputs };
     registry[ZL_StandardTransformID_tokenize_numeric] = { 8,
                                                           planTokenizeOutputs };
-    registry[ZL_StandardTransformID_zigzag] = { kZigzagMinFormatVersion,
-                                                planZigzagOutputs };
-    registry[ZL_StandardTransformID_zstd]   = { 3,
-                                                planZstdOutputs,
-                                                kZstdInputPrefixMax };
     return registry;
 }();
 
