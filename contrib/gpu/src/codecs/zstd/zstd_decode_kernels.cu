@@ -2490,14 +2490,16 @@ nextFseState(uint32_t x, uint32_t nbBits, uint32_t log, uint32_t bits)
 /**
  * Decodes the @p nbSeq sequences of the bitstream at [@p seq, @p seq +
  * @p seqSize) on one lane and passes each to @p sink(i, ll, ml, offset).
- * @p rep holds the repeat offsets at the block start, possibly tagged
- * (kRepTag), and receives the final ones; offsets that derive from a tagged
- * offset stay tagged. [@p lo, @p hi) is the readable frame source.
+ * @p rep holds the starting repeat offsets and receives the final offsets.
+ * With kTagged, the starting offsets can be tagged. Derived offsets keep
+ * their tags. Otherwise, @p rep must hold resolved offsets.
+ * [@p lo, @p hi) is the readable frame source.
  *
- * @returns false if the bitstream is not exactly consumed, or if a literal
- * offset reaches kRepTag. The execution checks the sizes and offsets.
+ * @returns false if the bitstream is not exactly consumed or an offset
+ * reaches kRepTag. With kTagged, the limit applies only to explicit offsets.
+ * The execution checks the sizes and offsets.
  */
-template <typename Sink>
+template <bool kTagged = true, typename Sink>
 __device__ __forceinline__ bool decodeLaneSequences(
         const uint8_t* seq,
         uint32_t seqSize,
@@ -2552,14 +2554,14 @@ __device__ __forceinline__ bool decodeLaneSequences(
 
         // Repeat offsets with selects: the lanes of a warp take different
         // paths, which branches would serialize.
-        const bool literal    = offsetValue > 3;
-        const uint32_t idx    = offsetValue - 1 + (ll == 0 ? 1 : 0);
-        const bool tagged0    = (rep0 & kRepTag) != 0;
-        const uint32_t rep0m1 = tagged0 ? rep0 + 1 : rep0 - 1;
-        const uint32_t repV   = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0m1);
+        const bool literal = offsetValue > 3;
+        const uint32_t idx = offsetValue - 1 + (ll == 0 ? 1 : 0);
+        const uint32_t rep0m1 =
+                kTagged && (rep0 & kRepTag) != 0 ? rep0 + 1 : rep0 - 1;
+        const uint32_t repV = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0m1);
         const uint32_t offset =
                 literal ? offsetValue - 3 : (idx == 0 ? rep0 : repV);
-        farOffset         = farOffset || (literal && offset >= kRepTag);
+        farOffset = farOffset || ((!kTagged || literal) && offset >= kRepTag);
         const bool shift2 = literal || idx >= 2;
         const bool shift1 = literal || idx >= 1;
         rep2              = shift2 ? rep1 : rep2;
@@ -3363,20 +3365,51 @@ __global__ void __launch_bounds__(kWarp, 16) executeFramesKernel(
 /// Published sequence count after a decode error.
 constexpr uint32_t kPublishError = 0xFFFFFFFFu;
 
-/// One expanded table per sequence code. Both warp decoders use this layout.
-struct WideSeqTables {
-    uint2 llCells[1 << kMaxLLTableLog];
-    uint2 mlCells[1 << kMaxMLTableLog];
-    uint32_t ofCells[1 << kMaxOFTableLog];
+/// Sequences per warp-local tile in the decoupled parallel FSE decoder.
+constexpr int kParSeqTile = 128;
+static_assert(
+        kParSeqTile >= kWarpSize && (kParSeqTile % kWarpSize) == 0,
+        "kParSeqTile must be a positive multiple of kWarpSize");
+
+/// Maximum bits a single sequence can consume: extra bits (31 + 16 + 16) plus
+/// FSE state bits (9 + 9 + 8).
+constexpr uint32_t kMaxSeqBits = 89u;
+
+/// Streams shorter than this decode serially from the 16-bit narrow tables
+/// without expanding walk tables or running a warp prefix scan.
+constexpr uint32_t kMinParallelSeq = 256;
+
+/// Walk tables, shared length-code tables, and warp-local descriptor buffer
+/// for decoupled parallel FSE sequence decoding.
+///
+/// Walk-table cell layout (uint2 per FSE state):
+/// - llWalk: .x = nextState (0..511),
+///           .y = [0..8] llMask, [17..22] llSym, [27..31] llBits + nl
+/// - mlWalk: .x = nextState (0..511),
+///           .y = [0..8] mlMask, [9..12] nm, [13..18] mlSym, [27..31] mlBits +
+///           nm
+/// - ofWalk: .x = nextState (0..255),
+///           .y = [0..7] ofMask, [8..11] no, [12..16] ofBits, [26..31] ofBits +
+///           no
+///
+/// Compact descriptor (uint2 per sequence):
+/// - .x = bit offset from the 8-byte aligned base at the start of extra bits
+/// - .y = [12..16] ofBits, [17..22] llSym, [23..28] mlSym
+struct ParallelSeqTables {
+    uint2 llWalk[1 << kMaxLLTableLog];
+    uint2 mlWalk[1 << kMaxMLTableLog];
+    uint2 ofWalk[1 << kMaxOFTableLog];
+    SeqCodeTables codes;
+    uint2 desc[kParSeqTile];
 };
-static_assert(sizeof(WideSeqTables) <= seqKernelSmemBytes(kSeqLanes));
+static_assert(sizeof(ParallelSeqTables) <= seqKernelSmemBytes(kSeqLanes));
 
 /// Shared memory of one CTA of the two-warp kernel.
 struct TwoWarpSmem {
     uint8_t window[kWindowBytes];             // executor
     uint16_t hufTable[1 << kHufFastTableLog]; // executor, or HufCanonical
     HufBuildScratch hufScratch;               // executor
-    WideSeqTables tables;
+    ParallelSeqTables tables;
     uint32_t published; // sequence slots of the frame that the decoder wrote
     uint32_t abort;     // set by the executor after an error
 };
@@ -3434,25 +3467,28 @@ __device__ __forceinline__ uint32_t loadRelaxed(uint32_t& x)
     return v;
 }
 
-/// Byte offset of the 16-bit table inside the wide storage of a table: the
-/// top quarter for length codes (8-byte cells), the top half for offsets
-/// (4-byte cells), at the largest table log.
-__host__ __device__ constexpr size_t narrowTableOffset(SeqKind kind)
+/// Byte offset of the 16-bit narrow table inside each uint2 walk table: the
+/// top quarter at the largest table log.
+__host__ __device__ constexpr size_t narrowWalkOffset(SeqKind kind)
 {
-    return kind == SeqKind::offset
-            ? (sizeof(uint32_t) - sizeof(uint16_t)) << kMaxOFTableLog
-            : (sizeof(uint2) - sizeof(uint16_t))
-                    << (kind == SeqKind::literalLength ? kMaxLLTableLog
-                                                       : kMaxMLTableLog);
+    return (sizeof(uint2) - sizeof(uint16_t))
+            << (kind == SeqKind::offset
+                        ? kMaxOFTableLog
+                        : (kind == SeqKind::literalLength ? kMaxLLTableLog
+                                                          : kMaxMLTableLog));
 }
 
-/**
- * Builds the 16-bit table of buildFseTableX for one sequence symbol type on
- * one thread, at narrowTableOffset() in its wide storage @p cells.
- *
- * @returns the table log.
- */
-__device__ int buildNarrowTable(
+__device__ __forceinline__ const uint16_t* narrowWalkPtr(
+        const uint2* cells,
+        SeqKind kind)
+{
+    return reinterpret_cast<const uint16_t*>(
+            reinterpret_cast<const uint8_t*>(cells) + narrowWalkOffset(kind));
+}
+
+/// Builds the 16-bit narrow FSE table for one symbol type on one lane at
+/// narrowWalkOffset() inside @p cells. @returns the table log.
+__device__ int buildNarrowWalkTable(
         void* cells,
         const TableSource& ts,
         SeqKind kind,
@@ -3470,7 +3506,7 @@ __device__ int buildNarrowTable(
     uint16_t symbolNext[kMaxMLSymbol + 1];
     return buildLaneTable(
             reinterpret_cast<uint16_t*>(
-                    static_cast<uint8_t*>(cells) + narrowTableOffset(kind)),
+                    static_cast<uint8_t*>(cells) + narrowWalkOffset(kind)),
             ts,
             kind,
             maxSymbol,
@@ -3481,27 +3517,17 @@ __device__ int buildNarrowTable(
             symbolNext);
 }
 
-/**
- * Expands the 16-bit table that buildNarrowTable left in @p cells into wide
- * cells, with all lanes of the warp, so that a sequence needs one
- * shared-memory load per state:
- * - literal and match lengths (`uint2`): the code's baseline and extra-bit
- *   count in `x` (kLLCode or kMLCode format), the next-state base in bits
- *   0-15 of `y`, and the state-bit count in bits 16-23;
- * - offsets (`uint32_t`): the offset code in bits 0-7, the state-bit count
- *   in bits 8-15, and the next-state base in bits 16-31.
- * The wide cells overlap the 16-bit table, so every lane reads its entries
- * before any lane writes.
- */
+/// Expands the 16-bit narrow table at narrowWalkOffset() into 64-bit walk
+/// cells with all lanes of the warp. Every lane reads its narrow entries
+/// before any lane writes the overlapping walk storage.
 template <int kWarp>
-__device__ void expandWideTable(void* cells, SeqKind kind, int log, int lane)
+__device__ void expandWalkTable(uint2* cells, SeqKind kind, int log, int lane)
 {
     using W                   = WarpOps<kWarp>;
     constexpr int kMaxPerLane = (1 << kMaxLLTableLog) / kWarp;
     static_assert(kMaxMLTableLog == kMaxLLTableLog, "same largest table");
-    const uint16_t* const narrow = reinterpret_cast<const uint16_t*>(
-            static_cast<const uint8_t*>(cells) + narrowTableOffset(kind));
-    const uint32_t size = 1u << log;
+    const uint16_t* const narrow = narrowWalkPtr(cells, kind);
+    const uint32_t size          = 1u << log;
     uint32_t e[kMaxPerLane];
 #pragma unroll
     for (int k = 0; k < kMaxPerLane; ++k) {
@@ -3515,120 +3541,39 @@ __device__ void expandWideTable(void* cells, SeqKind kind, int log, int lane)
     for (int k = 0; k < kMaxPerLane; ++k) {
         const uint32_t u = (uint32_t)(lane + k * kWarp);
         if (u < size) {
-            const uint32_t symbol    = e[k] & 63;
+            const uint32_t symbol    = e[k] & 63u;
             const uint32_t x         = e[k] >> 6;
             const uint32_t nbBits    = (uint32_t)log - (uint32_t)highbit32(x);
             const uint32_t nextState = (x << nbBits) - size;
+            const uint32_t mask      = (1u << nbBits) - 1u;
             if (kind == SeqKind::offset) {
-                static_cast<uint32_t*>(cells)[u] =
-                        symbol | (nbBits << 8) | (nextState << 16);
+                const uint32_t ofTot = symbol + nbBits;
+                cells[u]             = make_uint2(
+                        nextState,
+                        mask | (nbBits << 8) | (symbol << 12) | (ofTot << 26));
+            } else if (kind == SeqKind::literalLength) {
+                const uint32_t llBits = codes[symbol] >> 24;
+                const uint32_t llTot  = llBits + nbBits;
+                cells[u]              = make_uint2(
+                        nextState, mask | (symbol << 17) | (llTot << 27));
             } else {
-                static_cast<uint2*>(cells)[u] =
-                        make_uint2(codes[symbol], nextState | (nbBits << 16));
+                const uint32_t mlBits = codes[symbol] >> 24;
+                const uint32_t mlTot  = mlBits + nbBits;
+                cells[u]              = make_uint2(
+                        nextState,
+                        mask | (nbBits << 9) | (symbol << 13) | (mlTot << 27));
             }
         }
     }
     W::sync();
 }
 
-/**
- * Decodes the @p nbSeq sequences of a block on one lane with wide cells (see
- * expandWideTable), and passes each to @p sink(i, ll, ml, offset). @p rep
- * holds the repeat offsets at the block start and receives the final ones.
- * The pipeline decodes blocks independently and tags references to the
- * initial history. The two-warp path carries resolved offsets across blocks.
- *
- * @returns false if the bitstream is not exactly consumed or an explicit
- * offset reaches kRepTag. Without tags, this limit also applies to repeat
- * offsets. Execution checks sizes and offsets.
- */
-template <bool kTagged, typename Sink>
-__device__ __forceinline__ bool decodeWideSequences(
-        const uint8_t* seq,
-        uint32_t seqSize,
-        const uint8_t* lo,
-        const uint8_t* hi,
-        uint32_t nbSeq,
-        const uint2* llT,
-        const uint32_t* ofT,
-        const uint2* mlT,
-        const int logs[3],
-        uint32_t rep[3],
-        Sink&& sink)
-{
-    SeqBitReader br;
-    if (!br.init(seq, seqSize, lo, hi)) {
-        return false;
-    }
-    const uint32_t llLog = (uint32_t)logs[0];
-    const uint32_t ofLog = (uint32_t)logs[1];
-    const uint32_t mlLog = (uint32_t)logs[2];
-    uint32_t llState;
-    uint32_t ofState;
-    uint32_t mlState;
-    {
-        const uint32_t v = br.read(llLog + ofLog + mlLog);
-        llState          = v >> (ofLog + mlLog);
-        ofState          = (v >> mlLog) & ((1u << ofLog) - 1);
-        mlState          = v & ((1u << mlLog) - 1);
-        br.refill();
-    }
-    uint32_t rep0  = rep[0];
-    uint32_t rep1  = rep[1];
-    uint32_t rep2  = rep[2];
-    bool farOffset = false;
-    for (uint32_t i = 0; i < nbSeq; ++i) {
-        const uint2 llc       = llT[llState];
-        const uint2 mlc       = mlT[mlState];
-        const uint32_t ofc    = ofT[ofState];
-        const uint32_t ofBits = ofc & 0xFF;
-        const uint32_t mlBits = mlc.x >> 24;
-        const uint32_t llBits = llc.x >> 24;
-
-        const uint32_t offsetValue = (1u << ofBits) + br.read(ofBits);
-        const uint32_t ml          = (mlc.x & 0xFFFFFF) + br.read(mlBits);
-        if (ofBits + mlBits + llBits > 31) {
-            br.refill();
-        }
-        const uint32_t ll = (llc.x & 0xFFFFFF) + br.read(llBits);
-
-        const bool literal = offsetValue > 3;
-        const uint32_t idx = offsetValue - 1 + (ll == 0 ? 1 : 0);
-        const uint32_t rep0m1 =
-                kTagged && (rep0 & kRepTag) ? rep0 + 1 : rep0 - 1;
-        const uint32_t repV = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0m1);
-        const uint32_t offset =
-                literal ? offsetValue - 3 : (idx == 0 ? rep0 : repV);
-        farOffset = farOffset || ((!kTagged || literal) && offset >= kRepTag);
-        const bool shift2 = literal || idx >= 2;
-        const bool shift1 = literal || idx >= 1;
-        rep2              = shift2 ? rep1 : rep2;
-        rep1              = shift1 ? rep0 : rep1;
-        rep0              = offset;
-
-        // The last sequence reads no state bits; its next states go unused.
-        const uint32_t nl = llc.y >> 16;
-        const uint32_t nm = mlc.y >> 16;
-        const uint32_t no = (ofc >> 8) & 0xFF;
-        const uint32_t v  = br.read(i + 1 < nbSeq ? nl + nm + no : 0);
-        llState           = (llc.y & 0xFFFF) + (v >> (nm + no));
-        mlState           = (mlc.y & 0xFFFF) + ((v >> no) & ((1u << nm) - 1));
-        ofState           = (ofc >> 16) + (v & ((1u << no) - 1));
-        br.refill();
-        sink(i, ll, ml, offset);
-    }
-    rep[0] = rep0;
-    rep[1] = rep1;
-    rep[2] = rep2;
-    return !farOffset && br.exactlyConsumed();
-}
-
-/// Three lanes build the tables. All lanes expand them before lane 0 reads.
+/// Three lanes build narrow 16-bit tables while all lanes load code tables.
 template <int kWarp>
-__device__ inline void buildWideTables(
+__device__ inline void buildNarrowSeqTables(
         const ZstdFrame& f,
         const BlockDesc& b,
-        WideSeqTables& sm,
+        ParallelSeqTables& sm,
         int logs[3],
         int lane)
 {
@@ -3638,21 +3583,623 @@ __device__ inline void buildWideTables(
         const SeqKind kinds[3] = { SeqKind::literalLength,
                                    SeqKind::offset,
                                    SeqKind::matchLength };
-        void* const cells[3]   = { sm.llCells, sm.ofCells, sm.mlCells };
-        log                    = buildNarrowTable(
+        void* const cells[3]   = { sm.llWalk, sm.ofWalk, sm.mlWalk };
+        log                    = buildNarrowWalkTable(
                 cells[lane],
                 TableSource{ b.mode[lane], b.tableLog[lane], b.desc[lane] },
                 kinds[lane],
                 f.src_d,
                 b.srcOff + b.cSize);
     }
+    for (int i = lane; i <= kMaxLLSymbol; i += kWarp) {
+        sm.codes.ll[i] = kLLCode[i];
+    }
+    for (int i = lane; i <= kMaxMLSymbol; i += kWarp) {
+        sm.codes.ml[i] = kMLCode[i];
+    }
     logs[0] = W::shfl(log, 0);
     logs[1] = W::shfl(log, 1);
     logs[2] = W::shfl(log, 2);
     W::sync();
-    expandWideTable<kWarp>(sm.llCells, SeqKind::literalLength, logs[0], lane);
-    expandWideTable<kWarp>(sm.ofCells, SeqKind::offset, logs[1], lane);
-    expandWideTable<kWarp>(sm.mlCells, SeqKind::matchLength, logs[2], lane);
+}
+
+template <int kWarp>
+__device__ inline void
+expandParallelSeqTables(ParallelSeqTables& sm, const int logs[3], int lane)
+{
+    expandWalkTable<kWarp>(sm.llWalk, SeqKind::literalLength, logs[0], lane);
+    expandWalkTable<kWarp>(sm.ofWalk, SeqKind::offset, logs[1], lane);
+    expandWalkTable<kWarp>(sm.mlWalk, SeqKind::matchLength, logs[2], lane);
+}
+
+/// 128-bit sliding register window plus a 64-bit prefetched word for the FSE
+/// entropy walk. All bit positions are unsigned offsets from the 8-byte
+/// aligned pointer `base` inside `[lo, end)`.
+///
+/// Invariant: `pos < aBit + 128` and `(aBit == 0 || pos >= aBit + 64)`, where
+/// `aBit` is a multiple of 64.
+struct WalkBitWindow {
+    const uint8_t* base;
+    const uint8_t* end;
+    uint32_t w0, w1, w2, w3;
+    uint32_t wn0, wn1;
+    uint32_t aBit;
+    uint32_t startBit;
+    uint32_t pos;
+
+    __device__ __forceinline__ bool init(
+            const uint8_t* seq,
+            uint32_t seqSize,
+            const uint8_t* lo,
+            const uint8_t* hi)
+    {
+        if (seq < lo || seq > hi || seqSize < 1u || seqSize > kBlockSizeMax
+            || (size_t)seqSize > (size_t)(hi - seq)) {
+            return false;
+        }
+        const uint32_t lastByte = loadByte(seq + seqSize - 1u);
+        if (lastByte == 0u) {
+            return false;
+        }
+        const uintptr_t seqAddr  = reinterpret_cast<uintptr_t>(seq);
+        const uintptr_t loAddr   = reinterpret_cast<uintptr_t>(lo);
+        const uintptr_t baseAddr = seqAddr & ~uintptr_t{ 7 };
+        // Check aligned-down address in integer space before forming `base`.
+        if (baseAddr < loAddr) {
+            return false;
+        }
+        base                    = reinterpret_cast<const uint8_t*>(baseAddr);
+        end                     = seq + seqSize;
+        const uint32_t startOff = (uint32_t)(seqAddr - baseAddr);
+        const uint32_t endOff   = startOff + seqSize;
+        startBit                = startOff * 8u;
+        const uint32_t totalBits =
+                (seqSize - 1u) * 8u + (uint32_t)highbit32(lastByte);
+        pos                 = startBit + totalBits;
+        aBit                = (pos >= 64u) ? ((pos - 64u) & ~63u) : 0u;
+        const uint32_t aOff = aBit >> 3;
+        const uint64_t wa   = (aOff + 8u <= endOff)
+                  ? __ldg(reinterpret_cast<const uint64_t*>(base + aOff))
+                  : loadWordClamped(
+                          reinterpret_cast<const uint64_t*>(base + aOff),
+                          lo,
+                          end);
+        const uint64_t wb   = (aOff + 16u <= endOff)
+                  ? __ldg(reinterpret_cast<const uint64_t*>(base + aOff + 8u))
+                  : ((aOff + 8u < endOff)
+                             ? loadWordClamped(
+                                     reinterpret_cast<const uint64_t*>(
+                                             base + aOff + 8u),
+                                     lo,
+                                     end)
+                             : 0ull);
+        w0                  = (uint32_t)wa;
+        w1                  = (uint32_t)(wa >> 32);
+        w2                  = (uint32_t)wb;
+        w3                  = (uint32_t)(wb >> 32);
+        if (aBit >= 64u) {
+            const uint64_t wn =
+                    __ldg(reinterpret_cast<const uint64_t*>(base + aOff - 8u));
+            wn0 = (uint32_t)wn;
+            wn1 = (uint32_t)(wn >> 32);
+        } else {
+            wn0 = 0u;
+            wn1 = 0u;
+        }
+        return true;
+    }
+
+    /// Slides by 64 bits when `pos < aBit + 64`. Caller guarantees `aBit >=
+    /// 128` before the call so `base + (aBit >> 3) - 8` stays inside `[base,
+    /// end)`.
+    __device__ __forceinline__ void slideFast()
+    {
+        const bool s = pos < aBit + 64u;
+        w2           = s ? w0 : w2;
+        w3           = s ? w1 : w3;
+        w0           = s ? wn0 : w0;
+        w1           = s ? wn1 : w1;
+        aBit -= s ? 64u : 0u;
+        if (s) {
+            const uint32_t aOff = aBit >> 3;
+            const uint64_t wn =
+                    __ldg(reinterpret_cast<const uint64_t*>(base + aOff - 8u));
+            wn0 = (uint32_t)wn;
+            wn1 = (uint32_t)(wn >> 32);
+        }
+    }
+
+    __device__ __forceinline__ void slideChecked()
+    {
+        const bool s = (pos < aBit + 64u) && (aBit >= 64u);
+        w2           = s ? w0 : w2;
+        w3           = s ? w1 : w3;
+        w0           = s ? wn0 : w0;
+        w1           = s ? wn1 : w1;
+        aBit -= s ? 64u : 0u;
+        if (s && aBit >= 64u) {
+            const uint32_t aOff = aBit >> 3;
+            const uint64_t wn =
+                    __ldg(reinterpret_cast<const uint64_t*>(base + aOff - 8u));
+            wn0 = (uint32_t)wn;
+            wn1 = (uint32_t)(wn >> 32);
+        }
+    }
+
+    /// Extracts 32 bits starting at @p bitPos inside `[aBit, aBit + 128)`.
+    __device__ __forceinline__ uint32_t peek32At(uint32_t bitPos) const
+    {
+        const uint32_t d  = bitPos - aBit;
+        const bool b5     = (d & 32u) != 0;
+        const bool b6     = (d & 64u) != 0;
+        const uint32_t lo = b6 ? (b5 ? w3 : w2) : (b5 ? w1 : w0);
+        const uint32_t hi = b6 ? (b5 ? 0u : w3) : (b5 ? w2 : w1);
+        return __funnelshift_r(lo, hi, d);
+    }
+};
+
+/// Lane-0 entropy walk for one tile: decodes symbol triples, skips extra
+/// fields, updates FSE states, and saves compact descriptors in @p descOut.
+/// Returns 0 on bitstream underflow or unconsumed trailing bits.
+template <int kWarp>
+__device__ __forceinline__ int walkTile(
+        WalkBitWindow& win,
+        uint32_t& llState,
+        uint32_t& mlState,
+        uint32_t& ofState,
+        const uint2* __restrict__ llW,
+        const uint2* __restrict__ mlW,
+        const uint2* __restrict__ ofW,
+        uint2* __restrict__ descOut,
+        uint32_t tileCount,
+        bool isLastTile)
+{
+    using W                  = WarpOps<kWarp>;
+    int walkOk               = 1;
+    const uint32_t fullSteps = isLastTile ? tileCount - 1u : tileCount;
+    // With 256 bits of margin above `startBit + fullSteps * kMaxSeqBits`,
+    // `oldPos >= 345` and `aBit >= 256` before every step, keeping even a
+    // double-slide prefetch strictly inside `[base, end)`.
+    const bool safeTile =
+            win.pos >= win.startBit + fullSteps * kMaxSeqBits + 256u;
+    if (safeTile) {
+        for (uint32_t k = 0; k < fullSteps; ++k) {
+            const uint2 le        = llW[llState];
+            const uint2 me        = mlW[mlState];
+            const uint2 oe        = ofW[ofState];
+            const uint32_t step   = (le.y >> 27) + (me.y >> 27) + (oe.y >> 26);
+            const uint32_t oldPos = win.pos;
+            const uint32_t statePos = oldPos - step;
+            if (statePos < win.aBit) {
+                win.pos = statePos;
+                win.slideFast();
+            }
+            const uint32_t raw = win.peek32At(statePos);
+            const uint32_t no  = (oe.y >> 8) & 15u;
+            const uint32_t nm  = (me.y >> 9) & 15u;
+            ofState            = oe.x + (raw & (oe.y & 255u));
+            mlState            = me.x + ((raw >> no) & (me.y & 511u));
+            llState            = le.x + ((raw >> (no + nm)) & (le.y & 511u));
+            const uint32_t symPack = (oe.y & 0x0001F000u) | (le.y & 0x007E0000u)
+                    | ((me.y & 0x0007E000u) << 10);
+            descOut[k] = make_uint2(oldPos, symPack);
+            win.pos    = statePos;
+            win.slideFast();
+        }
+    } else {
+        for (uint32_t k = 0; k < fullSteps; ++k) {
+            const uint2 le        = llW[llState];
+            const uint2 me        = mlW[mlState];
+            const uint2 oe        = ofW[ofState];
+            const uint32_t step   = (le.y >> 27) + (me.y >> 27) + (oe.y >> 26);
+            const uint32_t oldPos = win.pos;
+            if (oldPos < win.startBit + step) {
+                walkOk = 0;
+                break;
+            }
+            const uint32_t statePos = oldPos - step;
+            if (statePos < win.aBit) {
+                win.pos = statePos;
+                win.slideChecked();
+            }
+            const uint32_t raw = win.peek32At(statePos);
+            const uint32_t no  = (oe.y >> 8) & 15u;
+            const uint32_t nm  = (me.y >> 9) & 15u;
+            ofState            = oe.x + (raw & (oe.y & 255u));
+            mlState            = me.x + ((raw >> no) & (me.y & 511u));
+            llState            = le.x + ((raw >> (no + nm)) & (le.y & 511u));
+            const uint32_t symPack = (oe.y & 0x0001F000u) | (le.y & 0x007E0000u)
+                    | ((me.y & 0x0007E000u) << 10);
+            descOut[k] = make_uint2(oldPos, symPack);
+            win.pos    = statePos;
+            win.slideChecked();
+        }
+    }
+    if (walkOk && isLastTile) {
+        const uint2 le         = llW[llState];
+        const uint2 me         = mlW[mlState];
+        const uint2 oe         = ofW[ofState];
+        const uint32_t symPack = (oe.y & 0x0001F000u) | (le.y & 0x007E0000u)
+                | ((me.y & 0x0007E000u) << 10);
+        descOut[fullSteps] = make_uint2(win.pos, symPack);
+        const uint32_t nl  = (uint32_t)W::popc(le.y & 511u);
+        const uint32_t nm  = (me.y >> 9) & 15u;
+        const uint32_t no  = (oe.y >> 8) & 15u;
+        const uint32_t extra =
+                ((le.y >> 27) - nl) + ((me.y >> 27) - nm) + ((oe.y >> 26) - no);
+        if (win.pos != win.startBit + extra) {
+            walkOk = 0;
+        } else {
+            win.pos = win.startBit;
+        }
+    }
+    return walkOk;
+}
+
+/// Element of the associative monoid acting on the 3-tuple of repeat offsets
+/// `(r0, r1, r2)`. Each entry is either an explicit offset (< kRepTag) or a
+/// tagged reference `repTag(j) | delta` denoting `input.r[j] - delta`.
+struct RepTransform {
+    uint32_t e0;
+    uint32_t e1;
+    uint32_t e2;
+};
+
+__device__ __forceinline__ uint32_t
+applyRepElem(uint32_t b, uint32_t a0, uint32_t a1, uint32_t a2, bool& underflow)
+{
+    if ((b & kRepTag) == 0u) {
+        return b;
+    }
+    const uint32_t j = (b >> 27) & 3u;
+    const uint32_t d = b & ((1u << 27) - 1u);
+    const uint32_t a = j == 0u ? a0 : (j == 1u ? a1 : a2);
+    if ((a & kRepTag) != 0u) {
+        return a + d;
+    }
+    if (a < d) {
+        underflow = true;
+    }
+    return a - d;
+}
+
+__device__ __forceinline__ RepTransform
+composeRep(RepTransform a, RepTransform b, bool& underflow)
+{
+    return RepTransform{
+        applyRepElem(b.e0, a.e0, a.e1, a.e2, underflow),
+        applyRepElem(b.e1, a.e0, a.e1, a.e2, underflow),
+        applyRepElem(b.e2, a.e0, a.e1, a.e2, underflow),
+    };
+}
+
+__device__ __forceinline__ RepTransform
+seqRepTransform(uint32_t offsetValue, uint32_t ll, bool& laneFar)
+{
+    if (offsetValue > 3u) {
+        const uint32_t d = offsetValue - 3u;
+        if (d >= kRepTag) {
+            laneFar = true;
+            return RepTransform{ 0u, repTag(0), repTag(1) };
+        }
+        return RepTransform{ d, repTag(0), repTag(1) };
+    }
+    const uint32_t idx = offsetValue - 1u + (ll == 0u ? 1u : 0u);
+    if (idx == 0u) {
+        return RepTransform{ repTag(0), repTag(1), repTag(2) };
+    }
+    if (idx == 1u) {
+        return RepTransform{ repTag(1), repTag(0), repTag(2) };
+    }
+    if (idx == 2u) {
+        return RepTransform{ repTag(2), repTag(0), repTag(1) };
+    }
+    return RepTransform{ repTag(0) + 1u, repTag(0), repTag(1) };
+}
+
+__device__ __forceinline__ void decodeExtraBits(
+        uint2 d,
+        const SeqCodeTables& codes,
+        const uint64_t* base64,
+        uint32_t fullQwords,
+        const uint8_t* lo,
+        const uint8_t* end,
+        uint32_t& llOut,
+        uint32_t& mlOut,
+        uint32_t& offValOut)
+{
+    const uint32_t pos    = d.x;
+    const uint32_t sp     = d.y;
+    const uint32_t ofBits = (sp >> 12) & 31u;
+    const uint32_t llSym  = (sp >> 17) & 63u;
+    const uint32_t mlSym  = (sp >> 23) & 63u;
+    const uint32_t llCode = codes.ll[llSym];
+    const uint32_t mlCode = codes.ml[mlSym];
+    const uint32_t llBits = llCode >> 24;
+    const uint32_t mlBits = mlCode >> 24;
+    const uint32_t extra  = ofBits + mlBits + llBits;
+    uint64_t extraWord    = 0ull;
+    if (extra != 0u) {
+        const uint32_t llPos = pos - extra;
+        const uint32_t qIdx  = llPos >> 6;
+        const uint32_t sh    = llPos & 63u;
+        const uint64_t q0    = qIdx < fullQwords
+                   ? __ldg(base64 + qIdx)
+                   : loadWordClamped(base64 + qIdx, lo, end);
+        const uint64_t q1    = (sh + extra > 64u)
+                   ? (qIdx + 1u < fullQwords
+                              ? __ldg(base64 + qIdx + 1u)
+                              : loadWordClamped(base64 + qIdx + 1u, lo, end))
+                   : 0ull;
+        extraWord = (sh == 0u) ? q0 : ((q0 >> sh) | (q1 << (64u - sh)));
+    }
+    const uint32_t llExtra = (uint32_t)extraWord & ((1u << llBits) - 1u);
+    const uint32_t mlExtra =
+            (uint32_t)(extraWord >> llBits) & ((1u << mlBits) - 1u);
+    const uint32_t ofExtra =
+            (uint32_t)(extraWord >> (llBits + mlBits)) & ((1u << ofBits) - 1u);
+    llOut     = (llCode & 0xFFFFFFu) + llExtra;
+    mlOut     = (mlCode & 0xFFFFFFu) + mlExtra;
+    offValOut = (1u << ofBits) + ofExtra;
+}
+
+/// Decoupled warp-parallel FSE sequence decoder. All @p kWarp lanes call this
+/// function together. Lane 0 walks @p kTile FSE states into shared descriptors;
+/// all lanes then extract extra bits, resolve repeat offsets with a warp
+/// prefix scan and sum match bytes. Each lane writes consecutive entries,
+/// so the global stores are strided across lanes.
+template <int kWarp, int kTile, bool kTagged, typename OnTile>
+__device__ __forceinline__ bool decodeParallelSequences(
+        const uint8_t* seq,
+        uint32_t seqSize,
+        const uint8_t* lo,
+        const uint8_t* hi,
+        uint32_t nbSeq,
+        ParallelSeqTables& sm,
+        const int logs[3],
+        uint32_t rep[3],
+        uint2* out,
+        uint32_t& matchBytesOut,
+        int lane,
+        OnTile&& onTile)
+{
+    using W                = WarpOps<kWarp>;
+    constexpr int kPerLane = kTile / kWarp;
+    static_assert(kPerLane >= 1 && kPerLane * kWarp == kTile);
+
+    WalkBitWindow win{};
+    uint32_t llState = 0;
+    uint32_t ofState = 0;
+    uint32_t mlState = 0;
+    bool initOk      = true;
+    if (lane == 0) {
+        initOk = win.init(seq, seqSize, lo, hi);
+        if (initOk) {
+            const uint32_t llLog    = (uint32_t)logs[0];
+            const uint32_t ofLog    = (uint32_t)logs[1];
+            const uint32_t mlLog    = (uint32_t)logs[2];
+            const uint32_t initBits = llLog + ofLog + mlLog;
+            if (win.pos < win.startBit + initBits) {
+                initOk = false;
+            } else {
+                const uint32_t nextPos = win.pos - initBits;
+                const uint32_t raw     = win.peek32At(nextPos);
+                mlState                = raw & ((1u << mlLog) - 1u);
+                ofState                = (raw >> mlLog) & ((1u << ofLog) - 1u);
+                llState = (raw >> (mlLog + ofLog)) & ((1u << llLog) - 1u);
+                win.pos = nextPos;
+                win.slideChecked();
+            }
+        }
+    }
+    if (!W::shfl(initOk ? 1 : 0, 0)) {
+        return false;
+    }
+    if (nbSeq == 0u) {
+        matchBytesOut = 0u;
+        return W::shfl(win.pos == win.startBit ? 1 : 0, 0) != 0;
+    }
+
+    const uintptr_t baseAddr =
+            reinterpret_cast<uintptr_t>(seq) & ~uintptr_t{ 7 };
+    const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(baseAddr);
+    const uint64_t* const base64 = reinterpret_cast<const uint64_t*>(basePtr);
+    const uint8_t* const endPtr  = seq + seqSize;
+    const uint32_t fullQwords    = (uint32_t)((endPtr - basePtr) >> 3);
+
+    RepTransform curRep{ rep[0], rep[1], rep[2] };
+    uint32_t matchBytes = 0;
+    bool farOffset      = false;
+    bool repWrapped     = false;
+
+    for (uint32_t base = 0; base < nbSeq;) {
+        // Start with one warp-sized sub-batch on the two-warp path so the
+        // executor warp receives its first sequences without waiting for a
+        // full tile.
+        const uint32_t tileCap =
+                (!kTagged && base == 0u) ? (uint32_t)kWarp : (uint32_t)kTile;
+        const uint32_t tileCount = min(tileCap, nbSeq - base);
+        const bool isLastTile    = (base + tileCount == nbSeq);
+
+        int walkOk = 1;
+        if (lane == 0) {
+            walkOk = walkTile<kWarp>(
+                    win,
+                    llState,
+                    mlState,
+                    ofState,
+                    sm.llWalk,
+                    sm.mlWalk,
+                    sm.ofWalk,
+                    sm.desc,
+                    tileCount,
+                    isLastTile);
+        }
+        walkOk = W::shfl(walkOk, 0);
+        W::sync();
+        if (!walkOk) {
+            return false;
+        }
+
+        uint32_t ll[kPerLane];
+        uint32_t ml[kPerLane];
+        uint32_t offVal[kPerLane];
+        uint32_t off[kPerLane];
+        RepTransform f[kPerLane];
+        uint32_t laneMlSum = 0;
+        bool laneFar       = false;
+        bool underflow     = repWrapped;
+
+        const uint32_t laneBase = (uint32_t)(lane * kPerLane);
+#pragma unroll
+        for (int j = 0; j < kPerLane; ++j) {
+            const uint32_t s = laneBase + (uint32_t)j;
+            if (s < tileCount) {
+                decodeExtraBits(
+                        sm.desc[s],
+                        sm.codes,
+                        base64,
+                        fullQwords,
+                        lo,
+                        endPtr,
+                        ll[j],
+                        ml[j],
+                        offVal[j]);
+                laneMlSum += ml[j];
+                f[j] = seqRepTransform(offVal[j], ll[j], laneFar);
+            } else {
+                ll[j]     = 0u;
+                ml[j]     = 0u;
+                offVal[j] = 1u;
+                f[j]      = RepTransform{ repTag(0), repTag(1), repTag(2) };
+            }
+        }
+
+        RepTransform scan = f[0];
+#pragma unroll
+        for (int j = 1; j < kPerLane; ++j) {
+            scan = composeRep(scan, f[j], underflow);
+        }
+
+#pragma unroll
+        for (unsigned d = 1; d < (unsigned)kWarp; d <<= 1) {
+            const uint32_t a0 = W::shflUp(scan.e0, d);
+            const uint32_t a1 = W::shflUp(scan.e1, d);
+            const uint32_t a2 = W::shflUp(scan.e2, d);
+            if (lane >= (int)d) {
+                scan = composeRep(RepTransform{ a0, a1, a2 }, scan, underflow);
+            }
+        }
+
+        const RepTransform rAfter = composeRep(curRep, scan, underflow);
+        const uint32_t prev0      = W::shflUp(rAfter.e0, 1);
+        const uint32_t prev1      = W::shflUp(rAfter.e1, 1);
+        const uint32_t prev2      = W::shflUp(rAfter.e2, 1);
+        RepTransform rCur =
+                lane == 0 ? curRep : RepTransform{ prev0, prev1, prev2 };
+
+#pragma unroll
+        for (int j = 0; j < kPerLane - 1; ++j) {
+            rCur   = composeRep(rCur, f[j], underflow);
+            off[j] = rCur.e0;
+        }
+        off[kPerLane - 1] = rAfter.e0;
+
+        if (W::any(underflow)) {
+            // Exact serial fallback when a corrupt stream decrements an
+            // explicit offset below zero; stays active for remaining tiles of
+            // this block so wrapped state stays bit-exact with serial decoding.
+            repWrapped = true;
+            W::sync();
+#pragma unroll
+            for (int j = 0; j < kPerLane; ++j) {
+                const uint32_t s = laneBase + (uint32_t)j;
+                if (s < tileCount) {
+                    sm.desc[s] = make_uint2(offVal[j], ll[j]);
+                }
+            }
+            W::sync();
+            uint32_t sr0 = curRep.e0;
+            uint32_t sr1 = curRep.e1;
+            uint32_t sr2 = curRep.e2;
+            int sFar     = 0;
+            if (lane == 0) {
+                for (uint32_t k = 0; k < tileCount; ++k) {
+                    const uint2 p         = sm.desc[k];
+                    const uint32_t ov     = p.x;
+                    const uint32_t lv     = p.y;
+                    const bool literal    = ov > 3u;
+                    const uint32_t idx    = ov - 1u + (lv == 0u ? 1u : 0u);
+                    const uint32_t rep0m1 = kTagged && (sr0 & kRepTag) != 0
+                            ? sr0 + 1u
+                            : sr0 - 1u;
+                    const uint32_t repV =
+                            idx == 1u ? sr1 : (idx == 2u ? sr2 : rep0m1);
+                    const uint32_t oVal =
+                            literal ? ov - 3u : (idx == 0u ? sr0 : repV);
+                    if ((!kTagged || literal) && oVal >= kRepTag) {
+                        sFar = 1;
+                    }
+                    const bool shift2 = literal || idx >= 2u;
+                    const bool shift1 = literal || idx >= 1u;
+                    sr2               = shift2 ? sr1 : sr2;
+                    sr1               = shift1 ? sr0 : sr1;
+                    sr0               = oVal;
+                    sm.desc[k].x      = oVal;
+                }
+            }
+            W::sync();
+#pragma unroll
+            for (int j = 0; j < kPerLane; ++j) {
+                const uint32_t s = laneBase + (uint32_t)j;
+                if (s < tileCount) {
+                    off[j] = sm.desc[s].x;
+                }
+            }
+            curRep.e0 = W::shfl(sr0, 0);
+            curRep.e1 = W::shfl(sr1, 0);
+            curRep.e2 = W::shfl(sr2, 0);
+            if (W::shfl(sFar, 0) != 0) {
+                farOffset = true;
+            }
+        } else {
+            if (W::any(laneFar)) {
+                farOffset = true;
+            }
+            curRep.e0 = W::shfl(rAfter.e0, kWarp - 1);
+            curRep.e1 = W::shfl(rAfter.e1, kWarp - 1);
+            curRep.e2 = W::shfl(rAfter.e2, kWarp - 1);
+        }
+
+#pragma unroll
+        for (int j = 0; j < kPerLane; ++j) {
+            const uint32_t s = laneBase + (uint32_t)j;
+            if (s < tileCount) {
+                out[base + s] = packSequence(ll[j], ml[j], off[j]);
+            }
+        }
+
+        const uint32_t tileMlSum =
+                W::shfl(W::inclusiveSum(laneMlSum, lane), kWarp - 1);
+        matchBytes = min(matchBytes + tileMlSum, 1u << 30);
+
+        if constexpr (!kTagged) {
+            // Order every lane's global sequence stores at CTA scope before
+            // lane 0 publishes the updated sequence count to the executor warp.
+            __threadfence_block();
+        }
+        W::sync();
+        if (lane == 0 && !isLastTile) {
+            onTile(base + tileCount);
+        }
+        base += tileCount;
+    }
+
+    rep[0]        = curRep.e0;
+    rep[1]        = curRep.e1;
+    rep[2]        = curRep.e2;
+    matchBytesOut = matchBytes;
+    return !farOffset;
 }
 
 __device__ inline void decodeWideBlock(
@@ -3671,48 +4218,62 @@ __device__ inline void decodeWideBlock(
     if (!W::shfl(ready, 0)) {
         return;
     }
-    const ZstdFrame f = frames[fi];
-    WideSeqTables& sm = *reinterpret_cast<WideSeqTables*>(smem);
+    const ZstdFrame f     = frames[fi];
+    ParallelSeqTables& sm = *reinterpret_cast<ParallelSeqTables*>(smem);
     int logs[3];
-    buildWideTables<kWarpSize>(f, b, sm, logs, lane);
-    if (lane != 0) {
+    buildNarrowSeqTables<kWarpSize>(f, b, sm, logs, lane);
+    uint2* const out = pl.seqs_d + pl.seqBase_d[fi] + b.seqStart;
+    if (b.nbSeq < kMinParallelSeq) {
+        if (lane != 0) {
+            return;
+        }
+        if (!decodeLaneBlock(
+                    f,
+                    b,
+                    out,
+                    narrowWalkPtr(sm.llWalk, SeqKind::literalLength),
+                    narrowWalkPtr(sm.ofWalk, SeqKind::offset),
+                    narrowWalkPtr(sm.mlWalk, SeqKind::matchLength),
+                    logs,
+                    sm.codes,
+                    pl.scans_d[fi].blockSizeMax)) {
+            writeFinalStatus(
+                    statuses, fi, ZstdFrameStatus::corruption, f, failure);
+        }
         return;
     }
+    expandParallelSeqTables<kWarpSize>(sm, logs, lane);
     uint32_t rep[3]     = { repTag(0), repTag(1), repTag(2) };
     uint32_t matchBytes = 0;
-    uint2* next         = pl.seqs_d + pl.seqBase_d[fi] + b.seqStart;
-    const bool ok       = decodeWideSequences<true>(
+    const bool ok       = decodeParallelSequences<kWarpSize, kParSeqTile, true>(
             f.src_d + b.seqOff,
             b.seqSize,
             f.src_d,
             f.src_d + f.srcSize,
             b.nbSeq,
-            sm.llCells,
-            sm.ofCells,
-            sm.mlCells,
+            sm,
             logs,
             rep,
-            [&](uint32_t, uint32_t ll, uint32_t ml, uint32_t offset) {
-                *next++    = packSequence(ll, ml, offset);
-                matchBytes = min(matchBytes + ml, 1u << 30);
-            });
-    b.outSize     = b.litSize + matchBytes;
-    b.finalRep[0] = rep[0];
-    b.finalRep[1] = rep[1];
-    b.finalRep[2] = rep[2];
-    if (!ok || matchBytes > pl.scans_d[fi].blockSizeMax - b.litSize) {
-        writeFinalStatus(statuses, fi, ZstdFrameStatus::corruption, f, failure);
+            out,
+            matchBytes,
+            lane,
+            [](uint32_t) {});
+    if (lane == 0) {
+        b.outSize     = b.litSize + matchBytes;
+        b.finalRep[0] = rep[0];
+        b.finalRep[1] = rep[1];
+        b.finalRep[2] = rep[2];
+        if (!ok || matchBytes > pl.scans_d[fi].blockSizeMax - b.litSize) {
+            writeFinalStatus(
+                    statuses, fi, ZstdFrameStatus::corruption, f, failure);
+        }
     }
 }
 
 /**
  * Decoder warp: decodes the sequences of the blocks of frame @p fi in order
- * into the frame's sequence region. It carries the repeat offsets from block
- * to block, so every offset is resolved. Lane 0 publishes the frame's
- * written sequence slots through `sm.published` after every sub-batch, and
- * after the last sequence of a block once the block's bitstream checks pass.
- * A decode error publishes kPublishError. The decoder never waits for the
- * executor.
+ * into the frame's sequence region and publishes completed sequences to the
+ * executor warp.
  */
 template <int kWarp>
 __device__ void decodeFrameSequences(
@@ -3732,8 +4293,6 @@ __device__ void decodeFrameSequences(
         if (b.type != kBlockCompressed || b.nbSeq == 0) {
             continue;
         }
-        // Lane 0 reads the flag for the warp, so that all lanes return
-        // together before the full-warp shuffles and syncs below.
         uint32_t aborted = 0;
         if (lane == 0) {
             aborted = loadRelaxed(sm.abort);
@@ -3742,40 +4301,68 @@ __device__ void decodeFrameSequences(
             return;
         }
         int logs[3];
-        buildWideTables<kWarp>(f, b, sm.tables, logs, lane);
-        bool ok = true;
+        buildNarrowSeqTables<kWarp>(f, b, sm.tables, logs, lane);
+        const uint32_t first = b.seqStart;
+        const uint32_t nbSeq = b.nbSeq;
+        if (nbSeq < kMinParallelSeq) {
+            bool ok = true;
+            if (lane == 0) {
+                uint2* next = frameSeq + first;
+                ok          = decodeLaneSequences<false>(
+                        f.src_d + b.seqOff,
+                        b.seqSize,
+                        f.src_d,
+                        f.src_d + f.srcSize,
+                        nbSeq,
+                        narrowWalkPtr(sm.tables.llWalk, SeqKind::literalLength),
+                        narrowWalkPtr(sm.tables.ofWalk, SeqKind::offset),
+                        narrowWalkPtr(sm.tables.mlWalk, SeqKind::matchLength),
+                        logs,
+                        sm.tables.codes,
+                        rep,
+                        [&](uint32_t i,
+                            uint32_t ll,
+                            uint32_t ml,
+                            uint32_t offset) {
+                            *next++ = packSequence(ll, ml, offset);
+                            if (((i + 1) & (kWarp - 1)) == 0 && i + 1 < nbSeq) {
+                                storeRelease(sm.published, first + i + 1);
+                            }
+                        });
+                storeRelease(sm.published, ok ? first + nbSeq : kPublishError);
+            }
+            if (!W::shfl(ok ? 1 : 0, 0)) {
+                return;
+            }
+            rep[0] = W::shfl(rep[0], 0);
+            rep[1] = W::shfl(rep[1], 0);
+            rep[2] = W::shfl(rep[2], 0);
+            W::sync();
+            continue;
+        }
+        expandParallelSeqTables<kWarp>(sm.tables, logs, lane);
+        uint32_t matchBytes = 0;
+        const bool ok = decodeParallelSequences<kWarp, kParSeqTile, false>(
+                f.src_d + b.seqOff,
+                b.seqSize,
+                f.src_d,
+                f.src_d + f.srcSize,
+                nbSeq,
+                sm.tables,
+                logs,
+                rep,
+                frameSeq + first,
+                matchBytes,
+                lane,
+                [&](uint32_t written) {
+                    storeRelease(sm.published, first + written);
+                });
         if (lane == 0) {
-            uint2* next          = frameSeq + b.seqStart;
-            const uint32_t first = b.seqStart;
-            const uint32_t nbSeq = b.nbSeq;
-            ok                   = decodeWideSequences<false>(
-                    f.src_d + b.seqOff,
-                    b.seqSize,
-                    f.src_d,
-                    f.src_d + f.srcSize,
-                    nbSeq,
-                    sm.tables.llCells,
-                    sm.tables.ofCells,
-                    sm.tables.mlCells,
-                    logs,
-                    rep,
-                    // decodeWideSequences passes i = 0, 1, ... in order, so
-                    // next is frameSeq + b.seqStart + i.
-                    [&](uint32_t i, uint32_t ll, uint32_t ml, uint32_t offset) {
-                        *next++ = packSequence(ll, ml, offset);
-                        if (((i + 1) & (kWarp - 1)) == 0 && i + 1 < nbSeq) {
-                            storeRelease(sm.published, first + i + 1);
-                        }
-                    });
             storeRelease(sm.published, ok ? first + nbSeq : kPublishError);
         }
-        if (!W::shfl(ok, 0)) {
+        if (!ok) {
             return;
         }
-        rep[0] = W::shfl(rep[0], 0);
-        rep[1] = W::shfl(rep[1], 0);
-        rep[2] = W::shfl(rep[2], 0);
-        // The next block builds its tables over these.
         W::sync();
     }
 }
