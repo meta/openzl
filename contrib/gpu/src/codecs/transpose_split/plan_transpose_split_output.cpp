@@ -47,7 +47,7 @@ ZL_Report planTransposeSplitOutputs(
             codec.frameFormatVersion,
             kTransposeSplitMinFormatVersion,
             formatVersion_unsupported);
-    ZL_ERR_IF(!codec.codecHeader_h.empty(), corruption);
+    // The core transpose_split decoder does not read the codec header.
     ZL_ERR_IF_NE(outputs.size(), 1, corruption);
     const size_t width = inputs.size();
     ZL_ERR_IF(

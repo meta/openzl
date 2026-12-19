@@ -16,7 +16,7 @@ bool isTransposeSplitRun(const CodecRunInfo& run)
     const size_t width = run.inputs.size();
     if (!isTransposeSplitTransform(run.transform)
         || run.frameFormatVersion < kTransposeSplitMinFormatVersion
-        || !run.codecHeader_h.empty() || run.outputs.size() != 1
+        || run.outputs.size() != 1
         || !validTransposeSplitWidth(run.frameFormatVersion, width)) {
         return false;
     }

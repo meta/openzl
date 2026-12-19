@@ -91,7 +91,7 @@ struct PlannedShard {
  * accepts a run, a kernel @c measure error, or @c allocation on host OOM.
  */
 Result<std::vector<PlannedShard>> planDecodeShards(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const WorkSchedule& schedule,
         const DecodeInfo& info);
 

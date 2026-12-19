@@ -1048,7 +1048,7 @@ ZL_Report decodePlanningRejectionOf(
  * because core checks the buffers at the start of a frame, before any checksum.
  */
 ZL_Report planTask(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const ParsedFrames& frames,
         const ChecksumChecks& checksums,
         poly::span<PreparedGPUChunk> chunks,
@@ -1073,7 +1073,7 @@ ZL_Report planTask(
     }
     size_t failedChunk = views.size();
     Result<PlannedDecode> planned =
-            planDecodeExecution(device, views, chunkChecksums, &failedChunk);
+            planDecodeExecution(kernels, views, chunkChecksums, &failedChunk);
     if (planned.isError()) {
         return decodePlanningRejectionOf(
                 frames, checksums, chunks, failedChunk, planned.report());
@@ -1163,7 +1163,7 @@ void rejectFrames(
 }
 
 /**
- * Plans the decompression of @p frames on @p device, from host memory only.
+ * Plans the decompression of @p frames with @p kernels, from host memory only.
  * The planning tasks run at the same time when @p executor is parallel.
  *
  * If a planning task fails with an error that @c isFrameError accepts, each
@@ -1177,7 +1177,7 @@ void rejectFrames(
  * them.
  */
 Result<DecompressPlan> planDecompress(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const ParsedFrames& frames,
         poly::span<const poly::span<std::byte>> dsts_d,
         DCtxPool& pool,
@@ -1231,7 +1231,7 @@ Result<DecompressPlan> planDecompress(
             executor,
             [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
                 return planTask(
-                        device,
+                        kernels,
                         frames,
                         checksums,
                         taskChunks,
@@ -1283,7 +1283,7 @@ Result<DecompressPlan> planDecompress(
                 executor,
                 [&](size_t t, poly::span<PreparedGPUChunk> taskChunks) {
                     return planTask(
-                            device,
+                            kernels,
                             frames,
                             checksums,
                             taskChunks,
@@ -1693,7 +1693,7 @@ ZL_Report decompressChunks(
     // An upload can still read its host copy after this function returns, so
     // planning must reject a corrupt frame before any upload starts.
     Result<DecompressPlan> plan = planDecompress(
-            stream.device(), frames, dsts_d, pool, executor, checksums);
+            stream.kernelTable(), frames, dsts_d, pool, executor, checksums);
     ZL_ERR_IF_ERR(plan.report());
     ZL_Report launched = ZL_returnValue(0);
     if (plan.value().decodes.empty()) {

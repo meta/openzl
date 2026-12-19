@@ -103,10 +103,4 @@ void launchTransposeSplit(
         TransposeSplitDescriptors descriptors,
         cudaStream_t stream);
 
-/// Capture the upload by value, without retaining the caller's host workspace.
-void uploadCapturedTransposeSplitDescriptors(
-        void* dst_d,
-        poly::span<const std::byte> src_h,
-        cudaStream_t stream);
-
 } // namespace openzl::gpu

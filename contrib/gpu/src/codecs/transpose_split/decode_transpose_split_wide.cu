@@ -29,26 +29,27 @@ constexpr unsigned kSlotBytes     = kSlicesPerSlot * kSliceBytes;
 
 __device__ __forceinline__ void stageSlice(
         uint8_t* rowPacket,
-        const uint8_t* lowPlane,
-        const uint8_t* highPlane)
+        const uint8_t* lowPlane_d,
+        const uint8_t* highPlane_d)
 {
     // Eight lanes copy one contiguous 128-byte row per instruction.
-    __pipeline_memcpy_async(rowPacket, lowPlane, kCopyBytes);
-    __pipeline_memcpy_async(rowPacket + kSliceBytes / 2, highPlane, kCopyBytes);
+    __pipeline_memcpy_async(rowPacket, lowPlane_d, kCopyBytes);
+    __pipeline_memcpy_async(
+            rowPacket + kSliceBytes / 2, highPlane_d, kCopyBytes);
 }
 
 __device__ __forceinline__ void stageSlot(
         uint8_t* rowPacket,
-        const uint8_t* lowPlane,
-        const uint8_t* highPlane,
+        const uint8_t* lowPlane_d,
+        const uint8_t* highPlane_d,
         size_t remainingSlices)
 {
-    stageSlice(rowPacket, lowPlane, highPlane);
+    stageSlice(rowPacket, lowPlane_d, highPlane_d);
     if (remainingSlices >= kSlicesPerSlot) {
         stageSlice(
                 rowPacket + kSliceBytes,
-                lowPlane + kSliceElts,
-                highPlane + kSliceElts);
+                lowPlane_d + kSliceElts,
+                highPlane_d + kSliceElts);
     }
     __pipeline_commit();
 }
@@ -83,7 +84,7 @@ __device__ __forceinline__ uint4 transposeFourRows(uint32_t addr)
             __byte_perm(ab23, cd23, 0x7632));
 }
 
-__device__ __forceinline__ void writeSlice(uint8_t* dst, uint32_t addr)
+__device__ __forceinline__ void writeSlice(uint8_t* dst_d, uint32_t addr)
 {
     const uint4 lo = transposeFourRows<0>(addr);
     const uint4 hi = transposeFourRows<4>(addr);
@@ -98,7 +99,7 @@ __device__ __forceinline__ void writeSlice(uint8_t* dst, uint32_t addr)
             "st.global.v4.b64 [%0], {a, b, c, d};\n\t"
             "}"
             :
-            : "l"(dst),
+            : "l"(dst_d),
               "r"(lo.x),
               "r"(hi.x),
               "r"(lo.y),
@@ -110,17 +111,17 @@ __device__ __forceinline__ void writeSlice(uint8_t* dst, uint32_t addr)
             : "memory");
 #else
     // A build may run PTX compiled for an older architecture on SM100.
-    auto* const out = reinterpret_cast<uint4*>(dst);
-    out[0]          = make_uint4(lo.x, hi.x, lo.y, hi.y);
-    out[1]          = make_uint4(lo.z, hi.z, lo.w, hi.w);
+    auto* const out_d = reinterpret_cast<uint4*>(dst_d);
+    out_d[0]          = make_uint4(lo.x, hi.x, lo.y, hi.y);
+    out_d[1]          = make_uint4(lo.z, hi.z, lo.w, hi.w);
 #endif
 }
 
 __device__ __forceinline__ void decodeSlices(
         uint8_t* tile,
-        const uint8_t* lowPlane,
-        const uint8_t* highPlane,
-        uint8_t* out,
+        const uint8_t* lowPlane_d,
+        const uint8_t* highPlane_d,
+        uint8_t* out_d,
         size_t slices,
         unsigned lane)
 {
@@ -131,15 +132,15 @@ __device__ __forceinline__ void decodeSlices(
             + lane * kLaneElts;
     unsigned readSlot  = 0;
     unsigned writeSlot = 1;
-    stageSlot(packet, lowPlane, highPlane, slices);
+    stageSlot(packet, lowPlane_d, highPlane_d, slices);
     for (size_t slice = 0; slice < slices; slice += kSlicesPerSlot) {
         const size_t remaining = slices - slice;
         if (remaining > kSlicesPerSlot) {
             const size_t nextElt = (slice + kSlicesPerSlot) * kSliceElts;
             stageSlot(
                     packet + writeSlot * kSlotBytes,
-                    lowPlane + nextElt,
-                    highPlane + nextElt,
+                    lowPlane_d + nextElt,
+                    highPlane_d + nextElt,
                     remaining - kSlicesPerSlot);
             __pipeline_wait_prior(1);
         } else {
@@ -147,11 +148,11 @@ __device__ __forceinline__ void decodeSlices(
         }
         // Copies are per lane; all rows must be ready before any lane reads.
         __syncwarp(kFullWarp);
-        auto* const dst        = out + slice * kSliceBytes;
+        auto* const dst_d      = out_d + slice * kSliceBytes;
         const uint32_t address = row + readSlot * kSlotBytes;
-        writeSlice(dst, address);
+        writeSlice(dst_d, address);
         if (remaining >= kSlicesPerSlot) {
-            writeSlice(dst + kSliceBytes, address + kSliceBytes);
+            writeSlice(dst_d + kSliceBytes, address + kSliceBytes);
         }
         // Do not let the next copy overwrite data another lane still needs.
         __syncwarp(kFullWarp);
@@ -198,7 +199,7 @@ __global__ void transposeSplitWide8Kernel(TransposeSplitDescriptors descriptors)
         }
 
         // A partial slice is smaller than a full warp of vector stores.
-        auto* const dst = reinterpret_cast<uint64_t*>(run.dst_d);
+        auto* const dst_d = reinterpret_cast<uint64_t*>(run.dst_d);
         for (size_t elt = slices * kSliceElts + lane; elt < run.numElts;
              elt += kWarp) {
             uint64_t word = 0;
@@ -207,7 +208,7 @@ __global__ void transposeSplitWide8Kernel(TransposeSplitDescriptors descriptors)
                 word |= uint64_t{ run.planes_d[b][planeOffset + elt] }
                         << (8 * b);
             }
-            dst[elt] = word;
+            dst_d[elt] = word;
         }
     }
 }

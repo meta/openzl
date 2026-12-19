@@ -151,15 +151,15 @@ Options parse(int argc, char** argv)
 }
 
 template <typename T>
-DevicePtr<T> upload(const std::vector<T>& bytes)
+DevicePtr<T> upload(const std::vector<T>& bytes_h)
 {
-    auto device = deviceAlloc<T>(bytes.size());
+    auto device_d = deviceAlloc<T>(bytes_h.size());
     ZL_CUDA_CHECK(cudaMemcpy(
-            device.get(),
-            bytes.data(),
-            bytes.size() * sizeof(T),
+            device_d.get(),
+            bytes_h.data(),
+            bytes_h.size() * sizeof(T),
             cudaMemcpyHostToDevice));
-    return device;
+    return device_d;
 }
 
 struct Chunk {
@@ -223,22 +223,23 @@ void run(const Options& options)
         remaining -= bytes;
 
         Chunk chunk{};
-        chunk.dst            = append(expected, bytes, skewOutput);
-        chunk.numElts        = bytes / options.width;
-        auto* const original = expected.data() + chunk.dst;
-        std::generate_n(
-                original, bytes, [&] { return static_cast<uint8_t>(data()); });
+        chunk.dst              = append(expected, bytes, skewOutput);
+        chunk.numElts          = bytes / options.width;
+        auto* const original_h = expected.data() + chunk.dst;
+        std::generate_n(original_h, bytes, [&] {
+            return static_cast<uint8_t>(data());
+        });
         chunk.planes.reserve(options.width);
         for (size_t p = 0; p < options.width; ++p) {
             const size_t offset = independent ? (1 + 3 * p) % 16 : skewInput;
             chunk.planes.push_back(append(input, chunk.numElts, offset));
         }
-        std::vector<uint8_t*> planes(options.width);
+        std::vector<uint8_t*> planes_h(options.width);
         for (size_t p = 0; p < options.width; ++p) {
-            planes[p] = input.data() + chunk.planes[p];
+            planes_h[p] = input.data() + chunk.planes[p];
         }
         ZS_splitTransposeEncode(
-                planes.data(), original, chunk.numElts, options.width);
+                planes_h.data(), original_h, chunk.numElts, options.width);
         chunks.push_back(std::move(chunk));
     }
 

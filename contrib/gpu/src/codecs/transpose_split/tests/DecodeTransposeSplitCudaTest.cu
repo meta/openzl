@@ -8,15 +8,9 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <initializer_list>
-#include <memory>
-#include <string_view>
-#include <type_traits>
 #include <vector>
 
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split.cuh"
@@ -80,19 +74,19 @@ class DeviceRun {
             const size_t offset =
                     planeOffset(alignment_.planes, p, data_.eltWidth);
             planes_.push_back(deviceAlloc<uint8_t>(offset + plane.size()));
-            auto* const dst = planes_.back().get() + offset;
+            auto* const dst_d = planes_.back().get() + offset;
             ZL_CUDA_CHECK(cudaMemcpy(
-                    dst, plane.data(), plane.size(), cudaMemcpyHostToDevice));
-            bindings_.push_back({ dst });
+                    dst_d, plane.data(), plane.size(), cudaMemcpyHostToDevice));
+            bindings_.push_back({ dst_d });
         }
     }
 
-    BoundCodecRun bound() const
+    BoundCodecRun bound(poly::span<const std::byte> codecHeader_h = {}) const
     {
         return {
             { kTransform,
               data_.formatVersion,
-              {},
+              codecHeader_h,
               inputs_,
               { &outputInfo_, 1 } },
             bindings_,
@@ -206,10 +200,10 @@ void prepareBatch(
 
 void prepareBatches(
         poly::span<const BoundCodecRun> bound,
-        std::vector<PreparedBatch>& batches)
+        std::vector<PreparedBatch>& batches,
+        bool wideStores = transposeSplitWideStoresOnCurrentDevice())
 {
-    size_t accepted       = 0;
-    const bool wideStores = transposeSplitWideStoresOnCurrentDevice();
+    size_t accepted = 0;
     for (const auto& kernel : transposeSplitCudaKernels(wideStores)) {
         std::vector<BoundCodecRun> matching;
         for (const auto& run : bound) {
@@ -237,6 +231,9 @@ void expectRoundTrip(poly::span<const Alignment> alignments)
                      15,
                      16,
                      17,
+                     46,
+                     47,
+                     48,
                      63,
                      64,
                      65,
@@ -298,105 +295,45 @@ TEST(DecodeTransposeSplitCudaTest, RoundTripsMisalignedCpuEncodedPlanes)
     expectRoundTrip(alignments);
 }
 
-TEST(DecodeTransposeSplitCudaTest, ReplaysTheCapturedDescriptorUpload)
-{
-    const auto encoded =
-            test::encodeTransposeSplit(2, 129, ZL_MAX_FORMAT_VERSION, 1);
-    const auto other =
-            test::encodeTransposeSplit(2, 257, ZL_MAX_FORMAT_VERSION, 2);
-    ASSERT_EQ(encoded.planes.size(), 2u);
-    ASSERT_EQ(other.planes.size(), 2u);
-    const DeviceRun captured(encoded, { PlaneSkew::LastOnly, 0 });
-    const DeviceRun ordinary(other, { PlaneSkew::Independent, 0 });
-    const auto bound = std::array{ captured.bound() };
-    std::vector<PreparedBatch> batches;
-    ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
-    ASSERT_EQ(batches.size(), 1u);
-    auto& batch = batches.front();
-    const CudaStream stream;
-
-    ZL_CUDA_CHECK(
-            cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeGlobal));
-    const auto decoded = batch.launch(stream.get());
-    cudaGraph_t handle = nullptr;
-    const auto ended   = cudaStreamEndCapture(stream.get(), &handle);
-    std::unique_ptr<
-            std::remove_pointer_t<cudaGraph_t>,
-            decltype(&cudaGraphDestroy)>
-            graph(handle, cudaGraphDestroy);
-    ASSERT_FALSE(ZL_isError(decoded))
-            << ZL_ErrorCode_toString(ZL_errorCode(decoded));
-    ZL_CUDA_CHECK(ended);
-    cudaGraphExec_t execHandle = nullptr;
-    ZL_CUDA_CHECK(cudaGraphInstantiate(&execHandle, graph.get(), 0));
-    const std::unique_ptr<
-            std::remove_pointer_t<cudaGraphExec_t>,
-            decltype(&cudaGraphExecDestroy)>
-            exec(execHandle, cudaGraphExecDestroy);
-    // Captured descriptor bytes belong to the graph.
-    graph.reset();
-    const auto replacement = std::array{ ordinary.bound() };
-    ASSERT_TRUE(batch.kernel->accepts(replacement.front().info));
-    ASSERT_FALSE(ZL_isError(batch.kernel->describe(
-            batch.choices, replacement, batch.descriptors)));
-    for (int replay = 0; replay < 2; ++replay) {
-        ordinary.resetOutput(stream.get());
-        ASSERT_FALSE(ZL_isError(batch.launch(stream.get())));
-        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-        ordinary.expectOriginalBytes();
-
-        ZL_CUDA_CHECK(cudaMemsetAsync(
-                batch.scratch.get(),
-                0,
-                batch.descriptors.size(),
-                stream.get()));
-        captured.resetOutput(stream.get());
-        ZL_CUDA_CHECK(cudaGraphLaunch(exec.get(), stream.get()));
-        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-        captured.expectOriginalBytes();
-    }
-}
-
-struct StreamHold {
-    std::promise<void> release;
-    std::future<void> released = release.get_future();
-    std::atomic<bool> timedOut{ false };
-};
-
-void CUDART_CB waitForRelease(void* opaque)
-{
-    auto& hold = *static_cast<StreamHold*>(opaque);
-    hold.timedOut = hold.released.wait_for(std::chrono::seconds(5))
-            == std::future_status::timeout;
-}
-
-TEST(DecodeTransposeSplitCudaTest, EnqueuesOnABusyStream)
+TEST(DecodeTransposeSplitCudaTest, DecodesOnDefaultAndExplicitStreams)
 {
     const auto encoded =
             test::encodeTransposeSplit(4, 513, ZL_MAX_FORMAT_VERSION, 1);
-    ASSERT_EQ(encoded.planes.size(), 4u);
     const DeviceRun run(encoded, {});
     const auto bound = std::array{ run.bound() };
+    const CudaStream stream;
+    const std::array<cudaStream_t, 3> streams{ nullptr,
+                                               cudaStreamLegacy,
+                                               stream.get() };
+    for (auto native : streams) {
+        SCOPED_TRACE(static_cast<const void*>(native));
+        std::vector<PreparedBatch> batches;
+        ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
+        ASSERT_EQ(batches.size(), 1u);
+        run.resetOutput(native);
+        const auto report = batches.front().launch(native);
+        ASSERT_FALSE(ZL_isError(report))
+                << ZL_ErrorCode_toString(ZL_errorCode(report));
+        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+        run.expectOriginalBytes();
+    }
+}
+
+TEST(DecodeTransposeSplitCudaTest, DecodesWithAnUnusedHeader)
+{
+    const auto encoded =
+            test::encodeTransposeSplit(3, 129, ZL_MAX_FORMAT_VERSION, 1);
+    ASSERT_EQ(encoded.planes.size(), 3u);
+    const DeviceRun run(encoded, { PlaneSkew::Independent, 1 });
+    const std::array header_h{ std::byte{ 1 }, std::byte{ 2 } };
+    const std::array bound{ run.bound(header_h) };
     std::vector<PreparedBatch> batches;
     ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
     ASSERT_EQ(batches.size(), 1u);
-    const auto& batch = batches.front();
     const CudaStream stream;
-    ASSERT_FALSE(ZL_isError(batch.launch(stream.get())));
     run.resetOutput(stream.get());
+    ASSERT_FALSE(ZL_isError(batches.front().launch(stream.get())));
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-
-    StreamHold hold;
-    ZL_CUDA_CHECK(cudaLaunchHostFunc(stream.get(), waitForRelease, &hold));
-    const auto decoded = batch.launch(stream.get());
-    const auto queued  = cudaStreamQuery(stream.get());
-    hold.release.set_value();
-    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-
-    ASSERT_FALSE(ZL_isError(decoded))
-            << ZL_ErrorCode_toString(ZL_errorCode(decoded));
-    EXPECT_EQ(queued, cudaErrorNotReady);
-    EXPECT_FALSE(hold.timedOut);
     run.expectOriginalBytes();
 }
 
@@ -441,104 +378,37 @@ TEST(DecodeTransposeSplitCudaTest, RejectsInvalidScratchAndBinding)
     EXPECT_FALSE(ZL_isError(kernel.launch({}, {}, nullptr, 0, {}, nullptr)));
 }
 
-void expectCapturedLaunches(
+void expectDecodePaths(
         poly::span<const DeviceRun> runs,
-        std::initializer_list<std::string_view> expectedKernels,
-        bool multiUpload = false)
+        std::initializer_list<TransposeSplitPath> paths,
+        bool wideStores = transposeSplitWideStoresOnCurrentDevice())
 {
     std::vector<BoundCodecRun> bound;
     for (const auto& run : runs) {
         bound.push_back(run.bound());
     }
     std::vector<PreparedBatch> batches;
-    ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
+    ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches, wideStores));
+    ASSERT_EQ(batches.size(), paths.size());
+    std::vector<TransposeSplitPath> remaining(paths);
     const CudaStream stream;
-    std::vector<ZL_Report> reports;
-    reports.reserve(batches.size());
-    ZL_CUDA_CHECK(
-            cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeGlobal));
-    for (const auto& batch : batches) {
-        reports.push_back(batch.launch(stream.get()));
+    for (const auto& run : runs) {
+        run.resetOutput(stream.get());
     }
-    cudaGraph_t handle = nullptr;
-    const auto ended   = cudaStreamEndCapture(stream.get(), &handle);
-    std::unique_ptr<
-            std::remove_pointer_t<cudaGraph_t>,
-            decltype(&cudaGraphDestroy)>
-            graph(handle, cudaGraphDestroy);
-    ZL_CUDA_CHECK(ended);
-    for (const auto report : reports) {
+    for (const auto& batch : batches) {
+        const auto path = planDescribedTransposeSplitLaunch(
+                                  batch.choices, batch.descriptors, wideStores)
+                                  .path;
+        const auto found = std::find(remaining.begin(), remaining.end(), path);
+        ASSERT_NE(found, remaining.end());
+        remaining.erase(found);
+        const auto report = batch.launch(stream.get());
         ASSERT_FALSE(ZL_isError(report))
                 << ZL_ErrorCode_toString(ZL_errorCode(report));
     }
-
-    size_t n = 0;
-    ZL_CUDA_CHECK(cudaGraphGetNodes(graph.get(), nullptr, &n));
-    std::vector<cudaGraphNode_t> nodes(n);
-    ZL_CUDA_CHECK(cudaGraphGetNodes(graph.get(), nodes.data(), &n));
-    std::vector<std::string_view> remaining(expectedKernels);
-    size_t uploads = 0;
-    for (const auto node : nodes) {
-        cudaGraphNodeType type;
-        ZL_CUDA_CHECK(cudaGraphNodeGetType(node, &type));
-        if (type == cudaGraphNodeTypeKernel) {
-            cudaKernelNodeParams params{};
-            ZL_CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
-            const char* name = nullptr;
-            ZL_CUDA_CHECK(cudaFuncGetName(&name, params.func));
-            ASSERT_NE(name, nullptr);
-            if (std::string_view(name).find("uploadDescriptorWords")
-                != std::string_view::npos) {
-                ++uploads;
-                continue;
-            }
-            const auto match = std::find_if(
-                    remaining.begin(), remaining.end(), [name](auto expected) {
-                        return std::string_view(name).find(expected)
-                                != std::string_view::npos;
-                    });
-            ASSERT_NE(match, remaining.end()) << "Unexpected launch: " << name;
-            remaining.erase(match);
-        }
-    }
-    EXPECT_TRUE(remaining.empty());
-    if (multiUpload) {
-        EXPECT_GT(uploads, expectedKernels.size());
-    } else {
-        EXPECT_EQ(uploads, expectedKernels.size());
-    }
-
-    cudaGraphExec_t execHandle = nullptr;
-    ZL_CUDA_CHECK(cudaGraphInstantiate(&execHandle, graph.get(), 0));
-    const std::unique_ptr<
-            std::remove_pointer_t<cudaGraphExec_t>,
-            decltype(&cudaGraphExecDestroy)>
-            exec(execHandle, cudaGraphExecDestroy);
-    graph.reset();
-    for (auto& batch : batches) {
-        std::fill(
-                batch.descriptors.begin(),
-                batch.descriptors.end(),
-                std::byte{});
-    }
-    for (int replay = 0; replay < 2; ++replay) {
-        for (const auto& batch : batches) {
-            if (!batch.descriptors.empty()) {
-                ZL_CUDA_CHECK(cudaMemsetAsync(
-                        batch.scratch.get(),
-                        0,
-                        batch.descriptors.size(),
-                        stream.get()));
-            }
-        }
-        for (const auto& run : runs) {
-            run.resetOutput(stream.get());
-        }
-        ZL_CUDA_CHECK(cudaGraphLaunch(exec.get(), stream.get()));
-        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-        for (const auto& run : runs) {
-            run.expectOriginalBytes();
-        }
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    for (const auto& run : runs) {
+        run.expectOriginalBytes();
     }
 }
 
@@ -567,12 +437,12 @@ TEST(DecodeTransposeSplitCudaTest, StagesShortRunsForBothWidths)
             DeviceRun(full, { PlaneSkew::Independent, 0 }),
             DeviceRun(tail, { PlaneSkew::Independent, 3 }),
         };
-        expectCapturedLaunches(aligned, { "transposeSplitStagedKernel" });
-        expectCapturedLaunches(skewed, { "transposeSplitStagedKernel" });
+        expectDecodePaths(aligned, { TransposeSplitPath::Staged });
+        expectDecodePaths(skewed, { TransposeSplitPath::Shifted });
     }
 }
 
-TEST(DecodeTransposeSplitCudaTest, CapturesMixedStagedAndFallbackBatches)
+TEST(DecodeTransposeSplitCudaTest, DecodesMixedStagedAndFallbackBatches)
 {
     const auto width4 =
             test::encodeTransposeSplit(4, 1, ZL_MAX_FORMAT_VERSION, 1);
@@ -588,35 +458,93 @@ TEST(DecodeTransposeSplitCudaTest, CapturesMixedStagedAndFallbackBatches)
         DeviceRun(width4, {}),
         DeviceRun(empty, {}),
     };
-    expectCapturedLaunches(
-            runs, { "transposeSplitStagedKernel", "transposeSplitKernel" });
+    expectDecodePaths(
+            runs, { TransposeSplitPath::Staged, TransposeSplitPath::Bytes });
 }
 
 TEST(DecodeTransposeSplitCudaTest, SelectsTheBulkWidthEightPath)
 {
-    const size_t tile = kTransposeStageBytes / 8;
-    const auto one =
-            test::encodeTransposeSplit(8, tile, ZL_MAX_FORMAT_VERSION, 1);
-    const auto several = test::encodeTransposeSplit(
-            8, 5 * tile + 1, ZL_MAX_FORMAT_VERSION, 2);
-    const std::array runs{ DeviceRun(one, {}), DeviceRun(several, {}) };
-    bool useWidePath = false;
-#if CUDART_VERSION >= 12090
-    int device = 0;
-    cudaDeviceProp properties{};
-    ZL_CUDA_CHECK(cudaGetDevice(&device));
-    ZL_CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-    useWidePath = properties.major == 10 && properties.minor == 0;
-#endif
-    expectCapturedLaunches(
-            runs,
-            { useWidePath ? "transposeSplitWide8Kernel"
-                          : "transposeSplitStagedKernel" });
+    const bool useWidePath = transposeSplitWideStoresOnCurrentDevice();
+    const size_t stage     = kTransposeStageBytes / 8;
+    const std::array counts{
+        stage - 1, stage, stage + 1, kTransposeWarpBytes / 8 + 1
+    };
+    for (size_t count : counts) {
+        SCOPED_TRACE(count);
+        const auto encoded =
+                test::encodeTransposeSplit(8, count, ZL_MAX_FORMAT_VERSION, 1);
+        ASSERT_EQ(encoded.planes.size(), 8u);
+        const std::array aligned{ DeviceRun(encoded, {}) };
+        const std::array unalignedForWide{ DeviceRun(
+                encoded, { PlaneSkew::None, 16 }) };
+        expectDecodePaths(
+                aligned,
+                { useWidePath && count >= stage ? TransposeSplitPath::Wide8
+                                                : TransposeSplitPath::Staged });
+        expectDecodePaths(aligned, { TransposeSplitPath::Staged }, false);
+        expectDecodePaths(unalignedForWide, { TransposeSplitPath::Staged });
+    }
+}
+
+TEST(DecodeTransposeSplitCudaTest, SelectsPackedStoresForHalfwordAlignment)
+{
+    const auto encoded =
+            test::encodeTransposeSplit(2, 129, ZL_MAX_FORMAT_VERSION, 1);
+    ASSERT_EQ(encoded.planes.size(), 2u);
+    const std::array<size_t, 3> offsets{ 0, 1, 2 };
+    for (size_t offset : offsets) {
+        SCOPED_TRACE(offset);
+        const DeviceRun run(encoded, { PlaneSkew::Independent, offset });
+        const std::array bound{ run.bound() };
+        std::vector<PreparedBatch> batches;
+        ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
+        ASSERT_EQ(batches.size(), 1u);
+        const auto& batch = batches.front();
+        EXPECT_EQ(
+                planDescribedTransposeSplitLaunch(
+                        batch.choices, batch.descriptors, false)
+                        .path,
+                offset == 1 ? TransposeSplitPath::Bytes
+                            : TransposeSplitPath::Packed2);
+        const CudaStream stream;
+        run.resetOutput(stream.get());
+        ASSERT_FALSE(ZL_isError(batch.launch(stream.get())));
+        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        run.expectOriginalBytes();
+    }
+}
+
+TEST(DecodeTransposeSplitCudaTest, LaunchesNothingForAnAllEmptyBatch)
+{
+    const auto width2 =
+            test::encodeTransposeSplit(2, 0, ZL_MAX_FORMAT_VERSION, 1);
+    const auto width8 =
+            test::encodeTransposeSplit(8, 0, ZL_MAX_FORMAT_VERSION, 2);
+    ASSERT_EQ(width2.planes.size(), 2u);
+    ASSERT_EQ(width8.planes.size(), 8u);
+    const std::array runs{ DeviceRun(width2, {}), DeviceRun(width8, {}) };
+    const std::array bound{ runs[0].bound(), runs[1].bound() };
+    std::vector<PreparedBatch> batches;
+    ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
+    ASSERT_EQ(batches.size(), 2u);
+    const CudaStream stream;
+    for (const auto& batch : batches) {
+        EXPECT_TRUE(batch.descriptors.empty());
+        EXPECT_EQ(batch.scratch.get(), nullptr);
+        ASSERT_FALSE(ZL_isError(batch.launch(stream.get())));
+    }
+    EXPECT_EQ(cudaStreamQuery(stream.get()), cudaSuccess);
 }
 
 TEST(DecodeTransposeSplitCudaTest, TilesLongRunsWithoutReroutingSmallRuns)
 {
-    for (const size_t width : { 2, 3, 4, 8, 17 }) {
+    const std::array<Alignment, 4> alignments{
+        Alignment{},
+        Alignment{ PlaneSkew::Independent, 0 },
+        Alignment{ PlaneSkew::None, 1 },
+        Alignment{ PlaneSkew::Independent, 3 },
+    };
+    for (const size_t width : { 2, 3, 4, 8, 9, 16, 17 }) {
         SCOPED_TRACE(width);
         const size_t planes = std::min(width, kTransposeMaxPlanesPerRange);
         const size_t groups = 1 + (width - 1) / planes;
@@ -625,9 +553,8 @@ TEST(DecodeTransposeSplitCudaTest, TilesLongRunsWithoutReroutingSmallRuns)
                                                   : kTransposeFallbackWarpBytes)
                 / planes;
         const size_t tile = kTransposeBlockBytes / planes;
-        const std::array lengths{
-            warpLimit - 1, warpLimit, warpLimit + 1, 5 * tile + 1
-        };
+        const std::array lengths{ warpLimit - 1, warpLimit, warpLimit + 1,
+                                  3 * tile - 1,  3 * tile,  3 * tile + 1 };
         std::vector<test::EncodedTransposeSplit> encoded;
         for (size_t i = 0; i < lengths.size(); ++i) {
             encoded.push_back(
@@ -638,14 +565,12 @@ TEST(DecodeTransposeSplitCudaTest, TilesLongRunsWithoutReroutingSmallRuns)
                             static_cast<uint32_t>(i + 1)));
             ASSERT_EQ(encoded.back().planes.size(), width);
         }
-        for (const Alignment alignment : { Alignment{},
-                                           { PlaneSkew::Independent, 0 },
-                                           { PlaneSkew::None, 1 },
-                                           { PlaneSkew::Independent, 3 } }) {
-            const std::array runs{ DeviceRun(encoded[0], alignment),
-                                   DeviceRun(encoded[1], alignment),
-                                   DeviceRun(encoded[2], alignment),
-                                   DeviceRun(encoded[3], alignment) };
+        for (const Alignment alignment : alignments) {
+            std::vector<DeviceRun> runs;
+            runs.reserve(encoded.size());
+            for (const auto& run : encoded) {
+                runs.emplace_back(run, alignment);
+            }
             const CudaStream stream;
             std::vector<BoundCodecRun> bound;
             for (const auto& run : runs) {
@@ -663,7 +588,7 @@ TEST(DecodeTransposeSplitCudaTest, TilesLongRunsWithoutReroutingSmallRuns)
                 const size_t count =
                         batch.descriptors.size() / batch.choices.descriptorSize;
                 if (launch.schedule == TransposeSplitSchedule::Block) {
-                    EXPECT_EQ(count, (warpLimit / tile + 1 + 6) * groups);
+                    EXPECT_EQ(count, (warpLimit / tile + 1 + 10) * groups);
                     EXPECT_EQ(launch.blocks, count);
                 } else {
                     EXPECT_EQ(count, 2 * groups);
@@ -679,57 +604,90 @@ TEST(DecodeTransposeSplitCudaTest, TilesLongRunsWithoutReroutingSmallRuns)
     }
 }
 
-TEST(DecodeTransposeSplitCudaTest, CapturesMultiTileUploadsWithoutHostStorage)
+TEST(DecodeTransposeSplitCudaTest, DecodesLargeDescriptorBatch)
 {
     const auto encoded = test::encodeTransposeSplit(
-            8, (size_t{ 2 } << 20) / 8 + 1, ZL_MAX_FORMAT_VERSION, 1);
+            8, (size_t{ 4 } << 20) / 8 + 1, ZL_MAX_FORMAT_VERSION, 1);
     ASSERT_EQ(encoded.planes.size(), 8u);
     const std::array runs{ DeviceRun(encoded, { PlaneSkew::Independent, 0 }) };
-    expectCapturedLaunches(runs, { "transposeSplitStagedKernel" }, true);
+    expectDecodePaths(runs, { TransposeSplitPath::Shifted });
 }
 
-TEST(DecodeTransposeSplitCudaTest, ReusesWarpStoragePastTheGridCap)
+void expectRunsPastGridCap(
+        size_t width,
+        size_t firstCount,
+        size_t otherCount,
+        size_t numRuns,
+        TransposeSplitSchedule schedule)
 {
-    constexpr size_t kRuns = 2 * kTransposeMaxBlocks + 1;
-    const auto bulk        = test::encodeTransposeSplit(
-            4, kTransposeStageBytes / 4 + 1, ZL_MAX_FORMAT_VERSION, 1);
-    const auto small =
-            test::encodeTransposeSplit(4, 1, ZL_MAX_FORMAT_VERSION, 2);
-    const DeviceRun bulkInputs(bulk, {});
-    const DeviceRun smallInputs(small, {});
-    const size_t bulkSlot =
-            (bulk.original.size() + kGuardBytes - 1) & ~(kGuardBytes - 1);
+    const auto first = test::encodeTransposeSplit(
+            width, firstCount, ZL_MAX_FORMAT_VERSION, 1);
+    const auto other = test::encodeTransposeSplit(
+            width, otherCount, ZL_MAX_FORMAT_VERSION, 2);
+    const DeviceRun firstInputs(first, {});
+    const DeviceRun otherInputs(other, {});
+    const auto slotBytes = [](size_t bytes) {
+        return (bytes + 2 * kGuardBytes - 1) & ~(kGuardBytes - 1);
+    };
+    const size_t firstSlot = slotBytes(first.original.size());
+    const size_t otherSlot = slotBytes(other.original.size());
     std::vector<uint8_t> expected(
-            bulkSlot + (kRuns - 1) * kGuardBytes, kCanary);
-    const auto dst = deviceAlloc<uint8_t>(expected.size());
-    std::vector<BoundOutputStream> outputs(kRuns);
+            firstSlot + (numRuns - 1) * otherSlot, kCanary);
+    const auto dst_d = deviceAlloc<uint8_t>(expected.size());
+    std::vector<BoundOutputStream> outputs(numRuns);
     std::vector<BoundCodecRun> bound;
-    bound.reserve(kRuns);
-    for (size_t i = 0; i < kRuns; ++i) {
-        const size_t offset = i == 0 ? 0 : bulkSlot + (i - 1) * kGuardBytes;
-        const auto& bytes   = i == 0 ? bulk.original : small.original;
+    bound.reserve(numRuns);
+    for (size_t i = 0; i < numRuns; ++i) {
+        const size_t offset = i == 0 ? 0 : firstSlot + (i - 1) * otherSlot;
+        const auto& bytes   = i == 0 ? first.original : other.original;
         std::copy(bytes.begin(), bytes.end(), expected.begin() + offset);
-        outputs[i].data_d = dst.get() + offset;
-        bound.push_back(i == 0 ? bulkInputs.bound() : smallInputs.bound());
+        outputs[i].data_d = dst_d.get() + offset;
+        bound.push_back(i == 0 ? firstInputs.bound() : otherInputs.bound());
         bound.back().outputs = { &outputs[i], 1 };
     }
     std::vector<PreparedBatch> batches;
     ASSERT_NO_FATAL_FAILURE(prepareBatches(bound, batches));
     ASSERT_EQ(batches.size(), 1u);
+    const auto& batch = batches.front();
+    const auto launch = planDescribedTransposeSplitLaunch(
+            batch.choices, batch.descriptors, false);
+    EXPECT_EQ(launch.schedule, schedule);
+    EXPECT_EQ(launch.blocks, kTransposeMaxBlocks);
     const CudaStream stream;
-    ZL_CUDA_CHECK(
-            cudaMemsetAsync(dst.get(), kCanary, expected.size(), stream.get()));
-    const auto decoded = batches.front().launch(stream.get());
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            dst_d.get(), kCanary, expected.size(), stream.get()));
+    const auto decoded = batch.launch(stream.get());
     ASSERT_FALSE(ZL_isError(decoded))
             << ZL_ErrorCode_toString(ZL_errorCode(decoded));
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
     std::vector<uint8_t> actual(expected.size());
     ZL_CUDA_CHECK(cudaMemcpy(
-            actual.data(), dst.get(), actual.size(), cudaMemcpyDeviceToHost));
+            actual.data(), dst_d.get(), actual.size(), cudaMemcpyDeviceToHost));
     const auto mismatch =
             std::mismatch(actual.begin(), actual.end(), expected.begin());
     EXPECT_EQ(mismatch.first, actual.end())
             << "first differing byte: " << mismatch.first - actual.begin();
+}
+
+TEST(DecodeTransposeSplitCudaTest, ReusesWarpStoragePastTheGridCap)
+{
+    expectRunsPastGridCap(
+            4,
+            kTransposeStageBytes / 4 + 1,
+            1,
+            2 * kTransposeMaxBlocks + 1,
+            TransposeSplitSchedule::Warp);
+}
+
+TEST(DecodeTransposeSplitCudaTest, ReusesBlockGridPastTheGridCap)
+{
+    const size_t cutoff = kTransposeFallbackWarpBytes / 2;
+    expectRunsPastGridCap(
+            2,
+            cutoff + 2,
+            cutoff + 1,
+            kTransposeMaxBlocks + 1,
+            TransposeSplitSchedule::Block);
 }
 
 } // namespace

@@ -93,7 +93,7 @@ TEST(PlanTransposeSplitOutputTest, EnforcesVersionSpecificWireWidthLimit)
     }
 }
 
-TEST(PlanTransposeSplitOutputTest, RejectsOtherTransformsVersionsAndHeaders)
+TEST(PlanTransposeSplitOutputTest, RejectsOtherTransformsAndVersions)
 {
     const std::array inputs{ plane(17), plane(17) };
     std::array<CodecDecodeOutputPlan, 1> outputs;
@@ -115,13 +115,22 @@ TEST(PlanTransposeSplitOutputTest, RejectsOtherTransformsVersionsAndHeaders)
             ZL_errorCode(
                     planTransposeSplitOutputs(codec, inputs, outputs, nullptr)),
             ZL_ErrorCode_formatVersion_unsupported);
-    codec = kCodec;
+}
+
+TEST(PlanTransposeSplitOutputTest, IgnoresUnusedCodecHeader)
+{
+    const std::array inputs{ plane(17), plane(17) };
+    std::array<CodecDecodeOutputPlan, 1> outputs;
     const std::array header{ std::byte{ 0 } };
+    auto codec          = kCodec;
     codec.codecHeader_h = header;
-    EXPECT_EQ(
-            ZL_errorCode(
-                    planTransposeSplitOutputs(codec, inputs, outputs, nullptr)),
-            ZL_ErrorCode_corruption);
+    const auto result =
+            planTransposeSplitOutputs(codec, inputs, outputs, nullptr);
+    ASSERT_FALSE(ZL_isError(result));
+    EXPECT_EQ(ZL_validResult(result), 1u);
+    EXPECT_EQ(outputs.front().shape.type, ZL_Type_struct);
+    EXPECT_EQ(outputs.front().shape.numElts, 17u);
+    EXPECT_EQ(outputs.front().shape.eltWidth, 2u);
 }
 
 TEST(PlanTransposeSplitOutputTest, RejectsBadPlaneShapesAndStorage)
@@ -183,7 +192,8 @@ TEST(DecodeTransposeSplitBindingTest, ValidatesBoundShapeAndBufferExtents)
     std::array boundInputs{ BoundInputStream{ inputA.data() + 1 },
                             BoundInputStream{ inputB.data() + 3 } };
     std::array boundOutputs{ BoundOutputStream{ dst.data() + 1 } };
-    BoundCodecRun run{ { kTransform, 11, {}, inputs, outputs },
+    const std::array header{ std::byte{ 1 } };
+    BoundCodecRun run{ { kTransform, 11, header, inputs, outputs },
                        boundInputs,
                        boundOutputs };
     ASSERT_TRUE(isTransposeSplitRun(run.info));
@@ -216,20 +226,14 @@ TEST(DecodeTransposeSplitBindingTest, ValidatesBoundShapeAndBufferExtents)
     run.info.frameFormatVersion = 10;
     expectBadMetadata();
     run.info.frameFormatVersion = 11;
-    const std::array header{ std::byte{ 1 } };
-    run.info.codecHeader_h = header;
-    expectBadMetadata();
-    run.info.codecHeader_h = {};
-
-    // Addresses are checked only once the metadata has been accepted.
     ASSERT_TRUE(isTransposeSplitRun(run.info));
     run.inputs = { boundInputs.data(), 1 };
     EXPECT_FALSE(asTransposeSplitRange(run).has_value());
     run.inputs            = boundInputs;
-    const auto address    = boundInputs[1].data_d;
+    const auto address_d  = boundInputs[1].data_d;
     boundInputs[1].data_d = nullptr;
     EXPECT_FALSE(asTransposeSplitRange(run).has_value());
-    boundInputs[1].data_d  = address;
+    boundInputs[1].data_d  = address_d;
     boundOutputs[0].data_d = nullptr;
     EXPECT_FALSE(asTransposeSplitRange(run).has_value());
 }

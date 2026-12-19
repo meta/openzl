@@ -30,18 +30,20 @@ __device__ __forceinline__ uint32_t sharedAddress(const void* ptr)
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
-__device__ __forceinline__ void queueCopy(Packet* dst, const uint8_t* src)
+__device__ __forceinline__ void queueCopy(
+        Packet* sharedDst,
+        const uint8_t* src_d)
 {
-    __pipeline_memcpy_async(dst, src, sizeof(Packet));
+    __pipeline_memcpy_async(sharedDst, src_d, sizeof(Packet));
 }
 
 template <unsigned Width>
 __device__ __forceinline__ void
-stageTile(Packet* tile, const uint8_t* src, unsigned lane)
+stageTile(Packet* tile, const uint8_t* src_d, unsigned lane)
 {
     // Every lane copies a 16-byte packet from its plane in both slices.
-    queueCopy(tile + lane, src);
-    queueCopy(tile + lane + kWarpSize, src + kSliceBytes / Width);
+    queueCopy(tile + lane, src_d);
+    queueCopy(tile + lane + kWarpSize, src_d + kSliceBytes / Width);
     __pipeline_commit();
 }
 
@@ -115,7 +117,7 @@ __device__ __noinline__ void decodeBoundedStaged(
     constexpr unsigned kLanesPerPlane = kWarpSize / Width;
     constexpr unsigned kSliceElts     = kSliceBytes / Width;
     constexpr unsigned kLaneElts      = sizeof(Packet) / Width;
-    const auto* plane = run.planes_d[lane / kLanesPerPlane] + planeOffset;
+    const auto* plane_d = run.planes_d[lane / kLanesPerPlane] + planeOffset;
     const unsigned firstByte = (lane % kLanesPerPlane) * sizeof(Packet);
     const unsigned firstElt  = lane * kLaneElts;
     const bool alignedDst =
@@ -125,12 +127,12 @@ __device__ __noinline__ void decodeBoundedStaged(
         const unsigned elts = static_cast<unsigned>(
                 min(run.numElts - first, size_t{ kSliceElts }));
         if (firstByte < elts) {
-            const auto* src = plane + first + firstByte;
+            const auto* src_d = plane_d + first + firstByte;
             const unsigned bytes =
                     min(elts - firstByte, unsigned(sizeof(Packet)));
             if (bytes == sizeof(Packet)
-                && reinterpret_cast<uintptr_t>(src) % alignof(Packet) == 0) {
-                queueCopy(tile + lane, src);
+                && reinterpret_cast<uintptr_t>(src_d) % alignof(Packet) == 0) {
+                queueCopy(tile + lane, src_d);
             } else {
                 // Fill the last shared packet, but only load bytes in the
                 // plane. readSlice may use a full word for its last field.
@@ -138,7 +140,7 @@ __device__ __noinline__ void decodeBoundedStaged(
 #pragma unroll
                 for (unsigned b = 0; b < sizeof(Packet); ++b) {
                     if (b < bytes) {
-                        words[b / 4] |= uint32_t{ src[b] } << (8 * (b % 4));
+                        words[b / 4] |= uint32_t{ src_d[b] } << (8 * (b % 4));
                     }
                 }
                 tile[lane] = make_uint4(words[0], words[1], words[2], words[3]);
@@ -148,16 +150,17 @@ __device__ __noinline__ void decodeBoundedStaged(
         finishStage<0>();
         if (firstElt < elts) {
             const Packet packet  = readSlice<Width>(tile, lane);
-            auto* dst            = run.dst_d + (first + firstElt) * Width;
+            auto* dst_d          = run.dst_d + (first + firstElt) * Width;
             const unsigned bytes = min(elts - firstElt, kLaneElts) * Width;
             if (alignedDst && bytes == sizeof(Packet)) {
-                *reinterpret_cast<Packet*>(dst) = packet;
+                *reinterpret_cast<Packet*>(dst_d) = packet;
             } else {
-                const auto* src = reinterpret_cast<const uint8_t*>(&packet);
+                const auto* packetBytes =
+                        reinterpret_cast<const uint8_t*>(&packet);
 #pragma unroll
                 for (unsigned b = 0; b < sizeof(Packet); ++b) {
                     if (b < bytes) {
-                        dst[b] = src[b];
+                        dst_d[b] = packetBytes[b];
                     }
                 }
             }
@@ -184,22 +187,22 @@ __device__ __forceinline__ void decodeStaged(
             return;
         }
     }
-    const uint8_t* const src = run.planes_d[lane / kLanesPerPlane] + planeOffset
-            + (lane % kLanesPerPlane) * sizeof(Packet);
-    auto* const dst = reinterpret_cast<Packet*>(run.dst_d) + lane;
-    auto* next      = tile + kTilePackets;
-    stageTile<Width>(tile, src, lane);
+    const uint8_t* const src_d = run.planes_d[lane / kLanesPerPlane]
+            + planeOffset + (lane % kLanesPerPlane) * sizeof(Packet);
+    auto* const dst_d = reinterpret_cast<Packet*>(run.dst_d) + lane;
+    auto* next        = tile + kTilePackets;
+    stageTile<Width>(tile, src_d, lane);
     for (size_t elt = 0; elt < end; elt += kTileElts) {
         if (elt + kTileElts < end) {
-            stageTile<Width>(next, src + elt + kTileElts, lane);
+            stageTile<Width>(next, src_d + elt + kTileElts, lane);
             // The next tile can still be in flight while storing this one.
             finishStage<1>();
         } else {
             finishStage<0>();
         }
-        Packet* const out = dst + elt / (sizeof(Packet) / Width);
-        out[0]            = readSlice<Width>(tile, lane);
-        out[kWarpSize]    = readSlice<Width>(tile + kWarpSize, lane);
+        Packet* const out_d = dst_d + elt / (sizeof(Packet) / Width);
+        out_d[0]            = readSlice<Width>(tile, lane);
+        out_d[kWarpSize]    = readSlice<Width>(tile + kWarpSize, lane);
         __syncwarp(kFullWarp);
         auto* const old = tile;
         tile            = next;
@@ -223,7 +226,7 @@ constexpr unsigned kPlanePackets =
         kTransposeStageBytes / Width / sizeof(Packet);
 
 struct WarpPlane {
-    const uint8_t* src;
+    const uint8_t* src_d;
     unsigned plane;
     unsigned packet;
     unsigned skew;
@@ -242,11 +245,14 @@ __device__ __forceinline__ uint32_t collectSkews(const WarpPlane& plane)
 #endif
 }
 
-__device__ __forceinline__ void
-queueCopyIf(Packet* dst, const uint8_t* src, unsigned packet, bool valid)
+__device__ __forceinline__ void queueCopyIf(
+        Packet* sharedDst,
+        const uint8_t* src_d,
+        unsigned packet,
+        bool valid)
 {
     if (valid) {
-        queueCopy(dst, src + packet * sizeof(Packet));
+        queueCopy(sharedDst, src_d + packet * sizeof(Packet));
     }
 }
 
@@ -258,13 +264,13 @@ __device__ __forceinline__ void stageShiftedTile(
         unsigned packets)
 {
     // The row has room for the extra packet when the logical tile is skewed.
-    auto* const row          = slot + plane.plane * (kPlanePackets<Width> + 1);
-    const uint8_t* const src = plane.src + (elt - plane.skew);
-    const unsigned low       = plane.packet;
-    const unsigned high      = low + kWarpSize / Width;
-    queueCopyIf(row + low, src, low, low < packets);
-    queueCopyIf(row + high, src, high, high < packets);
-    queueCopyIf(row + packets, src, packets, low == 0 && plane.skew != 0);
+    auto* const row = slot + plane.plane * (kPlanePackets<Width> + 1);
+    const uint8_t* const src_d = plane.src_d + (elt - plane.skew);
+    const unsigned low         = plane.packet;
+    const unsigned high        = low + kWarpSize / Width;
+    queueCopyIf(row + low, src_d, low, low < packets);
+    queueCopyIf(row + high, src_d, high, high < packets);
+    queueCopyIf(row + packets, src_d, packets, low == 0 && plane.skew != 0);
     __pipeline_commit();
 }
 
@@ -326,11 +332,13 @@ __device__ __forceinline__ void decodeShiftedStaged(
     constexpr unsigned kMask          = sizeof(Packet) - 1;
     constexpr unsigned kLaneBytes     = sizeof(Packet) / Width;
     const unsigned planeIdx           = lane / kLanesPerPlane;
-    const uint8_t* const src          = run.planes_d[planeIdx] + planeOffset;
-    const WarpPlane plane{ src,
-                           planeIdx,
-                           lane % kLanesPerPlane,
-                           unsigned(reinterpret_cast<uintptr_t>(src) & kMask) };
+    const uint8_t* const src_d        = run.planes_d[planeIdx] + planeOffset;
+    const WarpPlane plane{
+        src_d,
+        planeIdx,
+        lane % kLanesPerPlane,
+        unsigned(reinterpret_cast<uintptr_t>(src_d) & kMask)
+    };
     const uint32_t skews = collectSkews(plane);
     // The scalar head and tail keep aligned-down packet reads in bounds,
     // even when the planes have different pointer skews and no padding.
@@ -343,9 +351,9 @@ __device__ __forceinline__ void decodeShiftedStaged(
             return;
         }
     }
-    const size_t end      = begin + ((run.numElts - guard) & ~size_t{ kMask });
-    auto* const vectorDst = reinterpret_cast<Packet*>(run.dst_d);
-    auto* next            = slot + kShiftedTilePackets;
+    const size_t end = begin + ((run.numElts - guard) & ~size_t{ kMask });
+    auto* const vectorDst_d = reinterpret_cast<Packet*>(run.dst_d);
+    auto* next              = slot + kShiftedTilePackets;
     stageShiftedTile<Width>(slot, plane, begin, packetsFor<Width>(end - begin));
     for (size_t elt = begin; elt < end; elt += kTileElts) {
         const size_t remaining = end - elt;
@@ -359,12 +367,13 @@ __device__ __forceinline__ void decodeShiftedStaged(
         } else {
             finishStage<0>();
         }
-        auto* out              = vectorDst + elt / kLaneBytes;
+        auto* out_d            = vectorDst_d + elt / kLaneBytes;
         const uint32_t addr    = sharedAddress(slot);
         const unsigned vectors = packetsFor<Width>(remaining) * Width;
 #pragma unroll 1
         for (unsigned vec = lane; vec < vectors; vec += kWarpSize) {
-            out[vec] = readShiftedVector<Width>(addr + vec * kLaneBytes, skews);
+            out_d[vec] =
+                    readShiftedVector<Width>(addr + vec * kLaneBytes, skews);
         }
         __syncwarp(kFullWarp);
         auto* const old = slot;
@@ -373,21 +382,21 @@ __device__ __forceinline__ void decodeShiftedStaged(
     }
 
     using Word = std::conditional_t<Width == 4, uint32_t, uint64_t>;
-    const uint8_t* planes[Width];
+    const uint8_t* planes_d[Width];
 #pragma unroll
     for (unsigned b = 0; b < Width; ++b) {
-        planes[b] = run.planes_d[b] + planeOffset;
+        planes_d[b] = run.planes_d[b] + planeOffset;
     }
     const size_t body = end - begin;
-    auto* const dst   = reinterpret_cast<Word*>(run.dst_d);
+    auto* const dst_d = reinterpret_cast<Word*>(run.dst_d);
     for (size_t edge = lane; edge < run.numElts - body; edge += kWarpSize) {
         const size_t elt = edge < begin ? edge : edge + body;
         Word word        = 0;
 #pragma unroll
         for (unsigned b = 0; b < Width; ++b) {
-            word |= static_cast<Word>(planes[b][elt]) << (b * 8);
+            word |= static_cast<Word>(planes_d[b][elt]) << (b * 8);
         }
-        dst[elt] = word;
+        dst_d[elt] = word;
     }
 }
 

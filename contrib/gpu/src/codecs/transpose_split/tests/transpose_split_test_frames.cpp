@@ -47,8 +47,8 @@ class CapturePlanes final : public FunctionGraph {
             if (in.contentSize() == 0) {
                 data_.planes.emplace_back();
             } else {
-                const auto* begin = static_cast<const uint8_t*>(in.ptr());
-                data_.planes.emplace_back(begin, begin + in.contentSize());
+                const auto* begin_h = static_cast<const uint8_t*>(in.ptr());
+                data_.planes.emplace_back(begin_h, begin_h + in.contentSize());
             }
             plane.setDestination(graphs::Store{}());
         }
@@ -73,11 +73,11 @@ EncodedTransposeSplit encodeTransposeSplit(
         byte = static_cast<uint8_t>(rng());
     }
     const uint8_t empty = 0;
-    const auto* const src =
+    const auto* const src_h =
             data.original.empty() ? &empty : data.original.data();
     const bool useSerial = formatVersion < ZL_TYPED_INPUT_VERSION_MIN;
-    const auto input = useSerial ? Input::refSerial(src, data.original.size())
-                                 : Input::refStruct(src, eltWidth, numElts);
+    const auto input = useSerial ? Input::refSerial(src_h, data.original.size())
+                                 : Input::refStruct(src_h, eltWidth, numElts);
     Compressor compressor;
     auto graph = compressor.registerFunctionGraph(
             std::make_shared<CapturePlanes>(data));

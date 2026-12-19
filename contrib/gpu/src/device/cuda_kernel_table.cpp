@@ -23,7 +23,9 @@ void setKernels(
 
 } // namespace
 
-DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
+DeviceKernelTable cudaKernelTable(
+        const CudaDeviceOptions& options,
+        bool transposeSplitWideStores)
 {
     DeviceKernelTable kernels{};
     kernels[UtilityKernel::compressedChecksum] =
@@ -36,8 +38,7 @@ DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
             floatDeconstructCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_transpose_split],
-            transposeSplitCudaKernels(
-                    transposeSplitWideStoresOnCurrentDevice()));
+            transposeSplitCudaKernels(transposeSplitWideStores));
     setKernels(table[ZL_StandardTransformID_zigzag], zigzagCudaKernels());
     setKernels(table[ZL_StandardTransformID_divide_by], divideByCudaKernels());
     setKernels(

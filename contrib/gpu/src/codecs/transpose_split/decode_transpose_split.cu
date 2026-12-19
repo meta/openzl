@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_staged.cuh"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_wide.cuh"
@@ -29,11 +28,11 @@ __device__ void decode(
 {
     const auto run = transposeSplitRange(descriptor);
     if constexpr (Packed2) {
-        const auto* const lo = run.planes_d[0];
-        const auto* const hi = run.planes_d[1];
-        auto* const dst      = reinterpret_cast<uint16_t*>(run.dst_d);
+        const auto* const lo_d = run.planes_d[0];
+        const auto* const hi_d = run.planes_d[1];
+        auto* const dst_d      = reinterpret_cast<uint16_t*>(run.dst_d);
         for (unsigned elt = lane; elt < descriptor.numElts; elt += lanes) {
-            dst[elt] = static_cast<uint16_t>(lo[elt] | (hi[elt] << 8));
+            dst_d[elt] = static_cast<uint16_t>(lo_d[elt] | (hi_d[elt] << 8));
         }
     } else {
         const unsigned width = descriptor.numPlanes;
@@ -60,21 +59,6 @@ __global__ void transposeSplitKernel(TransposeSplitDescriptors descriptors)
          i += size_t{ gridDim.x } * ranges) {
         decode<Packed2>(
                 transposeSplitAt(descriptors, i), threadIdx.x % lanes, lanes);
-    }
-}
-
-struct DescriptorUpload {
-    // Fits in the standard 4 KiB CUDA parameter space with the other args.
-    uint64_t words[480];
-};
-
-__global__ void uploadDescriptorWords(
-        uint64_t* dst,
-        const __grid_constant__ DescriptorUpload src,
-        unsigned words)
-{
-    for (unsigned i = threadIdx.x; i < words; i += blockDim.x) {
-        dst[i] = src.words[i];
     }
 }
 
@@ -148,33 +132,6 @@ void launchTransposeSplit(
         case TransposeSplitPath::Wide8:
             detail::launchWideTransposeSplit8(launch, descriptors, stream);
             return;
-    }
-}
-
-void uploadCapturedTransposeSplitDescriptors(
-        void* dst_d,
-        poly::span<const std::byte> src_h,
-        cudaStream_t stream)
-{
-    auto* dst = static_cast<uint64_t*>(dst_d);
-    while (!src_h.empty()) {
-        DescriptorUpload upload{};
-        const size_t bytes = std::min(src_h.size(), sizeof(upload));
-        std::memcpy(&upload, src_h.data(), bytes);
-        const auto words = static_cast<unsigned>(bytes / sizeof(*dst));
-        // CUDA records kernel arguments by value in the graph, unlike the
-        // host address in a memcpy node. Scratch stays caller-owned.
-        ZL_CUDA_CHECK(launchKernel(
-                uploadDescriptorWords,
-                1,
-                kTransposeBlockThreads,
-                0,
-                stream,
-                dst,
-                upload,
-                words));
-        dst += words;
-        src_h = src_h.subspan(bytes);
     }
 }
 

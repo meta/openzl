@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -19,6 +20,7 @@
 
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 
 namespace openzl::gpu {
@@ -50,6 +52,89 @@ int currentDevice()
     int device = 0;
     ZL_CUDA_CHECK(cudaGetDevice(&device));
     return device;
+}
+
+TEST(CudaDeviceTest, CachesCapabilityPerOrdinal)
+{
+    detail::CudaCapabilityCache cache;
+    std::array queries{ 0, 0 };
+    const auto query = [&](int ordinal) -> std::optional<bool> {
+        ++queries.at(static_cast<size_t>(ordinal));
+        return ordinal == 1;
+    };
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        EXPECT_TRUE(cache.supports(1, query));
+        EXPECT_FALSE(cache.supports(0, query));
+    }
+    EXPECT_EQ(queries, (std::array{ 1, 1 }));
+}
+
+TEST(CudaDeviceTest, RetriesAFailedCapabilityQuery)
+{
+    detail::CudaCapabilityCache cache;
+    int queries      = 0;
+    const auto query = [&](int) -> std::optional<bool> {
+        if (++queries == 1) {
+            return std::nullopt;
+        }
+        return true;
+    };
+    EXPECT_FALSE(cache.supports(0, query));
+    EXPECT_TRUE(cache.supports(0, query));
+    EXPECT_TRUE(cache.supports(0, query));
+    EXPECT_EQ(queries, 2);
+}
+
+TEST(CudaDeviceTest, BindsTransposeSplitKernelsToTheStreamDevice)
+{
+    const auto device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    int count = 0;
+    ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
+    ASSERT_GT(count, 0);
+    const auto& baseline  = device->kernelTable();
+    constexpr auto kCodec = ZL_StandardTransformID_transpose_split;
+    std::vector<std::future<void>> workers;
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        workers.push_back(std::async(std::launch::async, [&, ordinal] {
+            SCOPED_TRACE(ordinal);
+            ZL_CUDA_CHECK(cudaSetDevice(ordinal));
+            const CudaStream explicitStream;
+            bool wideStores = false;
+#if CUDART_VERSION >= 12090
+            int runtime = 0;
+            cudaDeviceProp properties{};
+            ZL_CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
+            ZL_CUDA_CHECK(cudaGetDeviceProperties(&properties, ordinal));
+            wideStores = runtime >= 12090 && properties.major == 10
+                    && properties.minor == 0;
+#endif
+            const DeviceKernelTable* first = nullptr;
+            for (auto native :
+                 std::array<cudaStream_t, 4>{ nullptr,
+                                              explicitStream.get(),
+                                              cudaStreamLegacy,
+                                              cudaStreamPerThread }) {
+                std::optional<Stream> stream;
+                ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+                ASSERT_TRUE(stream.has_value());
+                const auto& table = stream->kernelTable();
+                if (first == nullptr) {
+                    first = &table;
+                }
+                EXPECT_EQ(&table, first);
+                EXPECT_EQ(&stream->device(), device.get());
+                EXPECT_EQ(
+                        table.decode[kCodec].front().launch
+                                != baseline.decode[kCodec].front().launch,
+                        wideStores);
+            }
+            EXPECT_EQ(currentDevice(), ordinal);
+        }));
+    }
+    for (auto& worker : workers) {
+        worker.get();
+    }
 }
 
 TEST(CudaDeviceTest, CopiesEveryNonEmptyRegion)

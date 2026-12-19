@@ -169,37 +169,38 @@ ZL_Report describeRuns(
                     static_cast<uint8_t>(std::min(group, width - p)),
                     0,
                 };
-                const auto dst = reinterpret_cast<uintptr_t>(descriptor.dst_d);
-                if (width != 2 || dst % alignof(uint16_t) != 0) {
+                const auto dstAddress =
+                        reinterpret_cast<uintptr_t>(descriptor.dst_d);
+                if (width != 2 || dstAddress % alignof(uint16_t) != 0) {
                     descriptor.flags |= kTransposeNotPacked2;
                 }
                 if (width != 8) {
                     descriptor.flags |= kTransposeNotWidth8;
                 }
-                if (dst % 32 != 0) {
+                if (dstAddress % 32 != 0) {
                     descriptor.flags |= kTransposeSkewedOutput32;
                 }
                 if (elts * width < kTransposeStageBytes
-                    || dst % detail::kTransposeStageAlignment != 0) {
+                    || dstAddress % detail::kTransposeStageAlignment != 0) {
                     descriptor.flags |= kTransposeNeedsBounded;
                 }
-                auto* slot = descriptors_h.data() + sizeof(Descriptor);
+                auto* slot_h = descriptors_h.data() + sizeof(Descriptor);
                 for (size_t i = 0; i < descriptor.numPlanes; ++i) {
-                    const auto* plane =
+                    const auto* plane_d =
                             static_cast<PlanePtr>(run.inputs[p + i].data_d)
                             + first;
-                    if (reinterpret_cast<uintptr_t>(plane)
+                    if (reinterpret_cast<uintptr_t>(plane_d)
                                 % detail::kTransposeStageAlignment
                         != 0) {
                         descriptor.flags |= kTransposeSkewedPlanes;
                     }
-                    std::memcpy(slot, &plane, sizeof(plane));
-                    slot += sizeof(plane);
+                    std::memcpy(slot_h, &plane_d, sizeof(plane_d));
+                    slot_h += sizeof(plane_d);
                 }
                 std::memcpy(
                         descriptors_h.data(), &descriptor, sizeof(descriptor));
                 // A merged batch may have a larger stride than this group.
-                std::memset(slot, 0, descriptors_h.data() + stride - slot);
+                std::memset(slot_h, 0, descriptors_h.data() + stride - slot_h);
                 descriptors_h = descriptors_h.subspan(stride);
             }
             first += elts;
@@ -213,7 +214,35 @@ ZL_Report describeRuns(
     return ZL_returnSuccess();
 }
 
-template <bool WideStores>
+struct DescribedBatch {
+    uint32_t count;
+    uint8_t flags;
+};
+
+DescribedBatch inspectDescriptors(
+        poly::span<const std::byte> descriptors_h,
+        size_t stride)
+{
+    uint8_t flags = 0;
+    for (size_t offset = 0; offset < descriptors_h.size(); offset += stride) {
+        flags |= std::to_integer<uint8_t>(
+                descriptors_h[offset + offsetof(Descriptor, flags)]);
+    }
+    return { static_cast<uint32_t>(descriptors_h.size() / stride), flags };
+}
+
+TransposeSplitLaunch
+planBatch(const BatchChoices& choices, DescribedBatch batch, bool wideStores)
+{
+    return planTransposeSplitLaunch(
+            batch.count,
+            batch.flags,
+            choices.values[kBlock] ? Schedule::Block : Schedule::Warp,
+            choices.values[kStaged] != 0,
+            wideStores);
+}
+
+template <bool AllowWideStores>
 ZL_Report launchRuns(
         const BatchChoices& choices,
         poly::span<const std::byte> descriptors_h,
@@ -242,30 +271,21 @@ ZL_Report launchRuns(
             kName);
 
     try {
-        const auto cudaStream           = static_cast<cudaStream_t>(stream);
-        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        if (cudaStream != nullptr && cudaStream != cudaStreamLegacy) {
-            ZL_CUDA_CHECK(cudaStreamIsCapturing(cudaStream, &capture));
-        }
-        if (capture == cudaStreamCaptureStatusActive) {
-            uploadCapturedTransposeSplitDescriptors(
-                    scratch_d, descriptors_h, cudaStream);
-        } else {
-            ZL_CUDA_CHECK(cudaMemcpyAsync(
-                    scratch_d,
-                    descriptors_h.data(),
-                    descriptors_h.size(),
-                    cudaMemcpyHostToDevice,
-                    cudaStream));
-        }
-        const auto launch = planDescribedTransposeSplitLaunch(
-                choices, descriptors_h, WideStores);
+        const auto cudaStream = static_cast<cudaStream_t>(stream);
+        const auto batch      = inspectDescriptors(descriptors_h, stride);
+        const auto launch     = planBatch(choices, batch, AllowWideStores);
+        ZL_CUDA_CHECK(cudaMemcpyAsync(
+                scratch_d,
+                descriptors_h.data(),
+                descriptors_h.size(),
+                cudaMemcpyHostToDevice,
+                cudaStream));
         // Every byte plane value decodes; there is no device failure to report.
         launchTransposeSplit(
                 launch,
                 { static_cast<const std::byte*>(scratch_d),
                   stride,
-                  static_cast<uint32_t>(descriptors_h.size() / stride) },
+                  batch.count },
                 cudaStream);
     } catch (const std::exception& e) {
         ZL_ERR(transform_executionFailure, "%s: %s", kName, e.what());
@@ -273,7 +293,7 @@ ZL_Report launchRuns(
     return ZL_returnSuccess();
 }
 
-template <Schedule Route, bool Staged, bool WideStores>
+template <Schedule Route, bool Staged, bool AllowWideStores>
 constexpr DecodeKernel kernel(const char* name)
 {
     return { .name     = name,
@@ -281,16 +301,16 @@ constexpr DecodeKernel kernel(const char* name)
              .measure  = measureRuns<Route>,
              .choose   = chooseLaunch<Route, Staged>,
              .describe = describeRuns<Route>,
-             .launch   = launchRuns<WideStores> };
+             .launch   = launchRuns<AllowWideStores> };
 }
 
-template <bool WideStores>
+template <bool AllowWideStores>
 poly::span<const DecodeKernel> kernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        kernel<Schedule::Warp, true, WideStores>(
+        kernel<Schedule::Warp, true, AllowWideStores>(
                 "transpose_split.staged_warp.cuda"),
-        kernel<Schedule::Block, true, WideStores>(
+        kernel<Schedule::Block, true, AllowWideStores>(
                 "transpose_split.staged_block.cuda"),
         kernel<Schedule::Warp, false, false>("transpose_split.warp.cuda"),
         kernel<Schedule::Block, false, false>("transpose_split.block.cuda"),
@@ -305,42 +325,51 @@ TransposeSplitLaunch planDescribedTransposeSplitLaunch(
         poly::span<const std::byte> descriptors_h,
         bool wideStores)
 {
-    uint8_t flags = 0;
-    for (size_t offset = 0; offset < descriptors_h.size();
-         offset += choices.descriptorSize) {
-        flags |= std::to_integer<uint8_t>(
-                descriptors_h[offset + offsetof(Descriptor, flags)]);
-    }
-    return planTransposeSplitLaunch(
-            static_cast<uint32_t>(
-                    descriptors_h.size() / choices.descriptorSize),
-            flags,
-            choices.values[kBlock] ? Schedule::Block : Schedule::Warp,
-            choices.values[kStaged] != 0,
+    return planBatch(
+            choices,
+            inspectDescriptors(descriptors_h, choices.descriptorSize),
             wideStores);
+}
+
+std::optional<bool> queryTransposeSplitWideStores(int ordinal)
+{
+#if CUDART_VERSION >= 12090
+    int runtime, major, minor;
+    if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) {
+        return std::nullopt;
+    }
+    if (runtime < 12090) {
+        return false;
+    }
+    if (cudaDeviceGetAttribute(
+                &major, cudaDevAttrComputeCapabilityMajor, ordinal)
+                != cudaSuccess
+        || cudaDeviceGetAttribute(
+                   &minor, cudaDevAttrComputeCapabilityMinor, ordinal)
+                != cudaSuccess) {
+        return std::nullopt;
+    }
+    return major == 10 && minor == 0;
+#else
+    (void)ordinal;
+    return false;
+#endif
 }
 
 bool transposeSplitWideStoresOnCurrentDevice()
 {
 #if CUDART_VERSION >= 12090
-    int runtime, device, major, minor;
-    return cudaRuntimeGetVersion(&runtime) == cudaSuccess && runtime >= 12090
-            && cudaGetDevice(&device) == cudaSuccess
-            && cudaDeviceGetAttribute(
-                       &major, cudaDevAttrComputeCapabilityMajor, device)
-            == cudaSuccess
-            && cudaDeviceGetAttribute(
-                       &minor, cudaDevAttrComputeCapabilityMinor, device)
-            == cudaSuccess
-            && major == 10 && minor == 0;
+    int ordinal;
+    return cudaGetDevice(&ordinal) == cudaSuccess
+            && queryTransposeSplitWideStores(ordinal).value_or(false);
 #else
     return false;
 #endif
 }
 
-poly::span<const DecodeKernel> transposeSplitCudaKernels(bool wideStores)
+poly::span<const DecodeKernel> transposeSplitCudaKernels(bool allowWideStores)
 {
-    return wideStores ? kernels<true>() : kernels<false>();
+    return allowWideStores ? kernels<true>() : kernels<false>();
 }
 
 } // namespace openzl::gpu

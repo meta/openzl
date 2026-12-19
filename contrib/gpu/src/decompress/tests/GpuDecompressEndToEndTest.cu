@@ -111,16 +111,19 @@ TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
                     1);
         }
 
+        const auto cpuDecoded = openzl::DCtx{}.decompressSerial(frame);
+        ASSERT_EQ(cpuDecoded, values);
         ZL_ErrorCode code = ZL_ErrorCode_no_error;
-        auto decoded = testkit::decompressOnGpu(frame, values.size(), code);
+        auto decoded = testkit::decompressOnGpu(frame, cpuDecoded.size(), code);
         EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
         if (code == ZL_ErrorCode_no_error) {
-            EXPECT_EQ(decoded, values);
+            EXPECT_EQ(decoded, cpuDecoded);
         }
-        decoded = testkit::decompressHostFrameOnGpu(frame, values.size(), code);
+        decoded = testkit::decompressHostFrameOnGpu(
+                frame, cpuDecoded.size(), code);
         EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
         if (code == ZL_ErrorCode_no_error) {
-            EXPECT_EQ(decoded, values);
+            EXPECT_EQ(decoded, cpuDecoded);
         }
     }
 }

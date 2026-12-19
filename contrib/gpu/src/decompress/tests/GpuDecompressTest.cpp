@@ -114,7 +114,7 @@ gpu::DecodeKernel skippedChecksumKernel()
 
 /// A device over host memory that counts its allocations, frees, uploads, and
 /// downloads, and keeps the native stream of its last free.
-class CountingDevice final : public gpu::Device {
+class CountingDevice : public gpu::Device {
    public:
     explicit CountingDevice(
             gpu::DecodeKernelTable kernels = {},
@@ -2238,6 +2238,78 @@ ZL_Report launchNothing(
         void*)
 {
     return ZL_returnSuccess();
+}
+
+class StreamTableDevice final : public CountingDevice {
+   public:
+    explicit StreamTableDevice(gpu::DecodeKernelTable alternate)
+            : alternate_(kernelTable(std::move(alternate), false))
+    {
+    }
+
+    void* alternateStream()
+    {
+        return &alternateStream_;
+    }
+
+   protected:
+    ZL_Report doBindStream(void* native, const gpu::DeviceKernelTable*& kernels)
+            override
+    {
+        if (native == alternateStream()) {
+            kernels = &alternate_;
+        }
+        return CountingDevice::doBindStream(native, kernels);
+    }
+
+   private:
+    const gpu::DeviceKernelTable alternate_;
+    int alternateStream_ = 0;
+};
+
+TEST(GPUDecompressTest, PlansWithEachStreamsKernelTable)
+{
+    constexpr size_t kOutputBytes = 200;
+    const auto frame = makeBf16DeconstructFrame(patternOf(kOutputBytes, 5));
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    alignas(16) std::byte output_d[kOutputBytes]{};
+    const poly::span<std::byte> dsts_d[]{ output_d };
+    StreamTableDevice device{ floatDeconstructTestKernels(launchNothing) };
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    void* const streams[]{ nullptr, device.alternateStream(), nullptr };
+    for (void* native : streams) {
+        const bool supported = native != nullptr;
+        uint64_t failure     = 0;
+        uint32_t frameStatus = 0;
+        uint32_t cpuFallback = 0;
+        const ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                          .frameStatuses_d = &frameStatus,
+                                          .cpuFallback_h   = &cpuFallback };
+        size_t decodedSize = 0;
+        const auto result  = dctx.decompress(
+                dsts_d, { &decodedSize, 1 }, status, { &source, 1 }, native);
+        ASSERT_FALSE(ZL_isError(result));
+        EXPECT_EQ(ZL_validResult(result), supported ? 1u : 0u);
+        EXPECT_EQ(decodedSize, supported ? kOutputBytes : 0);
+        EXPECT_EQ(
+                frameStatus,
+                supported ? ZL_ErrorCode_no_error
+                          : ZL_ErrorCode_temporaryLibraryLimitation);
+    }
+
+    std::optional<gpu::Stream> stream;
+    ASSERT_FALSE(
+            ZL_isError(device.wrapStream(device.alternateStream(), stream)));
+    ASSERT_TRUE(stream.has_value());
+    std::vector<gpu::Stream> branches;
+    ASSERT_FALSE(ZL_isError(stream->fork(2, branches)));
+    for (const auto& branch : branches) {
+        EXPECT_EQ(&branch.device(), &device);
+        EXPECT_EQ(&branch.kernelTable(), &stream->kernelTable());
+    }
+    EXPECT_FALSE(ZL_isError(stream->join(branches)));
 }
 
 TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)

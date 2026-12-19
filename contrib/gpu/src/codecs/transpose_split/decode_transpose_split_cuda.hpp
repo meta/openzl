@@ -6,14 +6,19 @@
 
 #pragma once
 
+#include <optional>
+
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 
 namespace openzl::gpu {
 
-/// Detect at device creation, before any decode (including graph capture).
+/// Probes an ordinal at stream binding. No value means the probe failed.
+std::optional<bool> queryTransposeSplitWideStores(int ordinal);
+
+/// Capability for callers that launch this codec directly.
 bool transposeSplitWideStoresOnCurrentDevice();
 
-/// CUDA callbacks for the warp and block routes of the existing transform.
+/// CUDA callbacks specialized for the capability selected by the caller.
 poly::span<const DecodeKernel> transposeSplitCudaKernels(bool wideStores);
 
 } // namespace openzl::gpu
