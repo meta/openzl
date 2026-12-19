@@ -159,6 +159,17 @@ ZL_Report ZS2_FieldLz_compress(
         ZL_ERR(compressionParameter_invalid);
     }
 
+    // An empty input may come with a NULL pointer, which the match finders
+    // can't handle, and there is nothing to find anyway.
+    if (nbElts == 0) {
+        dst->nbLiteralElts         = 0;
+        dst->nbTokens              = 0;
+        dst->nbOffsets             = 0;
+        dst->nbExtraLiteralLengths = 0;
+        dst->nbExtraMatchLengths   = 0;
+        return ZL_returnSuccess();
+    }
+
     ZL_Report ret;
     size_t const srcSize = nbElts * eltWidth;
     ZS_MatchFinderParameters params;
