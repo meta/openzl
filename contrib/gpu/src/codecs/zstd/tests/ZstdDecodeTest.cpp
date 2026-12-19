@@ -89,7 +89,8 @@ GpuResult decodeOnGpuWith(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
         bool unaligned,
-        uint64_t jumpMinBytes = kZstdNoPointerJump)
+        uint64_t jumpMinBytes  = kZstdNoPointerJump,
+        bool complementOutputs = false)
 {
     const size_t n = frames.size();
     std::vector<DevicePtr<uint8_t>> srcs;
@@ -106,6 +107,23 @@ GpuResult decodeOnGpuWith(
                 size,
                 cudaMemcpyHostToDevice));
         dsts.push_back(deviceAlloc<uint8_t>(dstSizes[i] + (dstSizes[i] == 0)));
+        const auto& expected = frames[i].content;
+        if (complementOutputs && dstSizes[i] == expected.size()
+            && !expected.empty()) {
+            // A reused allocation can contain correct bytes from an earlier
+            // decode. Make every byte wrong so a missed write fails the test.
+            std::vector<uint8_t> initial_h(expected.size());
+            std::transform(
+                    expected.begin(),
+                    expected.end(),
+                    initial_h.begin(),
+                    [](uint8_t byte) { return static_cast<uint8_t>(~byte); });
+            ZL_CUDA_CHECK(cudaMemcpy(
+                    dsts.back().get(),
+                    initial_h.data(),
+                    initial_h.size(),
+                    cudaMemcpyHostToDevice));
+        }
         descs.push_back(
                 ZstdFrame{ srcs.back().get() + prefix,
                            size,
@@ -175,16 +193,17 @@ GpuResult decodeOnGpuWith(
 GpuResult decodeOnGpu(
         const std::vector<HostFrame>& frames,
         const std::vector<size_t>& dstSizes,
-        bool unaligned)
+        bool unaligned,
+        bool checkJumpWrites = false)
 {
     zstd::setDecodePathForTesting(zstd::DecodePath::warpPerFrame);
     const GpuResult warp = decodeOnGpuWith(frames, dstSizes, unaligned);
     zstd::setDecodePathForTesting(zstd::DecodePath::twoWarp);
     const GpuResult twoWarp = decodeOnGpuWith(frames, dstSizes, unaligned);
     zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
-    GpuResult pipe = decodeOnGpuWith(frames, dstSizes, unaligned);
-    const GpuResult jump =
-            decodeOnGpuWith(frames, dstSizes, unaligned, /*jumpMinBytes=*/0);
+    GpuResult pipe       = decodeOnGpuWith(frames, dstSizes, unaligned);
+    const GpuResult jump = decodeOnGpuWith(
+            frames, dstSizes, unaligned, /*jumpMinBytes=*/0, checkJumpWrites);
     zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
     for (const auto& [name, other] :
          { std::pair{ "two-warp kernel", &twoWarp },
@@ -403,9 +422,12 @@ class ZstdDecodeTest : public ::testing::Test {
 
 std::vector<HostFrame>* ZstdDecodeTest::corpus_ = nullptr;
 
-void expectDecodesExactly(const std::vector<HostFrame>& frames)
+void expectDecodesExactly(
+        const std::vector<HostFrame>& frames,
+        bool checkJumpWrites = false)
 {
-    const GpuResult r = decodeOnGpu(frames, contentSizes(frames), true);
+    const GpuResult r =
+            decodeOnGpu(frames, contentSizes(frames), true, checkJumpWrites);
     ASSERT_FALSE(ZL_isError(r.report));
     for (size_t i = 0; i < frames.size(); ++i) {
         EXPECT_EQ(r.statuses[i], ZstdFrameStatus::ok)
@@ -477,15 +499,51 @@ TEST(ZstdDecodeMatchTest, AdversarialMatchesDecodeByteExact)
     LibzstdParams smallBlocks;
     smallBlocks.windowLog  = 22;
     smallBlocks.flushEvery = 4096;
-    const std::vector<HostFrame> frames{
+    std::vector<HostFrame> frames{
         libzstdFrame(matchChainData(1 << 20, 11), fast),
-        libzstdFrame(matchChainData(1 << 20, 12), smallBlocks),
+        libzstdFrame(makeData(DataKind::text, 1 << 20, 17), fast),
         libzstdFrame(matchChainData(200000, 13), strong),
         libzstdFrame(overlapData(1 << 20, 14), fast),
         libzstdFrame(overlapData(700000, 15), strong),
         libzstdFrame(farMatchData(16), fast),
     };
-    expectDecodesExactly(frames);
+    // If all blocks have fewer than 4096 sequences, their total cannot
+    // exceed 4095 times the number of compressed blocks.
+    constexpr uint64_t kMaxShortSequences = 4095;
+    bool hasLongStream                    = false;
+    for (const HostFrame& frame : frames) {
+        test::FrameFeatures features;
+        ASSERT_TRUE(
+                test::inspectFrame(
+                        frame.frame.data(),
+                        frame.frame.size(),
+                        frame.magicless,
+                        features));
+        hasLongStream |= features.sequences
+                > kMaxShortSequences * features.compressedBlocks;
+    }
+    ASSERT_TRUE(hasLongStream) << "fixture must include a long sequence stream";
+
+    frames.push_back(libzstdFrame(matchChainData(4 << 20, 12), smallBlocks));
+    const HostFrame& shortStreams = frames.back();
+    test::FrameFeatures shortFeatures;
+    ASSERT_TRUE(
+            test::inspectFrame(
+                    shortStreams.frame.data(),
+                    shortStreams.frame.size(),
+                    shortStreams.magicless,
+                    shortFeatures));
+    // A 4 KiB block cannot hold 4096 sequences. Keep enough nonempty blocks
+    // to exceed the B200 small-list cutoff, without checking GPU dispatch.
+    constexpr uint64_t kMinShortBlocks = 768;
+    ASSERT_GE(
+            shortFeatures.compressedBlocks - shortFeatures.zeroSeqBlocks,
+            kMinShortBlocks);
+    // Exceeding the block budget takes the fallback path.
+    ASSERT_LE(
+            shortFeatures.maxBlocksInFrame,
+            zstdFrameScratchBudget(shortStreams.content.size()).blocks);
+    expectDecodesExactly(frames, /*checkJumpWrites=*/true);
 }
 
 TEST_F(ZstdDecodeTest, StandardFramesWithMagicDecode)
