@@ -29,8 +29,7 @@ bool isTokenizeRun(const CodecRunInfo& run)
 {
     const auto alphabetType = tokenizeAlphabetType(run.transform);
     if (!alphabetType.has_value() || run.frameFormatVersion < 8
-        || !run.codecHeader_h.empty() || run.inputs.size() != 2
-        || run.outputs.size() != 1) {
+        || run.inputs.size() != 2 || run.outputs.size() != 1) {
         return false;
     }
     const InputStreamInfo& alphabet = run.inputs[0];
@@ -62,9 +61,9 @@ std::optional<TokenizeRange> asTokenizeRange(const BoundCodecRun& run)
         return std::nullopt;
     }
     return TokenizeRange{
-        .alphabet     = static_cast<const uint8_t*>(alphabet_d),
-        .indices      = static_cast<const uint8_t*>(indices_d),
-        .dst          = static_cast<uint8_t*>(dst_d),
+        .alphabet_d   = static_cast<const uint8_t*>(alphabet_d),
+        .indices_d    = static_cast<const uint8_t*>(indices_d),
+        .dst_d        = static_cast<uint8_t*>(dst_d),
         .alphabetSize = alphabet.numElts,
         .nbElts       = indices.numElts,
         .eltWidth     = alphabet.eltWidth,

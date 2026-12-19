@@ -86,21 +86,21 @@ void expectTokenizeInTwoChunks(bool fixed)
         const size_t symbol = i < kFirstChunkElts
                 ? i % 64
                 : 512 + (i - kFirstChunkElts) % 257;
-        values[i] = static_cast<uint32_t>(symbol) * 2654435761u;
+        values[i]           = static_cast<uint32_t>(symbol) * 2654435761u;
     }
 
     Compressor compressor;
     compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
-    const GraphID indices = testkit::storeNum(compressor);
-    const GraphID tokenize = fixed
-            ? nodes::TokenizeStruct{}(
+    const GraphID indices   = testkit::storeNum(compressor);
+    const GraphID tokenize  = fixed
+             ? nodes::TokenizeStruct{}(
                       compressor, testkit::storeStruct(compressor), indices)
-            : nodes::TokenizeNumeric{}(
+             : nodes::TokenizeNumeric{}(
                       compressor, testkit::storeNum(compressor), indices);
-    const GraphID graph = fixed
-            ? nodes::ConvertSerialToStruct{ sizeof(uint32_t) }(
+    const GraphID graph     = fixed
+                ? nodes::ConvertSerialToStruct{ sizeof(uint32_t) }(
                       compressor, tokenize)
-            : nodes::ConvertSerialToNumLE32{}(compressor, tokenize);
+                : nodes::ConvertSerialToNumLE32{}(compressor, tokenize);
     const size_t size       = values.size() * sizeof(uint32_t);
     const std::string frame = testkit::makeMultiChunkFrame(
             compressor,
@@ -116,7 +116,7 @@ void expectTokenizeInTwoChunks(bool fixed)
     // cannot pass the test without exercising the registered decoder.
     const uint32_t transform = fixed ? ZL_StandardTransformID_tokenize_fixed
                                      : ZL_StandardTransformID_tokenize_numeric;
-    const auto codecs = testkit::standardCodecsPerChunk(frame);
+    const auto codecs        = testkit::standardCodecsPerChunk(frame);
     ASSERT_EQ(codecs.size(), 2u);
     for (const auto& chunk : codecs) {
         ASSERT_EQ(std::count(chunk.begin(), chunk.end(), transform), 1);

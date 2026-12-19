@@ -16,9 +16,9 @@ namespace openzl::gpu {
 
 /// One whole run or a tile of a long run. All pointers are device addresses.
 struct TokenizeRange {
-    const uint8_t* alphabet;
-    const uint8_t* indices;
-    uint8_t* dst;
+    const uint8_t* alphabet_d;
+    const uint8_t* indices_d;
+    uint8_t* dst_d;
     size_t alphabetSize;
     size_t nbElts;
     size_t eltWidth;

@@ -25,7 +25,7 @@
 namespace openzl::gpu {
 namespace {
 
-constexpr const char* kName = "tokenize.cuda";
+constexpr const char* kName      = "tokenize.cuda";
 constexpr size_t kMaxDescriptors = std::min(
         size_t{ std::numeric_limits<uint32_t>::max() },
         std::numeric_limits<size_t>::max() / sizeof(TokenizeRange));
@@ -116,10 +116,14 @@ ZL_Report measureRuns(
                     run.inputs[1].shape.eltWidth,
                     alphabet.numElts);
         } else if (tiled) {
-            const auto& alphabet = run.inputs[0].shape;
+            const auto& alphabet    = run.inputs[0].shape;
             const size_t indexWidth = run.inputs[1].shape.eltWidth;
-            const size_t tileElts = tokenizeBlockElements(
-                    count, threshold, alphabet.eltWidth, indexWidth, alphabet.numElts);
+            const size_t tileElts   = tokenizeBlockElements(
+                    count,
+                    threshold,
+                    alphabet.eltWidth,
+                    indexWidth,
+                    alphabet.numElts);
             if (isSmallFixed2Tile(
                         tileElts,
                         alphabet.eltWidth,
@@ -138,17 +142,21 @@ ZL_Report chooseLaunch(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     size_t total = 0;
-    choices = { .descriptorSize = sizeof(TokenizeRange),
-                .alignment      = alignof(TokenizeRange) };
+    choices      = { .descriptorSize = sizeof(TokenizeRange),
+                     .alignment      = alignof(TokenizeRange) };
     for (const auto& shard : shards) {
         ZL_ERR_IF_GT(
                 shard.scratch.numDescriptors,
                 kMaxDescriptors - total,
                 allocation);
         ZL_ERR_IF_GT(
-                shard.values[kShortRuns], shard.scratch.numDescriptors, logicError);
+                shard.values[kShortRuns],
+                shard.scratch.numDescriptors,
+                logicError);
         ZL_ERR_IF_GT(
-                shard.values[kCompactFixedRuns], shard.values[kShortRuns], logicError);
+                shard.values[kCompactFixedRuns],
+                shard.values[kShortRuns],
+                logicError);
         ZL_ERR_IF_GT(
                 shard.values[kSmallFixedTiles],
                 shard.scratch.numDescriptors - shard.values[kShortRuns],
@@ -179,21 +187,28 @@ ZL_Report describeRuns(
                 continue;
             }
             const auto range = asTokenizeRange(run);
-            ZL_ERR_IF(!range, parameter_invalid, "%s: invalid bound run", kName);
+            ZL_ERR_IF(
+                    !range, parameter_invalid, "%s: invalid bound run", kName);
             ZL_ERR_IF_GT(
                     descriptorCount(run.info, threshold),
                     (descriptors_h.size() - offset) / sizeof(TokenizeRange),
                     logicError,
                     "%s: too many described ranges",
                     kName);
-            describeTokenizeRange(*range, threshold, [&](const TokenizeRange& r) {
-                std::memcpy(descriptors_h.data() + offset, &r, sizeof(r));
-                offset += sizeof(r);
-            });
+            describeTokenizeRange(
+                    *range, threshold, [&](const TokenizeRange& r) {
+                        std::memcpy(
+                                descriptors_h.data() + offset, &r, sizeof(r));
+                        offset += sizeof(r);
+                    });
         }
     }
     ZL_ERR_IF_NE(
-            offset, descriptors_h.size(), logicError, "%s: missing ranges", kName);
+            offset,
+            descriptors_h.size(),
+            logicError,
+            "%s: missing ranges",
+            kName);
     return ZL_returnSuccess();
 }
 
@@ -218,15 +233,16 @@ ZL_Report launchRuns(
             descriptors_h.size() % sizeof(TokenizeRange) != 0
                     || descriptors_h.size() > scratchBytes
                     || scratch_d == nullptr
-                    || reinterpret_cast<uintptr_t>(scratch_d) % alignof(TokenizeRange)
+                    || reinterpret_cast<uintptr_t>(scratch_d)
+                                    % alignof(TokenizeRange)
                             != 0,
             parameter_invalid,
             "%s: invalid descriptor scratch",
             kName);
     try {
         const auto cudaStream = static_cast<cudaStream_t>(stream);
-        auto* const ranges_d = static_cast<TokenizeRange*>(scratch_d);
-        const auto upload = [&](size_t dst, size_t begin, size_t count) {
+        auto* const ranges_d  = static_cast<TokenizeRange*>(scratch_d);
+        const auto upload     = [&](size_t dst, size_t begin, size_t count) {
             ZL_CUDA_CHECK(cudaMemcpyAsync(
                     ranges_d + dst,
                     descriptors_h.data() + begin * sizeof(TokenizeRange),
@@ -251,11 +267,12 @@ ZL_Report launchRuns(
         } else {
             // Shards arrive concatenated in shard order. Pack the two
             // groups directly into caller-owned device scratch.
-            size_t shortAt = 0;
-            size_t tileAt  = numShort;
+            size_t shortAt    = 0;
+            size_t tileAt     = numShort;
             const auto isTile = [&](size_t i) {
-                return descriptors_h[i * sizeof(TokenizeRange)
-                                     + offsetof(TokenizeRange, tiled)]
+                return descriptors_h
+                               [i * sizeof(TokenizeRange)
+                                + offsetof(TokenizeRange, tiled)]
                         != std::byte{ 0 };
             };
             for (size_t begin = 0; begin < numRanges;) {

@@ -62,8 +62,8 @@ ZL_Report planTokenizeOutputs(
     ZL_ERR_IF(!alphabetType.has_value(), invalidTransform);
     ZL_ERR_IF_NE(inputs.size(), 2, corruption);
     ZL_ERR_IF_NE(outputs.size(), 1, corruption);
-    ZL_ERR_IF(!codec.codecHeader_h.empty(), corruption);
 
+    // The CPU decoder uses only the alphabet and indices, not the codec header.
     const StreamShape& alphabet = inputs[0].shape;
     const StreamShape& indices  = inputs[1].shape;
     ZL_ERR_IF(

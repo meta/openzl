@@ -22,8 +22,8 @@ inline size_t tokenizeSplitThreshold(size_t totalElts)
 {
     // Aim for about 512 slices of work, in multiples of four elements.
     // This is the whole-run cutoff; the long kernel can use smaller tiles.
-    const size_t target =
-            std::clamp(sliceCount(totalElts, 512), size_t{ 4096 }, size_t{ 16384 });
+    const size_t target = std::clamp(
+            sliceCount(totalElts, 512), size_t{ 4096 }, size_t{ 16384 });
     return (target + 3) & ~size_t{ 3 };
 }
 
@@ -34,7 +34,7 @@ __host__ __device__ constexpr bool isWideDictionaryGather(
         size_t alphabetSize)
 {
     // A U64 alphabet that no longer fits in the prefix uses the direct
-    // block gather. Keep the existing larger crossover for U32.
+    // block gather. For U32 the crossover is a 32 KiB alphabet.
     constexpr size_t minEntries = sizeof(Value) == sizeof(uint64_t)
             ? kTokenizeDictionaryPrefixBytes / sizeof(Value) + 1
             : 32 * 1024 / sizeof(Value);
@@ -77,8 +77,9 @@ inline bool isTiledTokenizeRun(
     // batch is too large to combine short runs and tiles in one launch.
     return numElts > threshold
             || isBlockFixed2Run(numElts, valueWidth, indexWidth, alphabetSize)
-            || (numElts != 0 && isWideDictionaryGather<uint64_t>(
-                                        valueWidth, indexWidth, alphabetSize));
+            || (numElts != 0
+                && isWideDictionaryGather<uint64_t>(
+                        valueWidth, indexWidth, alphabetSize));
 }
 
 __host__ __device__ constexpr bool isCompactFixed2Run(
@@ -118,10 +119,8 @@ constexpr uint64_t tokenizeShortFlags(
     return flags;
 }
 
-inline TokenizeShortPath chooseTokenizeShortPath(
-        size_t numRuns,
-        size_t compactRuns,
-        uint64_t shortFlags)
+inline TokenizeShortPath
+chooseTokenizeShortPath(size_t numRuns, size_t compactRuns, uint64_t shortFlags)
 {
     if (numRuns >= kMinCompactFixed2Runs && compactRuns == numRuns) {
         return TokenizeShortPath::compactFixed2;
@@ -134,10 +133,8 @@ inline TokenizeShortPath chooseTokenizeShortPath(
 
 enum class TokenizeTilePath { generic, smallFixed2, lowLatency };
 
-constexpr bool useTokenizeLatencyTiles(
-        size_t numShort,
-        size_t numRanges,
-        uint64_t shortFlags)
+constexpr bool
+useTokenizeLatencyTiles(size_t numShort, size_t numRanges, uint64_t shortFlags)
 {
     // In a small merged batch, a block per short run exposes more work than
     // four runs per block. Short runs and existing tiles can share a launch
@@ -150,7 +147,7 @@ constexpr bool useTokenizeLatencyTiles(
     // populated uniform launches on that path and avoid spending a full
     // block on each of many tiny runs.
     constexpr size_t kPopulatedWarpRuns = 4 * 128;
-    const bool fewShorts = numShort < kPopulatedWarpRuns;
+    const bool fewShorts                = numShort < kPopulatedWarpRuns;
     const bool hasNonTiny = (shortFlags & kHasNonTinyShortRun) != 0;
     return numShort == numRanges ? fewShorts && hasNonTiny
                                  : fewShorts || hasNonTiny;
@@ -188,9 +185,11 @@ inline size_t tokenizeTileElements(
         return 4096;
     }
     // More independent blocks hide the latency of wide dictionary lookups.
-    return isWideDictionaryGather<uint32_t>(valueWidth, indexWidth, alphabetSize)
+    return isWideDictionaryGather<uint32_t>(
+                   valueWidth, indexWidth, alphabetSize)
             ? 4096
-            : threshold < 16384 ? 8192 : 16384;
+            : threshold < 16384 ? 8192
+                                : 16384;
 }
 
 inline size_t tokenizeBlockElements(
@@ -206,7 +205,8 @@ inline size_t tokenizeBlockElements(
         && isBlockFixed2Run(numElts, valueWidth, indexWidth, alphabetSize)) {
         return numElts;
     }
-    return tokenizeTileElements(threshold, valueWidth, indexWidth, alphabetSize);
+    return tokenizeTileElements(
+            threshold, valueWidth, indexWidth, alphabetSize);
 }
 
 inline size_t tokenizeDescriptorCount(
@@ -222,7 +222,11 @@ inline size_t tokenizeDescriptorCount(
             : sliceCount(
                       numElts,
                       tokenizeBlockElements(
-                              numElts, threshold, valueWidth, indexWidth, alphabetSize));
+                              numElts,
+                              threshold,
+                              valueWidth,
+                              indexWidth,
+                              alphabetSize));
 }
 
 template <typename Emit>
@@ -240,7 +244,11 @@ void describeTokenizeRange(TokenizeRange run, size_t threshold, Emit emit)
         return;
     }
     const size_t tileElts = tokenizeBlockElements(
-            run.nbElts, threshold, run.eltWidth, run.indexWidth, run.alphabetSize);
+            run.nbElts,
+            threshold,
+            run.eltWidth,
+            run.indexWidth,
+            run.alphabetSize);
     bool first = true;
     while (run.nbElts != 0) {
         const size_t count = std::min(run.nbElts, tileElts);
@@ -249,8 +257,8 @@ void describeTokenizeRange(TokenizeRange run, size_t threshold, Emit emit)
         tile.tiled         = 1;
         tile.interior      = !first && run.nbElts - count >= 16;
         emit(tile);
-        run.indices += count * run.indexWidth;
-        run.dst += count * run.eltWidth;
+        run.indices_d += count * run.indexWidth;
+        run.dst_d += count * run.eltWidth;
         run.nbElts -= count;
         first = false;
     }

@@ -415,7 +415,8 @@ class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
             : Device(cudaKernelTable(
-                      options, currentDeviceSupportsTokenizeSectorStores()))
+                      options,
+                      currentDeviceSupportsTokenizeSectorStores()))
     {
     }
 

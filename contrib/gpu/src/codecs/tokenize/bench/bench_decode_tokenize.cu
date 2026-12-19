@@ -138,7 +138,7 @@ class TokenizeCase : public KernelCase {
                         (range.tiled ? tiles : runs).push_back(range);
                     });
         }
-        size_t compactRuns = 0;
+        size_t compactRuns  = 0;
         uint64_t shortFlags = 0;
         for (const auto& run : runs) {
             compactRuns += isCompactFixed2Run(
@@ -146,17 +146,24 @@ class TokenizeCase : public KernelCase {
             shortFlags |= tokenizeShortFlags(
                     run.nbElts, run.eltWidth, run.indexWidth, run.alphabetSize);
         }
-        shortPath_ = chooseTokenizeShortPath(runs.size(), compactRuns, shortFlags);
-        if (useTokenizeLatencyTiles(runs.size(), runs.size() + tiles.size(), shortFlags)) {
+        shortPath_ =
+                chooseTokenizeShortPath(runs.size(), compactRuns, shortFlags);
+        if (useTokenizeLatencyTiles(
+                    runs.size(), runs.size() + tiles.size(), shortFlags)) {
             tilePath_ = TokenizeTilePath::lowLatency;
             runs.insert(runs.end(), tiles.begin(), tiles.end());
             tiles.swap(runs);
             runs.clear();
-        } else if (!tiles.empty()
-                   && std::all_of(tiles.begin(), tiles.end(), [](const TokenizeRange& r) {
-                          return isSmallFixed2Tile(
-                                  r.nbElts, r.eltWidth, r.indexWidth, r.alphabetSize);
-                      })) {
+        } else if (
+                !tiles.empty()
+                && std::all_of(
+                        tiles.begin(), tiles.end(), [](const TokenizeRange& r) {
+                            return isSmallFixed2Tile(
+                                    r.nbElts,
+                                    r.eltWidth,
+                                    r.indexWidth,
+                                    r.alphabetSize);
+                        })) {
             tilePath_ = TokenizeTilePath::smallFixed2;
         }
         shortRuns_d_ = upload(runs);
@@ -215,8 +222,8 @@ class TokenizeCase : public KernelCase {
 
     int blockSize() const override
     {
-        return (tileCount_ == 0 ? runInfo_(shortPath_)
-                               : tileInfo_(tilePath_)).blockSize;
+        return (tileCount_ == 0 ? runInfo_(shortPath_) : tileInfo_(tilePath_))
+                .blockSize;
     }
 
     int maxActiveBlocksPerSM() const override
@@ -224,27 +231,27 @@ class TokenizeCase : public KernelCase {
         if (shortCount_ != 0 && tileCount_ != 0) {
             return 0;
         }
-        return (tileCount_ == 0 ? runInfo_(shortPath_)
-                               : tileInfo_(tilePath_))
+        return (tileCount_ == 0 ? runInfo_(shortPath_) : tileInfo_(tilePath_))
                 .maxActiveBlocksPerSM;
     }
 
    private:
-    static DevicePtr<TokenizeRange> upload(const std::vector<TokenizeRange>& ranges)
+    static DevicePtr<TokenizeRange> upload(
+            const std::vector<TokenizeRange>& ranges_h)
     {
-        if (ranges.empty()) {
+        if (ranges_h.empty()) {
             return {};
         }
-        if (ranges.size() > std::numeric_limits<uint32_t>::max()) {
+        if (ranges_h.size() > std::numeric_limits<uint32_t>::max()) {
             throw std::length_error("too many benchmark tokenize descriptors");
         }
-        auto device = deviceAlloc<TokenizeRange>(ranges.size());
+        auto ranges_d = deviceAlloc<TokenizeRange>(ranges_h.size());
         ZL_CUDA_CHECK(cudaMemcpy(
-                device.get(),
-                ranges.data(),
-                ranges.size() * sizeof(TokenizeRange),
+                ranges_d.get(),
+                ranges_h.data(),
+                ranges_h.size() * sizeof(TokenizeRange),
                 cudaMemcpyHostToDevice));
-        return device;
+        return ranges_d;
     }
 
     size_t eltWidth_;
@@ -261,10 +268,10 @@ class TokenizeCase : public KernelCase {
     DevicePtr<uint8_t> output_d_;
     DevicePtr<TokenizeRange> shortRuns_d_;
     DevicePtr<TokenizeRange> tiles_d_;
-    uint32_t shortCount_ = 0;
-    uint32_t tileCount_  = 0;
+    uint32_t shortCount_         = 0;
+    uint32_t tileCount_          = 0;
     TokenizeShortPath shortPath_ = TokenizeShortPath::generic;
-    TokenizeTilePath tilePath_ = TokenizeTilePath::generic;
+    TokenizeTilePath tilePath_   = TokenizeTilePath::generic;
     decltype(&launchTokenizeRuns<false>) launchRuns_ =
             launchTokenizeRuns<false>;
     decltype(&launchTokenizeTiles<false>) launchTiles_ =

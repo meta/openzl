@@ -53,15 +53,15 @@ struct RunOffsets {
 
 DevicePtr<uint8_t> upload(const std::vector<uint8_t>& bytes, size_t offset)
 {
-    auto dst = deviceAlloc<uint8_t>(bytes.size() + offset);
+    auto dst_d = deviceAlloc<uint8_t>(bytes.size() + offset);
     if (!bytes.empty()) {
         ZL_CUDA_CHECK(cudaMemcpy(
-                dst.get() + offset,
+                dst_d.get() + offset,
                 bytes.data(),
                 bytes.size(),
                 cudaMemcpyHostToDevice));
     }
-    return dst;
+    return dst_d;
 }
 
 // The device runs end exactly at the input allocations' ends. On an
@@ -70,9 +70,9 @@ struct DeviceRun {
     DeviceRun(const RunData& data, RunOffsets streamOffsets)
             : original(data.original),
               offsets(streamOffsets),
-              alphabet(upload(data.alphabet, streamOffsets.alphabet)),
-              indices(upload(data.indices, streamOffsets.indices)),
-              output(deviceAlloc<uint8_t>(outputAllocationBytes())),
+              alphabet_d(upload(data.alphabet, streamOffsets.alphabet)),
+              indices_d(upload(data.indices, streamOffsets.indices)),
+              output_d(deviceAlloc<uint8_t>(outputAllocationBytes())),
               info{
                   .transform          = { trt_standard, data.transform },
                   .frameFormatVersion = ZL_MAX_FORMAT_VERSION,
@@ -98,17 +98,17 @@ struct DeviceRun {
               boundInputs{
                   BoundInputStream{ .data_d = data.alphabet.empty()
                                             ? nullptr
-                                            : alphabet.get()
+                                            : alphabet_d.get()
                                                     + streamOffsets.alphabet },
                   BoundInputStream{ .data_d = data.indices.empty()
                                             ? nullptr
-                                            : indices.get()
+                                            : indices_d.get()
                                                     + streamOffsets.indices },
               },
-              boundOutput{ .data_d = output.get() + streamOffsets.output }
+              boundOutput{ .data_d = output_d.get() + streamOffsets.output }
     {
         ZL_CUDA_CHECK(
-                cudaMemset(output.get(), kCanary, outputAllocationBytes()));
+                cudaMemset(output_d.get(), kCanary, outputAllocationBytes()));
     }
 
     BoundCodecRun bound() const
@@ -134,7 +134,7 @@ struct DeviceRun {
         std::vector<uint8_t> actual(outputAllocationBytes());
         ZL_CUDA_CHECK(cudaMemcpy(
                 actual.data(),
-                output.get(),
+                output_d.get(),
                 actual.size(),
                 cudaMemcpyDeviceToHost));
 
@@ -158,9 +158,9 @@ struct DeviceRun {
 
     const std::vector<uint8_t>& original;
     RunOffsets offsets;
-    DevicePtr<uint8_t> alphabet;
-    DevicePtr<uint8_t> indices;
-    DevicePtr<uint8_t> output;
+    DevicePtr<uint8_t> alphabet_d;
+    DevicePtr<uint8_t> indices_d;
+    DevicePtr<uint8_t> output_d;
     CodecRunInfo info;
     std::array<InputStreamInfo, 2> inputs;
     OutputStreamInfo outputInfo;
@@ -202,7 +202,10 @@ void expectDeviceRunsDecode(const std::vector<DeviceRun>& device)
     ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
     uint64_t failure = 0;
     ZL_CUDA_CHECK(cudaMemcpy(
-            &failure, failure_d.get(), sizeof(failure), cudaMemcpyDeviceToHost));
+            &failure,
+            failure_d.get(),
+            sizeof(failure),
+            cudaMemcpyDeviceToHost));
     EXPECT_EQ(failure, 0u);
     for (size_t i = 0; i < device.size(); ++i) {
         SCOPED_TRACE(i);
@@ -500,35 +503,35 @@ void expectMixedShardsDecode(
     ASSERT_EQ(choices.descriptorSize, sizeof(TokenizeRange));
     EXPECT_EQ(choices.values[0], shortCounts[0] + shortCounts[1]);
     const size_t count = descriptorCounts[0] + descriptorCounts[1];
-    std::vector<TokenizeRange> descriptors(count);
+    std::vector<TokenizeRange> descriptors_h(count);
     size_t offset = 0;
     for (size_t i = 0; i < measures.size(); ++i) {
         ASSERT_FALSE(ZL_isError(kernel->describe(
                 choices,
                 { runs.data() + 2 * i, 2 },
-                { reinterpret_cast<std::byte*>(descriptors.data() + offset),
+                { reinterpret_cast<std::byte*>(descriptors_h.data() + offset),
                   descriptorCounts[i] * sizeof(TokenizeRange) })));
         for (size_t j = 0; j < descriptorCounts[i]; ++j) {
-            EXPECT_EQ(descriptors[offset + j].tiled, j >= shortCounts[i]);
+            EXPECT_EQ(descriptors_h[offset + j].tiled, j >= shortCounts[i]);
         }
         offset += descriptorCounts[i];
     }
-    const auto scratch = deviceAlloc<TokenizeRange>(count);
-    const auto word    = deviceAlloc<uint64_t>(1);
-    const auto status  = deviceAlloc<uint32_t>(1);
-    const auto reports = deviceAlloc<uint64_t>(reportsWordsOf(1));
+    const auto scratch_d = deviceAlloc<TokenizeRange>(count);
+    const auto word_d    = deviceAlloc<uint64_t>(1);
+    const auto status_d  = deviceAlloc<uint32_t>(1);
+    const auto reports_d = deviceAlloc<uint64_t>(reportsWordsOf(1));
     const CudaStream native;
     std::optional<Stream> stream;
     ASSERT_FALSE(ZL_isError(device->wrapStream(native.get(), stream)));
     ASSERT_TRUE(stream.has_value());
     const size_t bytes = count * sizeof(TokenizeRange);
-    const auto result = stream->launchBatch(
+    const auto result  = stream->launchBatch(
             *kernel,
             choices,
-            { reinterpret_cast<const std::byte*>(descriptors.data()), bytes },
-            scratch.get(),
+            { reinterpret_cast<const std::byte*>(descriptors_h.data()), bytes },
+            scratch_d.get(),
             bytes,
-            { word.get(), status.get(), reports.get() });
+            { word_d.get(), status_d.get(), reports_d.get() });
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     ZL_CUDA_CHECK(cudaStreamSynchronize(native.get()));
@@ -567,13 +570,16 @@ TEST(DecodeTokenizeCudaTest, FusesShortAndTiledNumericRangesInSmallBatches)
         makeIndexedRun(codec, 8, 2, 1153, 4403),
         makeIndexedRun(codec, 8, 2, 256, 1275),
     };
-    constexpr uint64_t tiny = tokenizeShortFlags(128, 4, 1, 64);
+    constexpr uint64_t tiny   = tokenizeShortFlags(128, 4, 1, 64);
     constexpr uint64_t medium = tokenizeShortFlags(511, 4, 1, 197);
     EXPECT_TRUE(useTokenizeLatencyTiles(2, 8, tiny));
     EXPECT_TRUE(useTokenizeLatencyTiles(2, 2, medium));
     EXPECT_TRUE(useTokenizeLatencyTiles(1024, 1056, medium));
     EXPECT_FALSE(useTokenizeLatencyTiles(2, 2, tiny));
+    EXPECT_TRUE(useTokenizeLatencyTiles(511, 511, medium));
     EXPECT_FALSE(useTokenizeLatencyTiles(512, 512, medium));
+    EXPECT_TRUE(useTokenizeLatencyTiles(2045, 2048, medium));
+    EXPECT_FALSE(useTokenizeLatencyTiles(2046, 2049, medium));
     EXPECT_FALSE(useTokenizeLatencyTiles(1024, 1056, tiny));
     EXPECT_FALSE(useTokenizeLatencyTiles(0, 8, medium));
     EXPECT_FALSE(useTokenizeLatencyTiles(1, 16384, medium));
@@ -602,11 +608,10 @@ TEST(DecodeTokenizeCudaTest, TiledNumericGathersHandleShiftedPacketEdges)
     };
     // Exercise full tiles as well as the short final tiles. DeviceRun leaves
     // no readable padding after each index array or dictionary.
-    for (const auto offsets :
-         { RunOffsets{ 0, 0, 0 },
-           RunOffsets{ 1, 1, 0 },
-           RunOffsets{ 3, 3, 8 },
-           RunOffsets{ 1, 1, 1 } }) {
+    for (const auto offsets : { RunOffsets{ 0, 0, 0 },
+                                RunOffsets{ 1, 1, 0 },
+                                RunOffsets{ 3, 3, 8 },
+                                RunOffsets{ 1, 1, 1 } }) {
         const std::array deviceRuns{
             DeviceRun{ runs[0], offsets },
             DeviceRun{ runs[1], {} },
@@ -628,8 +633,9 @@ TEST(DecodeTokenizeCudaTest, KeepsWideU64OnTheBlockPathAcrossTheOldCutoff)
     };
     // Both sides of 1024 fit in one block range. The 4097-element run
     // still has two full tiles and an exact tail.
-    for (const auto offsets :
-         { RunOffsets{ 0, 0, 0 }, RunOffsets{ 1, 1, 0 }, RunOffsets{ 0, 0, 1 } }) {
+    for (const auto offsets : { RunOffsets{ 0, 0, 0 },
+                                RunOffsets{ 1, 1, 0 },
+                                RunOffsets{ 0, 0, 1 } }) {
         const std::array deviceRuns{
             DeviceRun{ runs[0], offsets },
             DeviceRun{ runs[1], offsets },
@@ -651,9 +657,10 @@ TEST(DecodeTokenizeCudaTest, DecodesShortWideU64WithExactOffsetBuffers)
     };
     // The buffers have no padding after their usable bytes. The 257-entry
     // cases hit both ends of the alphabet as well as out-of-range indices.
-    for (const auto offsets :
-         { RunOffsets{ 1, 0, 0 }, RunOffsets{ 0, 1, 0 },
-           RunOffsets{ 7, 1, 0 }, RunOffsets{ 1, 1, 1 } }) {
+    for (const auto offsets : { RunOffsets{ 1, 0, 0 },
+                                RunOffsets{ 0, 1, 0 },
+                                RunOffsets{ 7, 1, 0 },
+                                RunOffsets{ 1, 1, 1 } }) {
         const std::array deviceRuns{
             DeviceRun{ runs[0], offsets },
             DeviceRun{ runs[1], offsets },
@@ -713,7 +720,7 @@ TEST(DecodeTokenizeCudaTest, KeepsExpensiveRunsOnBlocksAcrossBatchBoundaries)
     const DeviceRun nextRun{ nextData, {} };
     const DeviceRun longRun{ longData, {} };
     const DeviceRun fixedRun{ fixedData, {} };
-    const auto& kernel = tokenizeCudaKernels(false).front();
+    const auto& kernel         = tokenizeCudaKernels(false).front();
     const auto expectBlockPlan = [&](const DeviceRun& run,
                                      size_t count,
                                      const DeviceRun* tail,
@@ -789,7 +796,7 @@ void expectShortPathDecodes(
 
 TEST(DecodeTokenizeCudaTest, DecodesCompactRunsWithMixedAlignment)
 {
-    constexpr auto codec = ZL_StandardTransformID_tokenize_fixed;
+    constexpr auto codec   = ZL_StandardTransformID_tokenize_fixed;
     constexpr size_t kRuns = 41;
     std::vector<RunData> data;
     std::vector<DeviceRun> deviceRuns;
@@ -799,7 +806,8 @@ TEST(DecodeTokenizeCudaTest, DecodesCompactRunsWithMixedAlignment)
         data.push_back(makeIndexedRun(codec, 2, 1, 24 + i % 9, 128));
         // Most outputs fit sector stores; one warp must instead take the
         // ordinary path. The last group contains only one valid descriptor.
-        deviceRuns.emplace_back(data.back(), RunOffsets{ i % 2, i % 4, i == 6 });
+        deviceRuns.emplace_back(
+                data.back(), RunOffsets{ i % 2, i % 4, i == 6 });
     }
     expectShortPathDecodes(deviceRuns, TokenizeShortPath::compactFixed2);
 }
@@ -815,10 +823,8 @@ TEST(DecodeTokenizeCudaTest, DecodesShiftedFixed2PacketsInWarpRuns)
     // Different widths of the bounded prefix and tail share a block;
     // only the run with an unaligned output must use the generic gather.
     const std::array deviceRuns{
-        DeviceRun{ runs[0], {} },
-        DeviceRun{ runs[0], { 1, 1, 0 } },
-        DeviceRun{ runs[1], { 0, 3, 0 } },
-        DeviceRun{ runs[1], { 1, 2, 1 } },
+        DeviceRun{ runs[0], {} },          DeviceRun{ runs[0], { 1, 1, 0 } },
+        DeviceRun{ runs[1], { 0, 3, 0 } }, DeviceRun{ runs[1], { 1, 2, 1 } },
         DeviceRun{ runs[2], { 1, 1, 0 } },
     };
     expectShortPathDecodes(deviceRuns, TokenizeShortPath::sectorFixed2);

@@ -11,6 +11,6 @@ namespace openzl::gpu {
 /// kernels.
 DeviceKernelTable cudaKernelTable(
         const CudaDeviceOptions& options = {},
-        bool tokenizeSectorStores = false);
+        bool tokenizeSectorStores        = false);
 
 } // namespace openzl::gpu
