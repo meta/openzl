@@ -162,33 +162,33 @@ __device__ __forceinline__ void decodeSlices(
 }
 
 template <bool Block>
-__global__ void transposeSplitWide8Kernel(TransposeSplitDescriptors descriptors)
+__global__ void transposeSplitWide8Kernel(
+        TransposeSplitDescriptors descriptors,
+        unsigned tileShift)
 {
     extern __shared__ __align__(kCopyBytes) uint8_t tiles[];
     const unsigned lane   = threadIdx.x % kWarp;
     const unsigned warp   = threadIdx.x / kWarp;
     const unsigned ranges = Block ? 1 : blockDim.x / kWarp;
     auto* const tile      = tiles + warp * 2 * kSlotBytes;
-    for (size_t i = size_t{ blockIdx.x } * ranges + (Block ? 0 : warp);
+    const unsigned group  = Block ? blockIdx.x >> tileShift : blockIdx.x;
+    const unsigned groups = Block ? gridDim.x >> tileShift : gridDim.x;
+    for (size_t i = size_t{ group } * ranges + (Block ? 0 : warp);
          i < descriptors.count;
-         i += size_t{ gridDim.x } * ranges) {
+         i += size_t{ groups } * ranges) {
         auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
         size_t planeOffset = 0;
         if constexpr (Block) {
-            constexpr size_t kWarpElts = kTransposeBlockBytes
-                    / (kTransposeBlockThreads / kWarp) / kWidth;
-            static_assert(kWarpElts % kSliceElts == 0);
-            planeOffset = warp * kWarpElts;
-            if (planeOffset >= run.numElts) {
+            planeOffset =
+                    transposeSplitBlockWarpRange<kWidth>(run, tileShift, warp);
+            if (run.numElts == 0) {
                 continue;
             }
-            run.numElts = min(run.numElts - planeOffset, kWarpElts);
-            run.dst_d += planeOffset * kWidth;
         }
         const unsigned plane  = lane / kLanesPerRow;
         const unsigned packet = lane % kLanesPerRow * kCopyBytes;
         const size_t slices   = run.numElts / kSliceElts;
-        if (!Block || slices != 0) {
+        if (slices != 0) {
             decodeSlices(
                     tile,
                     run.planes_d[plane] + planeOffset + packet,
@@ -228,7 +228,8 @@ void launchWideTransposeSplit8(
             launch.threads,
             (launch.threads / kWarp) * 2 * kSlotBytes,
             stream,
-            descriptors));
+            descriptors,
+            launch.blockTileShift));
 }
 
 } // namespace openzl::gpu::detail

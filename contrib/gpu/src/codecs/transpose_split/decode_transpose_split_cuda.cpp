@@ -29,28 +29,24 @@ constexpr const char* kName = "transpose_split.cuda";
 using PlanePtr              = const uint8_t*;
 using Schedule              = TransposeSplitSchedule;
 using Descriptor            = TransposeSplitDescriptor;
-constexpr size_t kMaxPlanes = 0; // ShardMeasure values slot
-constexpr size_t kBlock     = 1; // BatchChoices values slots
-constexpr size_t kStaged    = 2;
+constexpr size_t kMaxPlanes = 0;
+constexpr size_t kTiled     = 1;
+constexpr size_t kHeavy     = 2;
+constexpr size_t kShape     = 3; // Maximum elements (width 8) or width mask.
+constexpr size_t kBlock     = 0; // BatchChoices values slots
+constexpr size_t kTileShift = 1;
+constexpr size_t kWidths    = 2;
+constexpr size_t kWidth2    = 1;
+constexpr size_t kWidth4    = 2;
+constexpr size_t kOther     = 4;
 static_assert(std::is_trivially_copyable_v<Descriptor>);
 static_assert(alignof(Descriptor) == alignof(PlanePtr));
 static_assert(kTransposeWarpBytes <= UINT16_MAX);
+static_assert(kTransposeWideRangeElts <= UINT16_MAX);
 
 size_t planesPerGroup(size_t width)
 {
     return std::min(width, kTransposeMaxPlanesPerRange);
-}
-
-Schedule scheduleFor(const CodecRunInfo& run)
-{
-    const size_t width = run.inputs.size();
-    // Select the schedule per run, independent of batch size.
-    const size_t warpBytes = usesTransposeSplitStaging(width)
-            ? kTransposeWarpBytes
-            : kTransposeFallbackWarpBytes;
-    return run.inputs.front().shape.numElts > warpBytes / planesPerGroup(width)
-            ? Schedule::Block
-            : Schedule::Warp;
 }
 
 size_t ceilDiv(size_t n, size_t d)
@@ -58,23 +54,37 @@ size_t ceilDiv(size_t n, size_t d)
     return n == 0 ? 0 : 1 + (n - 1) / d;
 }
 
-template <Schedule Route, bool Staged>
+template <bool Width8>
 bool accepts(const CodecRunInfo& run)
 {
-    return !run.inputs.empty()
-            && usesTransposeSplitStaging(run.inputs.size()) == Staged
-            && scheduleFor(run) == Route && isTransposeSplitRun(run);
+    return (run.inputs.size() == 8) == Width8 && isTransposeSplitRun(run);
 }
 
-template <Schedule Route>
 size_t eltsPerRange(size_t width, size_t count)
 {
-    return Route == Schedule::Block
-            ? kTransposeBlockBytes / planesPerGroup(width)
-            : count;
+    if (width == 8) {
+        // Multiple blocks can share the pointers of a long range.
+        return std::min(count, kTransposeWideRangeElts);
+    }
+    const size_t group = planesPerGroup(width);
+    const bool packed  = width == 2 || usesTransposeSplitStaging(width);
+    const size_t maxRun =
+            (packed ? kTransposeWarpBytes : kTransposeFallbackWarpBytes)
+            / group;
+    if (count <= maxRun) {
+        return count;
+    }
+    const size_t tile = kTransposeBlockBytes / group;
+    // Balance the last few vector tiles instead of scheduling a separate
+    // block with only a handful of elements. Starts remain packet-aligned.
+    if (packed && count - maxRun < tile) {
+        const size_t alignment = detail::kTransposeStageAlignment;
+        return ceilDiv(ceilDiv(count, 2), alignment) * alignment;
+    }
+    return tile;
 }
 
-template <Schedule Route>
+template <bool Width8>
 ZL_Report measureRuns(
         poly::span<const CodecRunInfo> runs,
         ShardMeasure& measure)
@@ -90,22 +100,43 @@ ZL_Report measureRuns(
         }
         const size_t width = run.inputs.size();
         const size_t group = planesPerGroup(width);
+        const size_t tile  = eltsPerRange(width, count);
+        const size_t tiles = ceilDiv(count, tile);
         size_t ranges;
         ZL_ERR_IF(
-                ZL_overflowMulST(
-                        ceilDiv(count, eltsPerRange<Route>(width, count)),
-                        ceilDiv(width, group),
-                        &ranges)
+                ZL_overflowMulST(tiles, ceilDiv(width, group), &ranges)
                         || ranges > UINT32_MAX - measure.scratch.numDescriptors,
                 temporaryLibraryLimitation);
         measure.scratch.numDescriptors += ranges;
         measure.values[kMaxPlanes] =
                 std::max<uint64_t>(measure.values[kMaxPlanes], group);
+        if constexpr (Width8) {
+            // Count the work available to blocks, not the number of pointer
+            // records that describe it. A coarse range can keep many blocks
+            // busy even in a batch where most runs are short.
+            if (count > kTransposeWarpBytes / 8) {
+                measure.values[kTiled] +=
+                        ceilDiv(count, kTransposeBlockBytes / 8);
+            }
+        } else if (tiles > 1) {
+            measure.values[kTiled] += ranges;
+        }
+        if (count > kTransposeFallbackWarpBytes / group) {
+            measure.values[kHeavy] += ranges;
+        }
+        if constexpr (Width8) {
+            measure.values[kShape] = std::max<uint64_t>(
+                    measure.values[kShape], std::min(count, tile));
+        } else {
+            measure.values[kShape] |= width == 2 ? kWidth2
+                    : width == 4                 ? kWidth4
+                                                 : kOther;
+        }
     }
     return ZL_returnSuccess();
 }
 
-template <Schedule Route, bool Staged>
+template <bool Width8>
 ZL_Report chooseLaunch(
         poly::span<const ShardMeasure> shards,
         BatchChoices& choices)
@@ -113,6 +144,9 @@ ZL_Report chooseLaunch(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     size_t count     = 0;
     size_t maxPlanes = 0;
+    uint64_t tiled   = 0;
+    size_t heavy     = 0;
+    size_t shape     = 0;
     for (const auto& shard : shards) {
         ZL_ERR_IF_GT(
                 shard.scratch.numDescriptors, UINT32_MAX - count, allocation);
@@ -122,12 +156,42 @@ ZL_Report chooseLaunch(
                 logicError);
         count += shard.scratch.numDescriptors;
         maxPlanes = std::max<size_t>(maxPlanes, shard.values[kMaxPlanes]);
+        tiled += shard.values[kTiled];
+        heavy += shard.values[kHeavy];
+        if constexpr (Width8) {
+            shape = std::max<size_t>(shape, shard.values[kShape]);
+        } else {
+            shape |= shard.values[kShape];
+        }
     }
-    choices                 = {};
-    choices.values[kBlock]  = Route == Schedule::Block;
-    choices.values[kStaged] = Staged;
-    choices.descriptorSize  = sizeof(Descriptor) + maxPlanes * sizeof(PlanePtr);
-    choices.alignment       = alignof(Descriptor);
+    choices = {};
+    // A block gives large slices more lanes. Dense batches with mostly
+    // short, independent ranges can keep several ranges in each block.
+    choices.values[kBlock] = tiled >= ceilDiv(count, 4)
+            || (count <= 1024 && heavy >= ceilDiv(count, 2));
+    if constexpr (Width8) {
+        const size_t blocksPerRange = ceilDiv(shape, kTransposeBlockBytes / 8);
+        if (choices.values[kBlock] && blocksPerRange > 3) {
+            // Reserve a power-of-two group so blocks can use the same range
+            // pointers with only a shift and mask in the grid-stride loop.
+            unsigned shift = 2;
+            while (shift < kTransposeBlockTileShift
+                   && (1u << shift) < blocksPerRange) {
+                ++shift;
+            }
+            choices.values[kTileShift] = shift;
+        }
+    } else {
+        choices.values[kWidths] = shape;
+        if (shape != kWidth2 && shape != kWidth4 && shape != kOther
+            && tiled != 0) {
+            // Mixed widths use the direct decoder. Keep its long tiles
+            // distributed across blocks regardless of the other runs.
+            choices.values[kBlock] = true;
+        }
+    }
+    choices.descriptorSize = sizeof(Descriptor) + maxPlanes * sizeof(PlanePtr);
+    choices.alignment      = alignof(Descriptor);
     size_t bytes;
     ZL_ERR_IF(
             ZL_overflowMulST(count, choices.descriptorSize, &bytes),
@@ -135,7 +199,6 @@ ZL_Report chooseLaunch(
     return ZL_returnSuccess();
 }
 
-template <Schedule Route>
 ZL_Report describeRuns(
         const BatchChoices& choices,
         poly::span<const BoundCodecRun> runs,
@@ -150,14 +213,13 @@ ZL_Report describeRuns(
         if (count == 0) {
             continue;
         }
-        ZL_ERR_IF(scheduleFor(run.info) != Route, logicError);
         const size_t width = range->eltWidth;
         const size_t group = planesPerGroup(width);
         ZL_ERR_IF_LT(
                 stride,
                 sizeof(Descriptor) + group * sizeof(PlanePtr),
                 logicError);
-        const size_t tile = eltsPerRange<Route>(width, count);
+        const size_t tile = eltsPerRange(width, count);
         for (size_t first = 0; first < count;) {
             const size_t elts = std::min(tile, count - first);
             for (size_t p = 0; p < width; p += group) {
@@ -171,11 +233,14 @@ ZL_Report describeRuns(
                 };
                 const auto dstAddress =
                         reinterpret_cast<uintptr_t>(descriptor.dst_d);
-                if (width != 2 || dstAddress % alignof(uint16_t) != 0) {
-                    descriptor.flags |= kTransposeNotPacked2;
+                if (width != 2) {
+                    descriptor.flags |= kTransposeNotWidth2;
                 }
                 if (width != 8) {
                     descriptor.flags |= kTransposeNotWidth8;
+                }
+                if (width != 4) {
+                    descriptor.flags |= kTransposeNotWidth4;
                 }
                 if (dstAddress % 32 != 0) {
                     descriptor.flags |= kTransposeSkewedOutput32;
@@ -221,14 +286,29 @@ struct DescribedBatch {
 
 DescribedBatch inspectDescriptors(
         poly::span<const std::byte> descriptors_h,
-        size_t stride)
+        const BatchChoices& choices)
 {
+    const auto stride = choices.descriptorSize;
+    const auto count  = static_cast<uint32_t>(descriptors_h.size() / stride);
+    if (choices.values[kWidths] == kWidth2) {
+        return { count, kTransposeNotWidth4 | kTransposeNotWidth8 };
+    }
+    if (choices.values[kWidths] != 0 && choices.values[kWidths] != kWidth4) {
+        return { count,
+                 kTransposeNotWidth2 | kTransposeNotWidth4
+                         | kTransposeNotWidth8 };
+    }
     uint8_t flags = 0;
     for (size_t offset = 0; offset < descriptors_h.size(); offset += stride) {
         flags |= std::to_integer<uint8_t>(
                 descriptors_h[offset + offsetof(Descriptor, flags)]);
+        constexpr uint8_t boundedShifted =
+                kTransposeNeedsBounded | kTransposeSkewedPlanes;
+        if ((flags & boundedShifted) == boundedShifted) {
+            break;
+        }
     }
-    return { static_cast<uint32_t>(descriptors_h.size() / stride), flags };
+    return { count, flags };
 }
 
 TransposeSplitLaunch
@@ -238,7 +318,7 @@ planBatch(const BatchChoices& choices, DescribedBatch batch, bool wideStores)
             batch.count,
             batch.flags,
             choices.values[kBlock] ? Schedule::Block : Schedule::Warp,
-            choices.values[kStaged] != 0,
+            static_cast<unsigned>(choices.values[kTileShift]),
             wideStores);
 }
 
@@ -272,7 +352,7 @@ ZL_Report launchRuns(
 
     try {
         const auto cudaStream = static_cast<cudaStream_t>(stream);
-        const auto batch      = inspectDescriptors(descriptors_h, stride);
+        const auto batch      = inspectDescriptors(descriptors_h, choices);
         const auto launch     = planBatch(choices, batch, AllowWideStores);
         ZL_CUDA_CHECK(cudaMemcpyAsync(
                 scratch_d,
@@ -293,14 +373,14 @@ ZL_Report launchRuns(
     return ZL_returnSuccess();
 }
 
-template <Schedule Route, bool Staged, bool AllowWideStores>
+template <bool Width8, bool AllowWideStores>
 constexpr DecodeKernel kernel(const char* name)
 {
     return { .name     = name,
-             .accepts  = accepts<Route, Staged>,
-             .measure  = measureRuns<Route>,
-             .choose   = chooseLaunch<Route, Staged>,
-             .describe = describeRuns<Route>,
+             .accepts  = accepts<Width8>,
+             .measure  = measureRuns<Width8>,
+             .choose   = chooseLaunch<Width8>,
+             .describe = describeRuns,
              .launch   = launchRuns<AllowWideStores> };
 }
 
@@ -308,12 +388,8 @@ template <bool AllowWideStores>
 poly::span<const DecodeKernel> kernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        kernel<Schedule::Warp, true, AllowWideStores>(
-                "transpose_split.staged_warp.cuda"),
-        kernel<Schedule::Block, true, AllowWideStores>(
-                "transpose_split.staged_block.cuda"),
-        kernel<Schedule::Warp, false, false>("transpose_split.warp.cuda"),
-        kernel<Schedule::Block, false, false>("transpose_split.block.cuda"),
+        kernel<true, AllowWideStores>("transpose_split.8.cuda"),
+        kernel<false, false>("transpose_split.cuda"),
     };
     return kKernels;
 }
@@ -326,9 +402,7 @@ TransposeSplitLaunch planDescribedTransposeSplitLaunch(
         bool wideStores)
 {
     return planBatch(
-            choices,
-            inspectDescriptors(descriptors_h, choices.descriptorSize),
-            wideStores);
+            choices, inspectDescriptors(descriptors_h, choices), wideStores);
 }
 
 std::optional<bool> queryTransposeSplitWideStores(int ordinal)

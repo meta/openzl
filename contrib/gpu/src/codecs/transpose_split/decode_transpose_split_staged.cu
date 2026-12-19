@@ -108,65 +108,65 @@ __device__ __forceinline__ Packet readSlice(const Packet* slice, unsigned lane)
 }
 
 template <unsigned Width>
-__device__ __noinline__ void decodeBoundedStaged(
-        const TransposeSplitRange& run,
-        size_t planeOffset,
-        Packet* tile,
-        unsigned lane)
+__device__ __forceinline__ uint32_t
+directPlaneWord(const uint8_t* src_d, size_t elt, size_t count)
 {
-    constexpr unsigned kLanesPerPlane = kWarpSize / Width;
-    constexpr unsigned kSliceElts     = kSliceBytes / Width;
-    constexpr unsigned kLaneElts      = sizeof(Packet) / Width;
-    const auto* plane_d = run.planes_d[lane / kLanesPerPlane] + planeOffset;
-    const unsigned firstByte = (lane % kLanesPerPlane) * sizeof(Packet);
-    const unsigned firstElt  = lane * kLaneElts;
-    const bool alignedDst =
-            reinterpret_cast<uintptr_t>(run.dst_d) % alignof(Packet) == 0;
+    if constexpr (Width == 4) {
+        return transposeSplitPlaneWord(src_d, elt, count);
+    } else {
+        return uint32_t{ src_d[elt] } | (uint32_t{ src_d[elt + 1] } << 8);
+    }
+}
 
-    for (size_t first = 0; first < run.numElts;) {
-        const unsigned elts = static_cast<unsigned>(
-                min(run.numElts - first, size_t{ kSliceElts }));
-        if (firstByte < elts) {
-            const auto* src_d = plane_d + first + firstByte;
-            const unsigned bytes =
-                    min(elts - firstByte, unsigned(sizeof(Packet)));
-            if (bytes == sizeof(Packet)
-                && reinterpret_cast<uintptr_t>(src_d) % alignof(Packet) == 0) {
-                queueCopy(tile + lane, src_d);
-            } else {
-                // Fill the last shared packet, but only load bytes in the
-                // plane. readSlice may use a full word for its last field.
-                uint32_t words[4]{};
+template <unsigned Width>
+__device__ __noinline__ void
+decodeDirect(const TransposeSplitRange& run, size_t planeOffset, unsigned lane)
+{
+    const size_t bytes = run.numElts * Width;
+    const size_t first =
+            min(bytes,
+                (0 - reinterpret_cast<uintptr_t>(run.dst_d)) % sizeof(Packet));
+    const size_t packets = (bytes - first) / sizeof(Packet);
+    if (packets != 0) {
+        const unsigned rotation = first % Width;
+        const uint8_t* shiftedPlanes_d[Width];
+        // An aligned store can start in the middle of a record. Visit the
+        // planes in output-byte order, advancing the wrapped planes one elt.
 #pragma unroll
-                for (unsigned b = 0; b < sizeof(Packet); ++b) {
-                    if (b < bytes) {
-                        words[b / 4] |= uint32_t{ src_d[b] } << (8 * (b % 4));
-                    }
-                }
-                tile[lane] = make_uint4(words[0], words[1], words[2], words[3]);
+        for (unsigned p = 0; p < Width; ++p) {
+            shiftedPlanes_d[p] = run.planes_d[(p + rotation) % Width]
+                    + planeOffset + (p + rotation) / Width;
+        }
+        auto* const dst_d = reinterpret_cast<Packet*>(run.dst_d + first);
+        for (size_t packet = lane; packet < packets; packet += kWarpSize) {
+            const size_t elt =
+                    first / Width + packet * (sizeof(Packet) / Width);
+            uint32_t words[Width];
+#pragma unroll
+            for (unsigned p = 0; p < Width; ++p) {
+                words[p] = directPlaneWord<Width>(
+                        shiftedPlanes_d[p],
+                        elt,
+                        run.numElts - (p + rotation) / Width);
+            }
+            const uint2 lo =
+                    packTwo<0x5140>(words[0], words[1], words[2], words[3]);
+            if constexpr (Width == 4) {
+                const auto hi =
+                        packTwo<0x7362>(words[0], words[1], words[2], words[3]);
+                dst_d[packet] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                const auto hi =
+                        packTwo<0x5140>(words[4], words[5], words[6], words[7]);
+                dst_d[packet] = make_uint4(lo.x, hi.x, lo.y, hi.y);
             }
         }
-        __pipeline_commit();
-        finishStage<0>();
-        if (firstElt < elts) {
-            const Packet packet  = readSlice<Width>(tile, lane);
-            auto* dst_d          = run.dst_d + (first + firstElt) * Width;
-            const unsigned bytes = min(elts - firstElt, kLaneElts) * Width;
-            if (alignedDst && bytes == sizeof(Packet)) {
-                *reinterpret_cast<Packet*>(dst_d) = packet;
-            } else {
-                const auto* packetBytes =
-                        reinterpret_cast<const uint8_t*>(&packet);
-#pragma unroll
-                for (unsigned b = 0; b < sizeof(Packet); ++b) {
-                    if (b < bytes) {
-                        dst_d[b] = packetBytes[b];
-                    }
-                }
-            }
-        }
-        __syncwarp(kFullWarp);
-        first += elts;
+    }
+    const size_t body = packets * sizeof(Packet);
+    for (size_t edge = lane; edge < bytes - body; edge += kWarpSize) {
+        const size_t byte = edge < first ? edge : edge + body;
+        run.dst_d[byte] =
+                run.planes_d[byte % Width][planeOffset + byte / Width];
     }
 }
 
@@ -183,7 +183,7 @@ __device__ __forceinline__ void decodeStaged(
     if constexpr (!BulkOnly) {
         if (end == 0
             || reinterpret_cast<uintptr_t>(run.dst_d) % alignof(Packet) != 0) {
-            decodeBoundedStaged<Width>(run, planeOffset, tile, lane);
+            decodeDirect<Width>(run, planeOffset, lane);
             return;
         }
     }
@@ -347,7 +347,7 @@ __device__ __forceinline__ void decodeShiftedStaged(
     if constexpr (!BulkOnly) {
         if (run.numElts < guard + sizeof(Packet)
             || reinterpret_cast<uintptr_t>(run.dst_d) % alignof(Packet) != 0) {
-            decodeBoundedStaged<Width>(run, planeOffset, slot, lane);
+            decodeDirect<Width>(run, planeOffset, lane);
             return;
         }
     }
@@ -405,21 +405,15 @@ __device__ __forceinline__ void decodeStagedRange(
         TransposeSplitRange run,
         Packet* tile,
         unsigned lane,
-        unsigned warp)
+        unsigned warp,
+        unsigned tileShift)
 {
     size_t planeOffset = 0;
     if constexpr (Block) {
-        // The CTA owns one tile, but each warp keeps its private pipeline
-        // and a contiguous, alignment-preserving slice of that tile.
-        constexpr unsigned kSliceElts = kTransposeBlockBytes
-                / (kTransposeBlockThreads / kWarpSize) / Width;
-        static_assert(kSliceElts % alignof(Packet) == 0);
-        planeOffset = warp * kSliceElts;
-        if (planeOffset >= run.numElts) {
+        planeOffset = transposeSplitBlockWarpRange<Width>(run, tileShift, warp);
+        if (run.numElts == 0) {
             return;
         }
-        run.numElts = min(run.numElts - planeOffset, size_t{ kSliceElts });
-        run.dst_d += planeOffset * Width;
     }
     if constexpr (Shifted) {
         decodeShiftedStaged<Width, BulkOnly>(run, planeOffset, tile, lane);
@@ -428,9 +422,10 @@ __device__ __forceinline__ void decodeStagedRange(
     }
 }
 
-template <bool Block, bool Shifted, bool BulkOnly>
+template <unsigned Width, bool Block, bool Shifted, bool BulkOnly>
 __global__ void transposeSplitStagedKernel(
-        TransposeSplitDescriptors descriptors)
+        TransposeSplitDescriptors descriptors,
+        unsigned tileShift)
 {
     extern __shared__ Packet tiles[];
     constexpr unsigned packets = Shifted ? kShiftedTilePackets : kTilePackets;
@@ -438,18 +433,26 @@ __global__ void transposeSplitStagedKernel(
     const unsigned warp        = threadIdx.x / kWarpSize;
     const unsigned ranges      = Block ? 1 : blockDim.x / kWarpSize;
     Packet* const tile         = tiles + warp * 2 * packets;
-    for (size_t i = size_t{ blockIdx.x } * ranges + (Block ? 0 : warp);
+    const unsigned shift       = Block && Width == 8 ? tileShift : 0;
+    const unsigned group       = blockIdx.x >> shift;
+    const unsigned groups      = gridDim.x >> shift;
+    for (size_t i = size_t{ group } * ranges + (Block ? 0 : warp);
          i < descriptors.count;
-         i += size_t{ gridDim.x } * ranges) {
+         i += size_t{ groups } * ranges) {
         const auto run = transposeSplitRange(transposeSplitAt(descriptors, i));
-        if (run.eltWidth == 4) {
-            decodeStagedRange<4, Block, Shifted, BulkOnly>(
-                    run, tile, lane, warp);
-        } else {
-            decodeStagedRange<8, Block, Shifted, BulkOnly>(
-                    run, tile, lane, warp);
-        }
+        decodeStagedRange<Width, Block, Shifted, BulkOnly>(
+                run, tile, lane, warp, shift);
     }
+}
+
+template <unsigned Width, bool Shifted>
+auto stagedKernelFor(bool block, bool bulkOnly)
+{
+    if (block) {
+        return transposeSplitStagedKernel<Width, true, Shifted, false>;
+    }
+    return bulkOnly ? transposeSplitStagedKernel<Width, false, Shifted, true>
+                    : transposeSplitStagedKernel<Width, false, Shifted, false>;
 }
 
 } // namespace
@@ -461,25 +464,11 @@ void detail::launchStagedTransposeSplit(
 {
     const bool block       = launch.schedule == TransposeSplitSchedule::Block;
     const bool shifted     = launch.path == TransposeSplitPath::Shifted;
-    const auto kernel      = block
-                 ? (shifted ? transposeSplitStagedKernel<true, true, false>
-                            : transposeSplitStagedKernel<true, false, false>)
-                 : (shifted ? (launch.bulkOnly ? transposeSplitStagedKernel<
-                                                         false,
-                                                         true,
-                                                         true>
-                                               : transposeSplitStagedKernel<
-                                                         false,
-                                                         true,
-                                                         false>)
-                            : (launch.bulkOnly ? transposeSplitStagedKernel<
-                                                         false,
-                                                         false,
-                                                         true>
-                                               : transposeSplitStagedKernel<
-                                                         false,
-                                                         false,
-                                                         false>));
+    const auto kernel      = launch.width8
+                 ? (shifted ? stagedKernelFor<8, true>(block, launch.bulkOnly)
+                            : stagedKernelFor<8, false>(block, launch.bulkOnly))
+                 : (shifted ? stagedKernelFor<4, true>(block, launch.bulkOnly)
+                            : stagedKernelFor<4, false>(block, launch.bulkOnly));
     const unsigned warps   = launch.threads / kWarpSize;
     const unsigned packets = shifted ? kShiftedTilePackets : kTilePackets;
     ZL_CUDA_CHECK(launchKernel(
@@ -488,7 +477,8 @@ void detail::launchStagedTransposeSplit(
             launch.threads,
             2 * packets * sizeof(Packet) * warps,
             stream,
-            descriptors));
+            descriptors,
+            launch.blockTileShift));
 }
 
 } // namespace openzl::gpu
