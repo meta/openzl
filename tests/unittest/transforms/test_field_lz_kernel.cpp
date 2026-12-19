@@ -162,6 +162,41 @@ TEST_P(FieldLzDecodeTest, ZeroOffsetIsRejected)
     }
 }
 
+// An empty input may come with a NULL pointer (e.g. a typed ref created from
+// NULL with 0 elements). The compressor must not hand it to the match finder.
+TEST_P(FieldLzDecodeTest, EmptyNullInput)
+{
+    size_t const eltWidth = GetParam();
+    for (int level : { 1, 3 }) {
+        uint8_t literals[8];
+        uint16_t tokens[1];
+        uint32_t offsets[1], extraLiteralLengths[1], extraMatchLengths[1];
+        ZL_FieldLz_OutSequences out = {
+            .literalElts           = literals,
+            .nbLiteralElts         = 1,
+            .literalEltsCapacity   = 0,
+            .tokens                = tokens,
+            .nbTokens              = 1,
+            .offsets               = offsets,
+            .nbOffsets             = 1,
+            .extraLiteralLengths   = extraLiteralLengths,
+            .nbExtraLiteralLengths = 1,
+            .extraMatchLengths     = extraMatchLengths,
+            .nbExtraMatchLengths   = 1,
+            .sequencesCapacity     = 0,
+        };
+        std::vector<std::unique_ptr<uint8_t[]>> buffers;
+        ZL_Report const ret = ZS2_FieldLz_compress(
+                &out, nullptr, 0, eltWidth, level, { testAlloc, &buffers });
+        ASSERT_FALSE(ZL_isError(ret)) << "level=" << level;
+        EXPECT_EQ(out.nbLiteralElts, 0u);
+        EXPECT_EQ(out.nbTokens, 0u);
+        EXPECT_EQ(out.nbOffsets, 0u);
+        EXPECT_EQ(out.nbExtraLiteralLengths, 0u);
+        EXPECT_EQ(out.nbExtraMatchLengths, 0u);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(
         FieldLzDecodeTest,
         FieldLzDecodeTest,
