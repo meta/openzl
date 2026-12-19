@@ -59,6 +59,7 @@ cpp_library(
         "cuda_kernel_table.cpp",
     ],
     headers = relative_headers([
+        "cuda_capability_cache.hpp",
         "cuda_decode_status.hpp",
         "cuda_kernel_table.hpp",
         "cuda_device.hpp",

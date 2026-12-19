@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -19,6 +20,7 @@
 
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 
 namespace openzl::gpu {
@@ -50,6 +52,37 @@ int currentDevice()
     int device = 0;
     ZL_CUDA_CHECK(cudaGetDevice(&device));
     return device;
+}
+
+TEST(CudaDeviceTest, CachesCapabilityPerOrdinal)
+{
+    detail::CudaCapabilityCache cache;
+    std::array queries{ 0, 0 };
+    const auto query = [&](int ordinal) -> std::optional<bool> {
+        ++queries.at(static_cast<size_t>(ordinal));
+        return ordinal == 1;
+    };
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        EXPECT_TRUE(cache.supports(1, query));
+        EXPECT_FALSE(cache.supports(0, query));
+    }
+    EXPECT_EQ(queries, (std::array{ 1, 1 }));
+}
+
+TEST(CudaDeviceTest, RetriesAFailedCapabilityQuery)
+{
+    detail::CudaCapabilityCache cache;
+    int queries      = 0;
+    const auto query = [&](int) -> std::optional<bool> {
+        if (++queries == 1) {
+            return std::nullopt;
+        }
+        return true;
+    };
+    EXPECT_FALSE(cache.supports(0, query));
+    EXPECT_TRUE(cache.supports(0, query));
+    EXPECT_TRUE(cache.supports(0, query));
+    EXPECT_EQ(queries, 2);
 }
 
 TEST(CudaDeviceTest, CopiesEveryNonEmptyRegion)

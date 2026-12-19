@@ -387,6 +387,12 @@ struct DeviceKernelTable {
     DecodeKernelTable decode{};
     UtilityKernelTable utility{};
 
+    ZL_Report chooseDecodeShards(
+            poly::span<const CodecRunInfo> runs,
+            std::vector<DecodeShard>& shards) const;
+
+    const DecodeKernel* utilityKernel(UtilityKernel kind) const;
+
     /// The entry of @p kind in @c utility.
     std::optional<DecodeKernel>& operator[](UtilityKernel kind)
     {

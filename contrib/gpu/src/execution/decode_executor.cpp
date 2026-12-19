@@ -117,7 +117,7 @@ std::vector<size_t> readyAfterOf(const PlannedDecode& decode)
  * (@c PlannedShard::launchFirst), which no report needs.
  */
 ZL_Report addCheckShards(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums,
         PlannedDecode& decode,
@@ -232,7 +232,7 @@ ZL_Report addCheckShards(
         while (end < placed.size() && !byShard(first, placed.at(end))) {
             ++end;
         }
-        const DecodeKernel* const kernel = device.utilityKernel(first.kind);
+        const DecodeKernel* const kernel = kernels.utilityKernel(first.kind);
         ZL_ERR_IF_NULL(
                 kernel,
                 temporaryLibraryLimitation,
@@ -274,7 +274,7 @@ ZL_Report addCheckShards(
 }
 
 Result<PlannedDecode> planExecution(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums,
         size_t* failedChunk)
@@ -295,12 +295,12 @@ Result<PlannedDecode> planExecution(
     ZL_ERR_IF_ERR(info.report());
     decode.info = std::move(info).value();
     Result<std::vector<PlannedShard>> shards =
-            planDecodeShards(device, schedule.value(), decode.info);
+            planDecodeShards(kernels, schedule.value(), decode.info);
     ZL_ERR_IF_ERR(shards.report());
     decode.shards = std::move(shards).value();
     if (!checksums.empty()) {
-        ZL_ERR_IF_ERR(
-                addCheckShards(device, chunks, checksums, decode, failedChunk));
+        ZL_ERR_IF_ERR(addCheckShards(
+                kernels, chunks, checksums, decode, failedChunk));
     }
     for (size_t begin = 0; begin < decode.shards.size();) {
         const size_t wave = decode.shards.at(begin).wave;
@@ -803,14 +803,14 @@ ZL_Report launchMerged(
 } // namespace
 
 Result<PlannedDecode> planDecodeExecution(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums,
         size_t* failedChunk)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return planExecution(device, chunks, checksums, failedChunk);
+        return planExecution(kernels, chunks, checksums, failedChunk);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }

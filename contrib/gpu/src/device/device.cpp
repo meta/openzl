@@ -146,7 +146,7 @@ ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
     ZL_ERR_IF_ERR(device().doFork(native_, count, natives));
     ZL_ASSERT_EQ(natives.size(), count);
     for (void* const native : natives) {
-        forked.push_back(Stream{ device(), native });
+        forked.push_back(Stream{ device(), native, kernelTable() });
     }
     branches = std::move(forked);
     return ZL_returnSuccess();
@@ -158,18 +158,16 @@ ZL_Report Stream::join(poly::span<const Stream> branches) const noexcept
 }
 
 Device::Device(DeviceKernelTable kernels) noexcept
-        : decodeKernels_{ std::move(kernels.decode) },
-          utilityKernels_{ std::move(kernels.utility) }
+        : kernels_{ std::move(kernels) }
 {
 }
 
 ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (native != nullptr) {
-        ZL_ERR_IF_ERR(doCheckStream(native));
-    }
-    stream = Stream{ *this, native };
+    const DeviceKernelTable* kernels = &kernelTable();
+    ZL_ERR_IF_ERR(doBindStream(native, kernels));
+    stream = Stream{ *this, native, *kernels };
     return ZL_returnSuccess();
 }
 
@@ -177,19 +175,36 @@ ZL_Report Device::chooseDecodeShards(
         poly::span<const CodecRunInfo> runs,
         std::vector<DecodeShard>& shards) const
 {
-    return openzl::gpu::chooseDecodeShards(decodeKernels_, runs, shards);
+    return kernelTable().chooseDecodeShards(runs, shards);
 }
 
 const DecodeKernel* Device::utilityKernel(UtilityKernel kind) const
 {
+    return kernelTable().utilityKernel(kind);
+}
+
+ZL_Report DeviceKernelTable::chooseDecodeShards(
+        poly::span<const CodecRunInfo> runs,
+        std::vector<DecodeShard>& shards) const
+{
+    return openzl::gpu::chooseDecodeShards(decode, runs, shards);
+}
+
+const DecodeKernel* DeviceKernelTable::utilityKernel(UtilityKernel kind) const
+{
     const std::optional<DecodeKernel>& kernel =
-            utilityKernels_.at(static_cast<size_t>(kind));
+            utility.at(static_cast<size_t>(kind));
     return kernel.has_value() ? &*kernel : nullptr;
 }
 
 ZL_Report Device::doCheckStream(void*)
 {
     return ZL_returnSuccess();
+}
+
+ZL_Report Device::doBindStream(void* native, const DeviceKernelTable*&)
+{
+    return native == nullptr ? ZL_returnSuccess() : doCheckStream(native);
 }
 
 ZL_Report

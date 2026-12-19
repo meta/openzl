@@ -103,13 +103,14 @@ struct ChunkChecksums {
 };
 
 /**
- * Plans, schedules, and lays out stream storage for @p chunks on @p device.
+ * Plans, schedules, and lays out stream storage for @p chunks using @p kernels.
  *
  * Selects a kernel for every codec run and measures each shard without
  * allocating device memory. Batch scratch is sized later by
  * @c mergeDecodeShards.
  *
- * @param device Target device; must outlive the returned @c PlannedDecode.
+ * @param kernels Target kernel table; must outlive the returned @c
+ * PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
  * @param checksums Empty, or the checksums of each chunk. Each check reports
  * at its chunk's stage in core's decode order (see @c reportRankOf), so the
@@ -128,10 +129,21 @@ struct ChunkChecksums {
  * first planning, scheduling, binding, storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums = {},
         size_t* failedChunk                        = nullptr);
+
+/// Plans using the device's baseline table when no stream is bound.
+inline Result<PlannedDecode> planDecodeExecution(
+        const Device& device,
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums = {},
+        size_t* failedChunk                        = nullptr)
+{
+    return planDecodeExecution(
+            device.kernelTable(), chunks, checksums, failedChunk);
+}
 
 /// Identifies one shard within a list of planned decodes.
 struct ShardRef {
