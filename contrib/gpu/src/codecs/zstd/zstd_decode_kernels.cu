@@ -1976,7 +1976,7 @@ blockLiterals(const ZstdFrame& f, const BlockDesc& b)
 
 /// Indices into `Pipeline::counters_d`.
 enum : int {
-    kCountSeqBlocks   = 0,  // entries of `seqBlocks`
+    kCountLongSeq     = 0,  // long streams at the start of `seqBlocks`
     kCountLitBlocks   = 1,  // entries of `litBlocks`
     kCountFallback    = 2,  // entries of `fallback`
     kCursorLit        = 3,  // next `litBlocks` entry for a literals warp
@@ -1987,6 +1987,7 @@ enum : int {
     kCursorPlace      = 8,  // next `placeBlocks` entry for a placement warp
     kCursorJumpBlock  = 9,  // next `seqBlocks` entry for a pointer-jump CTA
     kCursorJumpTile   = 10, // next tile of the pointer-jump resolution
+    kCountShortSeq    = 11, // short streams at the end of `seqBlocks`
     kNumCounters      = 16,
 };
 
@@ -2014,6 +2015,23 @@ struct Pipeline {
     uint32_t totalBlocks;    // entries of blocks_d
     uint64_t totalSeqs;      // entries of seqs_d
 };
+
+/// A long sequence stream can amortize the cost of expanding the tables.
+constexpr uint32_t kLongSeqMin = 4096;
+
+/// The scan appends each block at most once, so the two lists cannot overlap.
+/// Read the long streams first, then the short ones in insertion order.
+__device__ inline uint32_t seqBlockAt(const Pipeline& pl, uint32_t i)
+{
+    const uint32_t n    = pl.counters_d[kCountLongSeq];
+    const uint32_t slot = i < n ? i : pl.totalBlocks - 1 - (i - n);
+    return pl.seqBlocks_d[slot];
+}
+
+__device__ inline uint32_t seqWorkCount(const uint32_t* counters)
+{
+    return counters[kCountLongSeq] + counters[kCountShortSeq];
+}
 
 /// Largest block count of a pipeline launch, because the work lists hold
 /// 32-bit block indexes.
@@ -2288,7 +2306,11 @@ __device__ void scanFrame(
                 }
                 b.seqStart = seqUsed;
                 seqUsed += nbSeq;
-                pl.seqBlocks_d[atomicAdd(&pl.counters_d[kCountSeqBlocks], 1u)] =
+                const bool isLong   = nbSeq >= kLongSeqMin;
+                const uint32_t rank = atomicAdd(
+                        &pl.counters_d[isLong ? kCountLongSeq : kCountShortSeq],
+                        1u);
+                pl.seqBlocks_d[isLong ? rank : pl.totalBlocks - 1 - rank] =
                         blockBase + n;
                 if (nbSeq <= kPlaceMaxSeq && lit.size >= kPlaceMinLiterals) {
                     b.placed = 1;
@@ -2395,10 +2417,12 @@ __global__ void __launch_bounds__(kBaseThreads) frameBasesKernel(
     }
 }
 
-/// Blocks per CTA in the sequence decode kernel: one lane per block. Few
-/// lanes per warp keep the lanes of a warp close in sequence count, and give
-/// each SM several warps.
+/// A long work list uses one lane per block. Limit the number of lanes
+/// so that several sets of tables fit on each SM.
 constexpr int kSeqLanes = 8;
+
+/// Cap the number of wide tables by the number of SMs on the device.
+constexpr uint32_t kWideBlocksPerSM = 4;
 
 /// 16-bit FSE cells of one lane (buildFseTableX): LL, then OF, then ML, each
 /// at its largest size.
@@ -2609,13 +2633,36 @@ __device__ bool decodeLaneBlock(
     return ok && matchBytes <= blockMax - b.litSize;
 }
 
-__global__ void __launch_bounds__(kSeqLanes) decodeSeqBlocksKernel(
+__device__ inline void decodeWideBlock(
+        const ZstdFrame* frames,
+        Pipeline pl,
+        uint32_t* statuses,
+        FailureOutputs failure,
+        uint8_t* smem);
+
+__global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
         const ZstdFrame* __restrict__ frames,
         Pipeline pl,
         uint32_t* __restrict__ statuses,
-        FailureOutputs failure)
+        FailureOutputs failure,
+        uint32_t wideLimit)
 {
     extern __shared__ __align__(16) uint8_t smem[];
+    const uint32_t count     = seqWorkCount(pl.counters_d);
+    const uint32_t longCount = pl.counters_d[kCountLongSeq];
+    // Use one warp per stream for short lists. On longer lists, give
+    // long streams their own warps only if at least half of the grid
+    // remains for the compact tables.
+    const bool split    = longCount <= min(wideLimit, gridDim.x / 2);
+    const uint32_t wide = count <= wideLimit ? count : (split ? longCount : 0);
+    if (blockIdx.x < wide) {
+        decodeWideBlock(frames, pl, statuses, failure, smem);
+        return;
+    }
+    const uint64_t first = wide + (uint64_t)(blockIdx.x - wide) * kSeqLanes;
+    if (first >= count) {
+        return;
+    }
     SeqCodeTables& codes = *reinterpret_cast<SeqCodeTables*>(smem);
     for (int i = static_cast<int>(threadIdx.x); i <= kMaxLLSymbol;
          i += static_cast<int>(blockDim.x)) {
@@ -2626,6 +2673,9 @@ __global__ void __launch_bounds__(kSeqLanes) decodeSeqBlocksKernel(
         codes.ml[i] = kMLCode[i];
     }
     __syncthreads();
+    if (threadIdx.x >= kSeqLanes) {
+        return;
+    }
     uint16_t* const llT =
             reinterpret_cast<uint16_t*>(smem + kSeqKernelCodeBytes)
             + (size_t)threadIdx.x * kLaneTableCells;
@@ -2633,10 +2683,9 @@ __global__ void __launch_bounds__(kSeqLanes) decodeSeqBlocksKernel(
     uint16_t* const mlT = ofT + kLaneOFCells;
     int16_t norm[kMaxMLSymbol + 1];
     uint16_t symbolNext[kMaxMLSymbol + 1];
-    const uint32_t count = pl.counters_d[kCountSeqBlocks];
-    for (uint32_t w = blockIdx.x * blockDim.x + threadIdx.x; w < count;
-         w += gridDim.x * blockDim.x) {
-        const uint32_t gb = pl.seqBlocks_d[w];
+    for (uint64_t w = first + threadIdx.x; w < count;
+         w += (uint64_t)(gridDim.x - wide) * kSeqLanes) {
+        const uint32_t gb = seqBlockAt(pl, (uint32_t)w);
         const uint32_t fi = pl.blocks_d[gb].frame;
         if (!frameOkForBlock(statuses[fi])) {
             continue;
@@ -3314,14 +3363,20 @@ __global__ void __launch_bounds__(kWarp, 16) executeFramesKernel(
 /// Published sequence count after a decode error.
 constexpr uint32_t kPublishError = 0xFFFFFFFFu;
 
+/// One expanded table per sequence code. Both warp decoders use this layout.
+struct WideSeqTables {
+    uint2 llCells[1 << kMaxLLTableLog];
+    uint2 mlCells[1 << kMaxMLTableLog];
+    uint32_t ofCells[1 << kMaxOFTableLog];
+};
+static_assert(sizeof(WideSeqTables) <= seqKernelSmemBytes(kSeqLanes));
+
 /// Shared memory of one CTA of the two-warp kernel.
 struct TwoWarpSmem {
     uint8_t window[kWindowBytes];             // executor
     uint16_t hufTable[1 << kHufFastTableLog]; // executor, or HufCanonical
     HufBuildScratch hufScratch;               // executor
-    uint2 llCells[1 << kMaxLLTableLog];       // decoder, see expandWideTable
-    uint2 mlCells[1 << kMaxMLTableLog];       // decoder
-    uint32_t ofCells[1 << kMaxOFTableLog];    // decoder
+    WideSeqTables tables;
     uint32_t published; // sequence slots of the frame that the decoder wrote
     uint32_t abort;     // set by the executor after an error
 };
@@ -3479,13 +3534,15 @@ __device__ void expandWideTable(void* cells, SeqKind kind, int log, int lane)
 /**
  * Decodes the @p nbSeq sequences of a block on one lane with wide cells (see
  * expandWideTable), and passes each to @p sink(i, ll, ml, offset). @p rep
- * holds the resolved repeat offsets at the block start and receives the
- * final ones.
+ * holds the repeat offsets at the block start and receives the final ones.
+ * The pipeline decodes blocks independently and tags references to the
+ * initial history. The two-warp path carries resolved offsets across blocks.
  *
- * @returns false if the bitstream is not exactly consumed, or if an offset
- * reaches kRepTag. The execution checks the sizes and offsets.
+ * @returns false if the bitstream is not exactly consumed or an explicit
+ * offset reaches kRepTag. Without tags, this limit also applies to repeat
+ * offsets. Execution checks sizes and offsets.
  */
-template <typename Sink>
+template <bool kTagged, typename Sink>
 __device__ __forceinline__ bool decodeWideSequences(
         const uint8_t* seq,
         uint32_t seqSize,
@@ -3535,12 +3592,14 @@ __device__ __forceinline__ bool decodeWideSequences(
         }
         const uint32_t ll = (llc.x & 0xFFFFFF) + br.read(llBits);
 
-        const bool literal  = offsetValue > 3;
-        const uint32_t idx  = offsetValue - 1 + (ll == 0 ? 1 : 0);
-        const uint32_t repV = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0 - 1);
+        const bool literal = offsetValue > 3;
+        const uint32_t idx = offsetValue - 1 + (ll == 0 ? 1 : 0);
+        const uint32_t rep0m1 =
+                kTagged && (rep0 & kRepTag) ? rep0 + 1 : rep0 - 1;
+        const uint32_t repV = idx == 1 ? rep1 : (idx == 2 ? rep2 : rep0m1);
         const uint32_t offset =
                 literal ? offsetValue - 3 : (idx == 0 ? rep0 : repV);
-        farOffset         = farOffset || offset >= kRepTag;
+        farOffset = farOffset || ((!kTagged || literal) && offset >= kRepTag);
         const bool shift2 = literal || idx >= 2;
         const bool shift1 = literal || idx >= 1;
         rep2              = shift2 ? rep1 : rep2;
@@ -3562,6 +3621,88 @@ __device__ __forceinline__ bool decodeWideSequences(
     rep[1] = rep1;
     rep[2] = rep2;
     return !farOffset && br.exactlyConsumed();
+}
+
+/// Three lanes build the tables. All lanes expand them before lane 0 reads.
+template <int kWarp>
+__device__ inline void buildWideTables(
+        const ZstdFrame& f,
+        const BlockDesc& b,
+        WideSeqTables& sm,
+        int logs[3],
+        int lane)
+{
+    using W = WarpOps<kWarp>;
+    int log = 0;
+    if (lane < 3) {
+        const SeqKind kinds[3] = { SeqKind::literalLength,
+                                   SeqKind::offset,
+                                   SeqKind::matchLength };
+        void* const cells[3]   = { sm.llCells, sm.ofCells, sm.mlCells };
+        log                    = buildNarrowTable(
+                cells[lane],
+                TableSource{ b.mode[lane], b.tableLog[lane], b.desc[lane] },
+                kinds[lane],
+                f.src_d,
+                b.srcOff + b.cSize);
+    }
+    logs[0] = W::shfl(log, 0);
+    logs[1] = W::shfl(log, 1);
+    logs[2] = W::shfl(log, 2);
+    W::sync();
+    expandWideTable<kWarp>(sm.llCells, SeqKind::literalLength, logs[0], lane);
+    expandWideTable<kWarp>(sm.ofCells, SeqKind::offset, logs[1], lane);
+    expandWideTable<kWarp>(sm.mlCells, SeqKind::matchLength, logs[2], lane);
+}
+
+__device__ inline void decodeWideBlock(
+        const ZstdFrame* frames,
+        Pipeline pl,
+        uint32_t* statuses,
+        FailureOutputs failure,
+        uint8_t* smem)
+{
+    using W           = WarpOps<kWarpSize>;
+    const int lane    = (int)threadIdx.x;
+    const uint32_t gb = seqBlockAt(pl, blockIdx.x);
+    BlockDesc& b      = pl.blocks_d[gb];
+    const uint32_t fi = b.frame;
+    const bool ready  = lane == 0 && frameOkForBlock(statuses[fi]);
+    if (!W::shfl(ready, 0)) {
+        return;
+    }
+    const ZstdFrame f = frames[fi];
+    WideSeqTables& sm = *reinterpret_cast<WideSeqTables*>(smem);
+    int logs[3];
+    buildWideTables<kWarpSize>(f, b, sm, logs, lane);
+    if (lane != 0) {
+        return;
+    }
+    uint32_t rep[3]     = { repTag(0), repTag(1), repTag(2) };
+    uint32_t matchBytes = 0;
+    uint2* next         = pl.seqs_d + pl.seqBase_d[fi] + b.seqStart;
+    const bool ok       = decodeWideSequences<true>(
+            f.src_d + b.seqOff,
+            b.seqSize,
+            f.src_d,
+            f.src_d + f.srcSize,
+            b.nbSeq,
+            sm.llCells,
+            sm.ofCells,
+            sm.mlCells,
+            logs,
+            rep,
+            [&](uint32_t, uint32_t ll, uint32_t ml, uint32_t offset) {
+                *next++    = packSequence(ll, ml, offset);
+                matchBytes = min(matchBytes + ml, 1u << 30);
+            });
+    b.outSize     = b.litSize + matchBytes;
+    b.finalRep[0] = rep[0];
+    b.finalRep[1] = rep[1];
+    b.finalRep[2] = rep[2];
+    if (!ok || matchBytes > pl.scans_d[fi].blockSizeMax - b.litSize) {
+        writeFinalStatus(statuses, fi, ZstdFrameStatus::corruption, f, failure);
+    }
 }
 
 /**
@@ -3600,41 +3741,22 @@ __device__ void decodeFrameSequences(
         if (W::shfl(aborted, 0) != 0) {
             return;
         }
-        int log = 0;
-        if (lane < 3) {
-            const SeqKind kinds[3] = { SeqKind::literalLength,
-                                       SeqKind::offset,
-                                       SeqKind::matchLength };
-            void* const cells[3]   = { sm.llCells, sm.ofCells, sm.mlCells };
-            log                    = buildNarrowTable(
-                    cells[lane],
-                    TableSource{ b.mode[lane], b.tableLog[lane], b.desc[lane] },
-                    kinds[lane],
-                    f.src_d,
-                    b.srcOff + b.cSize);
-        }
-        const int logs[3] = { W::shfl(log, 0),
-                              W::shfl(log, 1),
-                              W::shfl(log, 2) };
-        W::sync();
-        expandWideTable<kWarp>(
-                sm.llCells, SeqKind::literalLength, logs[0], lane);
-        expandWideTable<kWarp>(sm.ofCells, SeqKind::offset, logs[1], lane);
-        expandWideTable<kWarp>(sm.mlCells, SeqKind::matchLength, logs[2], lane);
+        int logs[3];
+        buildWideTables<kWarp>(f, b, sm.tables, logs, lane);
         bool ok = true;
         if (lane == 0) {
             uint2* next          = frameSeq + b.seqStart;
             const uint32_t first = b.seqStart;
             const uint32_t nbSeq = b.nbSeq;
-            ok                   = decodeWideSequences(
+            ok                   = decodeWideSequences<false>(
                     f.src_d + b.seqOff,
                     b.seqSize,
                     f.src_d,
                     f.src_d + f.srcSize,
                     nbSeq,
-                    sm.llCells,
-                    sm.ofCells,
-                    sm.mlCells,
+                    sm.tables.llCells,
+                    sm.tables.ofCells,
+                    sm.tables.mlCells,
                     logs,
                     rep,
                     // decodeWideSequences passes i = 0, 1, ... in order, so
@@ -3917,8 +4039,8 @@ __global__ void __launch_bounds__(2 * kWarp) decodeFramesTwoWarpKernel(
 //   pointer that an earlier tile already resolved.
 //
 // A thread never waits for another thread: it reads whatever pointer is
-// there. Every pointer value that a thread can read, old or new, is a
-// position with the same byte, so a stale read only makes a chain longer.
+// there. Every pointer value that a thread can read or store, old or new, is
+// a position with the same byte, so a stale read only makes a chain longer.
 // Pointers only point down, and a literal pointer never changes, so every
 // chain ends. Frame-local: offsets are checked against the frame position
 // before any pointer is written.
@@ -3992,8 +4114,13 @@ __global__ void jumpBasesKernel(
 }
 
 /// Makes every position a literal: its own source.
-__global__ void jumpInitKernel(JumpState js)
+__global__ void jumpInitKernel(JumpState js, const uint32_t* counters)
 {
+    // Without sequences, every pointer would stay a self-pointer and the
+    // resolver would write nothing. Skip both passes over the array.
+    if (seqWorkCount(counters) == 0) {
+        return;
+    }
     const uint32_t quads = js.positions / 4;
     uint4* const ptr4    = reinterpret_cast<uint4*>(js.ptr_d);
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < quads;
@@ -4164,13 +4291,13 @@ __global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
     __shared__ uint32_t sLit[kJumpBlockWarps];
     const int lane       = static_cast<int>(threadIdx.x) % kWarp;
     const int warp       = static_cast<int>(threadIdx.x) / kWarp;
-    const uint32_t count = pl.counters_d[kCountSeqBlocks];
+    const uint32_t count = seqWorkCount(pl.counters_d);
     for (;;) {
         if (threadIdx.x == 0) {
             sWork = atomicAdd(&pl.counters_d[kCursorJumpBlock], 1u);
             sOk   = 0;
             if (sWork < count) {
-                const uint32_t fi = pl.blocks_d[pl.seqBlocks_d[sWork]].frame;
+                const uint32_t fi = pl.blocks_d[seqBlockAt(pl, sWork)].frame;
                 // Another CTA can mark the frame failed at any time, so one
                 // thread reads the status for the whole CTA.
                 sOk = frameOkForBlock(statuses[fi])
@@ -4187,7 +4314,7 @@ __global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
         if (!frameOk) {
             continue;
         }
-        const uint32_t gb       = pl.seqBlocks_d[w];
+        const uint32_t gb       = seqBlockAt(pl, w);
         const BlockDesc& b      = pl.blocks_d[gb];
         const uint32_t fi       = b.frame;
         const ZstdFrame f       = frames[fi];
@@ -4321,6 +4448,9 @@ __global__ void __launch_bounds__(kJumpThreads) jumpResolveKernel(
         JumpState js,
         const uint32_t* __restrict__ statuses)
 {
+    if (seqWorkCount(pl.counters_d) == 0) {
+        return;
+    }
     __shared__ uint32_t tileShared;
     const uint32_t numTiles = (js.positions + kJumpTile - 1) / kJumpTile;
     uint32_t* const ptr     = js.ptr_d;
@@ -4369,13 +4499,24 @@ __global__ void __launch_bounds__(kJumpThreads) jumpResolveKernel(
             if (q == g) {
                 continue;
             }
+            // Path halving: when two match hops follow q, ptr[q] skips one of
+            // them. Every value stored to a pointer is a lower position with
+            // the same byte, so the stores keep every chain correct and let
+            // concurrent threads skip the hops that this thread walked.
             for (;;) {
                 const uint32_t r =
                         PointerRef(ptr[q]).load(cuda::memory_order_relaxed);
                 if (r == q) {
                     break;
                 }
-                q = r;
+                const uint32_t s =
+                        PointerRef(ptr[r]).load(cuda::memory_order_relaxed);
+                if (s == r) {
+                    q = r;
+                    break;
+                }
+                PointerRef(ptr[q]).store(s, cuda::memory_order_relaxed);
+                q = s;
             }
             source.store(q, cuda::memory_order_relaxed);
             dst[local] = dst[q - frameBase];
@@ -4506,7 +4647,13 @@ cudaError_t launchPointerJump(
     const uint32_t resolveGrid = std::min<uint32_t>(
             numTiles, (uint32_t)numSMs * (uint32_t)std::max(1, resolvePerSM));
     if ((err = launchKernel(
-                 jumpInitKernel, initGrid, kInitThreads, 0, stream, js))
+                 jumpInitKernel,
+                 initGrid,
+                 kInitThreads,
+                 0,
+                 stream,
+                 js,
+                 pl.counters_d))
                 != cudaSuccess
         || (err = launchKernel(
                     jumpRepKernel<kWarpSize>,
@@ -4746,7 +4893,7 @@ cudaError_t launchPipeline(
                     100))
                 != cudaSuccess
         || (err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &seqPerSM, decodeSeqBlocksKernel, kSeqLanes, seqSmem))
+                    &seqPerSM, decodeSeqBlocksKernel, kWarpSize, seqSmem))
                 != cudaSuccess) {
         return err;
     }
@@ -4763,16 +4910,23 @@ cudaError_t launchPipeline(
                 (maxListEntries + entriesPerCta - 1) / entriesPerCta;
         return (uint32_t)std::max<size_t>(1, std::min(resident, needed));
     };
+    // The counts stay on the device. Cover the maximum number of wide
+    // streams and let the compact warps stride over the remaining work.
+    const uint32_t wideLimit = std::min(
+            workListGrid(seqPerSM, 1), (uint32_t)numSMs * kWideBlocksPerSM);
+    const uint32_t seqGrid =
+            std::max(wideLimit, workListGrid(seqPerSM, kSeqLanes));
     if ((err = launchKernel(
                  decodeSeqBlocksKernel,
-                 workListGrid(seqPerSM, kSeqLanes),
-                 kSeqLanes,
+                 seqGrid,
+                 kWarpSize,
                  seqSmem,
                  stream,
                  frames_d,
                  pl,
                  statuses_d,
-                 failure))
+                 failure,
+                 wideLimit))
                 != cudaSuccess
         || (err = launchKernel(
                     prefixKernel,
