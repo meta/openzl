@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
@@ -31,6 +32,7 @@ cpp_library(
         "../codecs/divide_by:divide_by",
         "../codecs/divide_by:plan_divide_by_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
+        "../codecs/transpose_split:plan_transpose_split_output",
         "../codecs/zigzag:plan_zigzag_output",
         "../codecs/zigzag:zigzag",
         "../codecs/zstd:plan_zstd_output",
