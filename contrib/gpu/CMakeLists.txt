@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 # openzl_gpu plans and runs decodes against the Device interface and needs no
 # GPU toolkit. Each runtime backend is an optional library on top of it.
