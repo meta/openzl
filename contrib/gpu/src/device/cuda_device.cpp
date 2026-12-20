@@ -5,6 +5,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <new>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
 #include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
@@ -36,12 +38,13 @@ void clearLastError()
 }
 
 #if CUDART_VERSION >= 12090
-bool supportsTransposeSplitWideStores(int ordinal)
+template <auto Query>
+bool supportsKernelFeature(int ordinal)
 {
     static auto& cache = *new detail::CudaCapabilityCache();
     return cache.supports(ordinal, [](int device) {
         const auto pending   = cudaPeekAtLastError();
-        const auto supported = queryTransposeSplitWideStores(device);
+        const auto supported = Query(device);
         if (!supported.has_value() && cudaPeekAtLastError() != pending) {
             clearLastError();
         }
@@ -437,18 +440,32 @@ class CudaDevice final : public Device {
             }
         }
         try {
-            if (supportsTransposeSplitWideStores(ordinal)) {
+            const bool transposeSplitWideStores =
+                    supportsKernelFeature<queryTransposeSplitWideStores>(
+                            ordinal);
+#    if CUDART_VERSION >= 13000
+            const bool deltaWidePackets =
+                    supportsKernelFeature<queryDeltaWidePackets>(ordinal);
+#    else
+            constexpr bool deltaWidePackets = false;
+#    endif
+            const unsigned key = (transposeSplitWideStores ? 1u : 0u)
+                    | (deltaWidePackets ? 2u : 0u);
+            if (key != 0) {
+                auto& entry = wideKernels_[key - 1];
                 const DeviceKernelTable* wide =
-                        wideKernelsPtr_.load(std::memory_order_acquire);
+                        entry.published.load(std::memory_order_acquire);
                 if (wide == nullptr) {
                     const std::lock_guard<std::mutex> lock(wideKernelsMutex_);
-                    wide = wideKernelsPtr_.load(std::memory_order_relaxed);
+                    wide = entry.published.load(std::memory_order_relaxed);
                     if (wide == nullptr) {
-                        wideKernels_ =
-                                std::make_unique<const DeviceKernelTable>(
-                                        cudaKernelTable(options_, true));
-                        wide = wideKernels_.get();
-                        wideKernelsPtr_.store(wide, std::memory_order_release);
+                        entry.table = std::make_unique<const DeviceKernelTable>(
+                                cudaKernelTable(
+                                        options_,
+                                        transposeSplitWideStores,
+                                        deltaWidePackets));
+                        wide = entry.table.get();
+                        entry.published.store(wide, std::memory_order_release);
                     }
                 }
                 kernels = wide;
@@ -638,9 +655,14 @@ class CudaDevice final : public Device {
    private:
     [[maybe_unused]] const CudaDeviceOptions options_;
 #if CUDART_VERSION >= 12090
+    struct WideKernelTable {
+        std::atomic<const DeviceKernelTable*> published{ nullptr };
+        std::unique_ptr<const DeviceKernelTable> table;
+    };
+
     std::mutex wideKernelsMutex_;
-    std::atomic<const DeviceKernelTable*> wideKernelsPtr_{ nullptr };
-    std::unique_ptr<const DeviceKernelTable> wideKernels_;
+    // The base table already covers the case with neither feature.
+    std::array<WideKernelTable, 3> wideKernels_{};
 #endif
 };
 

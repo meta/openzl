@@ -9,6 +9,7 @@
 #include "contrib/gpu/src/codecs/bitunpack/plan_bitunpack_output.hpp"
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
+#include "contrib/gpu/src/codecs/delta/plan_delta_output.hpp"
 #include "contrib/gpu/src/codecs/divide_by/divide_by.hpp"
 #include "contrib/gpu/src/codecs/divide_by/plan_divide_by_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
@@ -58,6 +59,8 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_transpose_split] = {
         kTransposeSplitMinFormatVersion, planTransposeSplitOutputs
     };
+    registry[ZL_StandardTransformID_delta_int] = { kDeltaMinFormatVersion,
+                                                   planDeltaOutputs };
     registry[ZL_StandardTransformID_zigzag]    = { kZigzagMinFormatVersion,
                                                    planZigzagOutputs };
     registry[ZL_StandardTransformID_divide_by] = { kDivideByMinFormatVersion,

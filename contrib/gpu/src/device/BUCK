@@ -71,6 +71,7 @@ cpp_library(
         "../../../..:zstronglib",
         "../checksum:cuda_checksum",
         "../codecs/bitunpack:decode_bitunpack_cuda",
+        "../codecs/delta:decode_delta_cuda",
         "../codecs/divide_by:decode_divide_by_cuda",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
         "../codecs/tokenize:decode_tokenize_cuda",
