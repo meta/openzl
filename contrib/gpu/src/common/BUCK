@@ -122,6 +122,14 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+cpp_library(
+    # @autodeps-skip
+    name = "look_back",
+    headers = relative_headers(["look_back.cuh"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Device bit operations, like OpenZL's shared/bits.h.
 cpp_library(
     # @autodeps-skip
