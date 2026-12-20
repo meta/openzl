@@ -44,7 +44,10 @@ cpp_library(
     headers = relative_headers(["decode_delta.cuh"]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
-    deps = ["../../common:cuda_launch"],
+    deps = [
+        "../../common:cuda_launch",
+        "../../common:look_back",
+    ],
     exported_deps = [":decode_delta_binding"],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )

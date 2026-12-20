@@ -29,8 +29,9 @@
 namespace openzl::gpu::bench {
 namespace {
 
-constexpr std::array<size_t, 12> kChunkBytes{
-    64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+constexpr std::array<size_t, 17> kChunkBytes{
+    64,    128,   256,    512,    1024,   2048,    4096,    8192,    16384,
+    32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304,
 };
 constexpr uint8_t kGuard    = 0xda;
 constexpr size_t kAlignment = 32;
@@ -119,11 +120,13 @@ template <typename T>
 DevicePtr<T> upload(const std::vector<T>& values)
 {
     auto device = deviceAlloc<T>(values.size());
-    ZL_CUDA_CHECK(cudaMemcpy(
-            device.get(),
-            values.data(),
-            values.size() * sizeof(T),
-            cudaMemcpyHostToDevice));
+    if (!values.empty()) {
+        ZL_CUDA_CHECK(cudaMemcpy(
+                device.get(),
+                values.data(),
+                values.size() * sizeof(T),
+                cudaMemcpyHostToDevice));
+    }
     return device;
 }
 
@@ -245,28 +248,118 @@ void run(const Options& options)
     const auto input_d  = upload(batch.input);
     const auto output_d = deviceAlloc<uint8_t>(batch.expected.size());
     std::vector<DeltaRange> ranges;
+    std::vector<DeltaExtent> extents;
+    size_t maxRegularTiles = 0;
+    size_t mediumRuns      = 0;
     ranges.reserve(chunks.size());
     for (const auto& chunk : chunks) {
-        ranges.push_back(
-                {
-                        input_d.get() + chunk.src,
-                        output_d.get() + chunk.dst,
-                        chunk.numElts,
-                        chunk.seed,
-                        static_cast<uint8_t>(options.width),
-                        true,
-                });
+        const DeltaRange range{
+            input_d.get() + chunk.src,
+            output_d.get() + chunk.dst,
+            chunk.numElts,
+            chunk.seed,
+            static_cast<uint8_t>(options.width),
+            true,
+        };
+        const size_t bytes = (chunk.numElts - 1) * options.width;
+        if (bytes <= kDeltaExtentBytes) {
+            ranges.push_back(range);
+            if (bytes > kDeltaSmallRunBytes) {
+                ++mediumRuns;
+                maxRegularTiles = std::max(
+                        maxRegularTiles,
+                        deltaTileCount(chunk.numElts, options.width));
+            }
+        } else {
+            const size_t tiles = deltaTileCount(chunk.numElts, options.width);
+            const size_t count = deltaExtentCount(tiles);
+            if (count
+                > size_t(INT32_MAX) / kDeltaTilesPerExtent - extents.size()) {
+                throw std::length_error("too many extents");
+            }
+            for (size_t i = 0; i < count; ++i) {
+                extents.push_back(
+                        { range,
+                          static_cast<uint32_t>(i * kDeltaTilesPerExtent) });
+            }
+        }
     }
-    const auto ranges_d    = upload(ranges);
-    const auto count       = static_cast<uint32_t>(ranges.size());
-    const bool widePackets = deltaWidePacketsOnCurrentDevice();
+    const auto ranges_d         = upload(ranges);
+    const auto extents_d        = upload(extents);
+    const auto count            = static_cast<uint32_t>(ranges.size());
+    const auto numExtents       = static_cast<uint32_t>(extents.size());
+    const unsigned regularShift = deltaTileShift(maxRegularTiles);
+    const size_t regularTiles =
+            tileSparseDeltaRuns(count, mediumRuns, regularShift)
+            ? size_t{ count } << regularShift
+            : 0;
+    DeltaInlineExtents inlineTail{};
+    uint32_t tailRuns = 0;
+    if (regularTiles == 0 && tileInlineDeltaTail(count, mediumRuns)) {
+        for (const auto& range : ranges) {
+            if ((range.nbElts - 1) * options.width > kDeltaSmallRunBytes) {
+                inlineTail.extents[tailRuns++].run = range;
+            }
+        }
+    }
+    const size_t tailTiles   = size_t{ tailRuns } << regularShift;
+    const size_t extentTiles = size_t{ numExtents } << kDeltaExtentTileShift;
+    const size_t numTiles = std::max({ regularTiles, tailTiles, extentTiles });
+    const auto aggregates_d = deviceAlloc<uint64_t>(numTiles);
+    const auto inclusives_d = deviceAlloc<uint64_t>(numTiles);
+    const auto flags_d      = deviceAlloc<uint32_t>(size_t{ numTiles } + 1);
+    const bool widePackets  = deltaWidePacketsOnCurrentDevice();
     const CudaStream stream;
     const auto resetOutput = [&] {
         ZL_CUDA_CHECK(cudaMemsetAsync(
                 output_d.get(), kGuard, batch.expected.size(), stream.get()));
     };
+    const auto resetTileState = [&](size_t tiles) {
+        ZL_CUDA_CHECK(cudaMemsetAsync(
+                flags_d.get(),
+                0,
+                (tiles + 1) * sizeof(uint32_t),
+                stream.get()));
+        return DeltaTileState{ aggregates_d.get(),
+                               inclusives_d.get(),
+                               flags_d.get(),
+                               flags_d.get() + tiles };
+    };
     const auto launch = [&] {
-        launchDeltaRuns(ranges_d.get(), count, widePackets, stream.get());
+        if (regularTiles != 0) {
+            launchDeltaTiledRuns(
+                    ranges_d.get(),
+                    resetTileState(regularTiles),
+                    count,
+                    regularShift,
+                    widePackets,
+                    stream.get());
+        } else {
+            launchDeltaRuns(
+                    ranges_d.get(),
+                    count,
+                    widePackets,
+                    stream.get(),
+                    tailRuns != 0);
+        }
+        if (tailRuns != 0) {
+            launchInlineDeltaExtents(
+                    inlineTail,
+                    resetTileState(tailTiles),
+                    tailRuns,
+                    regularShift,
+                    widePackets,
+                    stream.get());
+        }
+        if (numExtents != 0) {
+            launchDeltaExtents(
+                    extents_d.get(),
+                    resetTileState(extentTiles),
+                    numExtents,
+                    kDeltaExtentTileShift,
+                    widePackets,
+                    stream.get());
+        }
     };
     const size_t flushBytes = l2FlushBytes({});
     const auto flush        = deviceAlloc<uint8_t>(flushBytes);
@@ -320,13 +413,15 @@ void run(const Options& options)
             : 0.;
     if (options.raw) {
         std::printf(
-                "width=%zu alignment=%.*s runs=%zu input_bytes=%zu output_bytes=%zu check=ok",
+                "width=%zu alignment=%.*s runs=%zu input_bytes=%zu output_bytes=%zu check=ok warp_runs=%u tile_slots=%zu",
                 options.width,
                 alignLength,
                 alignment,
                 chunks.size(),
                 options.inputBytes,
-                batch.outputBytes);
+                batch.outputBytes,
+                regularTiles == 0 ? count - tailRuns : 0,
+                regularTiles + tailTiles + extentTiles);
         if (!options.profile) {
             std::printf(
                     " median_us=%.3f decoded_TBps=%.3f", medianUs, decodedTBps);
@@ -342,7 +437,9 @@ void run(const Options& options)
     std::printf(
             "GPU: %s | %s\n",
             properties.name,
-            options.profile ? "one verified launch" : "cold-cache kernel time");
+            options.profile         ? "one verified decode"
+                    : numTiles != 0 ? "cold-cache decode and tile reset"
+                                    : "cold-cache kernel time");
     std::printf("Chunk histogram (encoded payload bytes: runs; seed 1234):");
     for (size_t i = 0; i < batch.histogram.size(); ++i) {
         if (batch.histogram[i] != 0) {
@@ -384,7 +481,7 @@ int main(int argc, char** argv)
                 "Usage: %s [--value-bytes 1|2|4|8] [--input-bytes N]\n"
                 "  [--chunk-range MIN:MAX] [--alignment aligned|input-offset|output-offset|both-offset]\n"
                 "  [--samples N|--profile] [--raw]\n"
-                "  Chunk sizes are powers of two from 64 to 131072 bytes.\n"
+                "  Chunk sizes are powers of two from 64 bytes to 4 MiB.\n"
                 "  Input budget must be a multiple of MIN and counts only encoded\n"
                 "  deltas, excluding seeds, descriptors, guards and padding.\n",
                 argv[0]);
