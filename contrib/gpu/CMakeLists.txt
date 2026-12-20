@@ -63,6 +63,11 @@ if (OPENZL_GPU_CUDA)
         src/codecs/float_deconstruct/bench/bench_decode_bf16.cu
     )
     target_link_libraries(bench_decode_bf16 PRIVATE openzl_gpu_cuda)
+
+    add_executable(bench_decode_delta_int
+        src/codecs/delta/bench/bench_decode_delta_int.cu
+    )
+    target_link_libraries(bench_decode_delta_int PRIVATE openzl_gpu_cuda)
 endif()
 
 # The Nimble frame benchmark makes its frames with testkit, which links the

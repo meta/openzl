@@ -11,6 +11,8 @@
 #include <new>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
+#include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "openzl/common/errors_internal.h"
@@ -31,6 +33,21 @@ void clearLastError()
 {
     (void)cudaGetLastError();
 }
+
+#if CUDART_VERSION >= 13000
+bool supportsDeltaWidePackets(int ordinal)
+{
+    static auto& cache = *new detail::CudaCapabilityCache();
+    return cache.supports(ordinal, [](int device) {
+        const auto pending   = cudaPeekAtLastError();
+        const auto supported = queryDeltaWidePackets(device);
+        if (!supported.has_value() && cudaPeekAtLastError() != pending) {
+            clearLastError();
+        }
+        return supported;
+    });
+}
+#endif
 
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
@@ -395,17 +412,55 @@ class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
             : Device(cudaKernelTable(options))
+#if CUDART_VERSION >= 13000
+              ,
+              options_(options)
+#endif
     {
     }
 
    protected:
-    ZL_Report doCheckStream(void* native) override
+    ZL_Report doBindStream(void* native, const DeviceKernelTable*& kernels)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        int ordinal = 0;
+        if (native != nullptr) {
+            ZL_ERR_IF_ERR(checkStreamDevice(
+                    static_cast<cudaStream_t>(native), ordinal));
+        }
+#if CUDART_VERSION >= 13000
+        if (native == nullptr) {
+            const auto pending = cudaPeekAtLastError();
+            if (cudaGetDevice(&ordinal) != cudaSuccess) {
+                if (cudaPeekAtLastError() != pending) {
+                    clearLastError();
+                }
+                return ZL_returnSuccess();
+            }
+        }
+        try {
+            if (supportsDeltaWidePackets(ordinal)) {
+                std::call_once(wideKernelsOnce_, [this] {
+                    wideKernels_ = std::make_unique<const DeviceKernelTable>(
+                            cudaKernelTable(options_, true));
+                });
+                kernels = wideKernels_.get();
+            }
+        } catch (const std::bad_alloc&) {
+            ZL_ERR(allocation, "Selecting CUDA kernels failed");
+        }
+#else
+        (void)kernels;
+#endif
+        return ZL_returnSuccess();
+    }
+
+    static ZL_Report checkStreamDevice(cudaStream_t stream, int& currentDevice)
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
         int streamDevice         = 0;
-        int currentDevice        = 0;
-        cudaError_t const result = cudaStreamGetDevice(
-                static_cast<cudaStream_t>(native), &streamDevice);
+        cudaError_t const result = cudaStreamGetDevice(stream, &streamDevice);
         if (result != cudaSuccess) {
             clearLastError();
             // Other failures, such as a driver older than CUDA 12.8, are not
@@ -573,6 +628,13 @@ class CudaDevice final : public Device {
     {
         return joinOnCurrentDevice(static_cast<cudaStream_t>(native), branches);
     }
+
+   private:
+#if CUDART_VERSION >= 13000
+    CudaDeviceOptions options_;
+    std::once_flag wideKernelsOnce_;
+    std::unique_ptr<const DeviceKernelTable> wideKernels_;
+#endif
 };
 
 } // namespace

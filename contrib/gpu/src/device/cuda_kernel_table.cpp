@@ -3,6 +3,7 @@
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
 #include "contrib/gpu/src/checksum/cuda_checksum.hpp"
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
 #include "contrib/gpu/src/codecs/divide_by/decode_divide_by_cuda.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
 #include "contrib/gpu/src/codecs/zigzag/decode_zigzag_cuda.hpp"
@@ -21,7 +22,9 @@ void setKernels(
 
 } // namespace
 
-DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
+DeviceKernelTable cudaKernelTable(
+        const CudaDeviceOptions& options,
+        bool deltaWidePackets)
 {
     DeviceKernelTable kernels{};
     kernels[UtilityKernel::compressedChecksum] =
@@ -29,6 +32,9 @@ DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options)
     kernels[UtilityKernel::contentChecksum] =
             cudaChecksumKernel(ZL_ErrorCode_contentChecksumWrong);
     DecodeKernelTable& table = kernels.decode;
+    setKernels(
+            table[ZL_StandardTransformID_delta_int],
+            deltaCudaKernels(deltaWidePackets));
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
