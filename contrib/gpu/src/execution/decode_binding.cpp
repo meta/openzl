@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include "contrib/gpu/src/execution/decode_binding.hpp"
 

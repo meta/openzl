@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. -->
+
 # CUDA transpose_split
 
 The decoder interleaves byte planes into fixed-width records. The CUDA
