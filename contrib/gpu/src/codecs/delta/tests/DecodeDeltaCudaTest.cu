@@ -272,7 +272,15 @@ TEST(DecodeDeltaCudaTest, RoundTripsCpuEncodedWidthsAndVersions)
     expectBatchRoundTrip(device);
 }
 
-void expectCapturedRoundTrip(poly::span<const DeviceRun> device)
+struct GraphLaunches {
+    size_t uploads = 1;
+    size_t warps   = 1;
+    size_t tiles   = 1;
+};
+
+void expectCapturedRoundTrip(
+        poly::span<const DeviceRun> device,
+        GraphLaunches expected = {})
 {
     std::vector<PreparedBatch> batches;
     ASSERT_NO_FATAL_FAILURE(prepareBatches(BoundBatch(device), batches));
@@ -295,27 +303,38 @@ void expectCapturedRoundTrip(poly::span<const DeviceRun> device)
     ZL_CUDA_CHECK(cudaGraphGetNodes(graph.get(), nullptr, &nodeCount));
     std::vector<cudaGraphNode_t> nodes(nodeCount);
     ZL_CUDA_CHECK(cudaGraphGetNodes(graph.get(), nodes.data(), &nodeCount));
-    size_t uploads = 0;
-    size_t kernels = 0;
+    size_t uploads      = 0;
+    size_t warpKernels  = 0;
+    size_t tiledKernels = 0;
     for (auto node : nodes) {
         cudaGraphNodeType type;
         ZL_CUDA_CHECK(cudaGraphNodeGetType(node, &type));
         if (type == cudaGraphNodeTypeMemcpy) {
             ++uploads;
         } else if (type == cudaGraphNodeTypeKernel) {
-            ++kernels;
             cudaKernelNodeParams params{};
             ZL_CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
             const char* name = nullptr;
             ZL_CUDA_CHECK(cudaFuncGetName(&name, params.func));
             ASSERT_NE(name, nullptr);
-            EXPECT_NE(
-                    std::string_view(name).find("decodeDeltaKernel"),
-                    std::string_view::npos);
+            const std::string_view kernelName(name);
+            if (kernelName.find("decodeDeltaKernel")
+                != std::string_view::npos) {
+                ++warpKernels;
+            } else if (
+                    kernelName.find("decodeDeltaTilesKernel")
+                            != std::string_view::npos
+                    || kernelName.find("decodeInlineDeltaTilesKernel")
+                            != std::string_view::npos) {
+                ++tiledKernels;
+            } else {
+                ADD_FAILURE() << "Unexpected graph kernel " << name;
+            }
         }
     }
-    EXPECT_EQ(uploads, 1u);
-    EXPECT_EQ(kernels, 1u);
+    EXPECT_EQ(uploads, expected.uploads);
+    EXPECT_EQ(warpKernels, expected.warps);
+    EXPECT_EQ(tiledKernels, expected.tiles);
 
     cudaGraphExec_t rawExec = nullptr;
     ZL_CUDA_CHECK(cudaGraphInstantiate(&rawExec, graph.get(), 0));
@@ -348,9 +367,80 @@ TEST(DecodeDeltaCudaTest, ReplaysTheCapturedDescriptorUpload)
     test::DeltaTestRun shortRun{ .version = 13, .width = 8 };
     test::DeltaTestRun longRun{ .version = 12, .width = 2 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 514));
-    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(longRun, 65538));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(longRun, kDeltaExtentBytes / 2 + 2));
     const std::array runs{ DeviceRun(shortRun, 1, 1),
                            DeviceRun(longRun, 1, 0) };
+    expectCapturedRoundTrip(runs);
+}
+
+TEST(DecodeDeltaCudaTest, KeepsATiledTailInABatchOfIndependentMediumRuns)
+{
+    test::DeltaTestRun medium{ .version = 13, .width = 2 };
+    test::DeltaTestRun longRun{ .version = 12, .width = 8 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(longRun, 65537));
+    std::vector<DeviceRun> runs;
+    runs.reserve(kDeltaDenseRunCount + 1);
+    for (size_t i = 0; i < kDeltaDenseRunCount; ++i) {
+        runs.emplace_back(medium, i % 2, 0);
+        if (i == kDeltaDenseRunCount / 2) {
+            runs.emplace_back(longRun, 1, 1);
+        }
+    }
+    // Regular runs use a warp launch; the long run's extents fit inline.
+    expectCapturedRoundTrip(runs);
+}
+
+TEST(DecodeDeltaCudaTest, FusesShortAndMediumRunsInOneWarpLaunch)
+{
+    test::DeltaTestRun shortRun{ .version = 13, .width = 2 };
+    test::DeltaTestRun medium{ .version = 12, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 513));
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    std::vector<DeviceRun> runs;
+    runs.reserve(kDeltaDenseRunCount);
+    for (size_t i = 0; i < kDeltaDenseRunCount / 2; ++i) {
+        runs.emplace_back(shortRun, 1, 0);
+        runs.emplace_back(medium, i % 2, 0);
+    }
+    expectCapturedRoundTrip(runs, { 1, 1, 0 });
+}
+
+TEST(DecodeDeltaCudaTest, TilesSparseRegularRunsWithASeedOnlyNeighbor)
+{
+    test::DeltaTestRun seed{ .version = 13, .width = 2 };
+    test::DeltaTestRun medium{ .version = 12, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(seed, 1));
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    const std::array runs{ DeviceRun(seed, 0, 1), DeviceRun(medium, 1, 0) };
+    expectCapturedRoundTrip(runs, { 0, 0, 1 });
+}
+
+TEST(DecodeDeltaCudaTest, TilesSparseRegularRunsFromDeviceDescriptors)
+{
+    test::DeltaTestRun medium{ .version = 13, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    std::vector<DeviceRun> runs;
+    runs.reserve(kDeltaInlineExtentCount + 1);
+    for (size_t i = 0; i <= kDeltaInlineExtentCount; ++i) {
+        runs.emplace_back(medium, i % 2, 0);
+    }
+    expectCapturedRoundTrip(runs, { 1, 0, 1 });
+}
+
+TEST(DecodeDeltaCudaTest, TilesAnIsolatedMediumTailAmongShortRuns)
+{
+    test::DeltaTestRun shortRun{ .version = 13, .width = 2 };
+    test::DeltaTestRun tail{ .version = 12, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 1025));
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(tail, 16385));
+    std::vector<DeviceRun> runs;
+    runs.reserve(257);
+    for (size_t i = 0; i < 256; ++i) {
+        runs.emplace_back(shortRun, i % 2, 0);
+    }
+    runs.emplace_back(tail, 1, 1);
     expectCapturedRoundTrip(runs);
 }
 
@@ -359,7 +449,8 @@ TEST(DecodeDeltaCudaTest, DecodesOnDefaultAndExplicitStreams)
     test::DeltaTestRun shortRun{ .version = 13, .width = 2 };
     test::DeltaTestRun longRun{ .version = 12, .width = 2 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 513));
-    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(longRun, 65538));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(longRun, kDeltaExtentBytes / 2 + 2));
     const std::array runs{ DeviceRun(shortRun, 1, 0),
                            DeviceRun(longRun, 1, 1) };
     std::vector<PreparedBatch> batches;
@@ -390,7 +481,7 @@ TEST(DecodeDeltaCudaTest, ReusesDescriptorsAfterSubmittingOnABusyStream)
                            DeviceRun(longRun, 1, 1) };
     std::vector<PreparedBatch> batches;
     ASSERT_NO_FATAL_FAILURE(prepareBatches(BoundBatch(runs), batches));
-    ASSERT_EQ(batches.size(), 1u);
+    ASSERT_EQ(batches.size(), 2u);
     const CudaStream stream;
     constexpr size_t busyBytes = 8 * 1024 * 1024;
     const auto busy_d          = deviceAlloc<uint8_t>(busyBytes);
@@ -589,7 +680,7 @@ TEST(DecodeDeltaCudaTest, DecodesLongRunsAtEveryWidth)
     }
 }
 
-TEST(DecodeDeltaCudaTest, DecodesMixedSizesWidthsAndSeedPlacements)
+TEST(DecodeDeltaCudaTest, DecodesMixedRoutesWidthsAndSeedPlacements)
 {
     constexpr DeltaShape kShapes[] = {
         { 1, 0, 0, 0 },
@@ -603,6 +694,32 @@ TEST(DecodeDeltaCudaTest, DecodesMixedSizesWidthsAndSeedPlacements)
         { 1, 131072 + 1, 1, 0, ZL_MAX_FORMAT_VERSION },
     };
     expectDeltaShapes(kShapes);
+}
+
+TEST(DecodeDeltaCudaTest, RoutesAroundTheWarpCutoffAndTileEdges)
+{
+    std::vector<DeltaShape> shapes;
+    for (const size_t width : test::kDeltaTestWidths) {
+        const size_t threshold  = kDeltaSmallRunBytes / width + 1;
+        const size_t tileEdge   = 5 * kDeltaTileBytes / width;
+        const size_t extentEdge = kDeltaExtentBytes / width + 1;
+        for (const size_t count : { threshold - 1,
+                                    threshold,
+                                    threshold + 1,
+                                    tileEdge - 1,
+                                    tileEdge,
+                                    tileEdge + 1,
+                                    extentEdge - 1,
+                                    extentEdge,
+                                    extentEdge + 1 }) {
+            shapes.push_back({ width, count, 0, 0 });
+            shapes.push_back({ width, count, 1, 0 });
+            shapes.push_back({ width, count, 0, 1, 12 });
+            shapes.push_back({ width, count, 5, 1, ZL_MAX_FORMAT_VERSION });
+        }
+    }
+    shapes.push_back({ 2, (size_t{ 4 } << 20) / 2 + 1, 1, 0 });
+    expectDeltaShapes(shapes);
 }
 
 } // namespace
