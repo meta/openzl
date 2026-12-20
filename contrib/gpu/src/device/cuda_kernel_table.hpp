@@ -12,6 +12,7 @@ namespace openzl::gpu {
 /// kernels.
 DeviceKernelTable cudaKernelTable(
         const CudaDeviceOptions& options = {},
-        bool transposeSplitWideStores    = false);
+        bool transposeSplitWideStores    = false,
+        bool deltaWidePackets            = false);
 
 } // namespace openzl::gpu
