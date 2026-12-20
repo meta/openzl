@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. -->
+
 # CUDA tokenize routing
 
 `tokenize_numeric` and `tokenize_fixed` each register one `tokenize.cuda`
