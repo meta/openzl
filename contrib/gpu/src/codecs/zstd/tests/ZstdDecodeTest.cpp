@@ -2160,6 +2160,229 @@ HostFrame compressFlushedBlocks(const std::vector<std::vector<uint8_t>>& chunks)
     return hf;
 }
 
+// Builds one dense sequence block after a raw history. The long case adds
+// long literal and match runs with distant sources to the same block.
+HostFrame sequenceWalkFrame(bool longLengths, uint32_t firstWide = 0)
+{
+    constexpr uint32_t kHistory   = 3u << 20;
+    constexpr uint32_t kBlock     = 128u << 10;
+    constexpr uint32_t kSequences = 4160;
+    HostFrame f;
+    f.content = makeData(DataKind::random, kHistory, 91);
+    std::mt19937_64 rng(91);
+    std::vector<ZSTD_Sequence> seqs(
+            kHistory / kBlock, ZSTD_Sequence{ 0, kBlock, 0, 0 });
+    for (uint32_t i = 0; i < kSequences; ++i) {
+        const bool wide   = longLengths && i >= firstWide && i - firstWide < 3;
+        const uint32_t ll = wide ? 16384u : rng() % 4;
+        const uint32_t ml = wide ? 16387u : 4u + rng() % 5;
+        for (uint32_t j = 0; j < ll; ++j) {
+            f.content.push_back(static_cast<uint8_t>(rng() & 7));
+        }
+        // Vary offset codes while keeping matches non-overlapping and
+        // inside the 4 MiB window.
+        const uint32_t pos    = f.content.size();
+        const uint32_t shift  = 12 + rng() % 9;
+        const uint32_t jitter = rng() % 1024;
+        const uint32_t distance =
+                wide ? (1u << 21) + i : (1u << shift) + jitter;
+        const uint32_t from = pos - distance;
+        const std::vector<uint8_t> bytes(
+                f.content.begin() + from, f.content.begin() + from + ml);
+        f.content.insert(f.content.end(), bytes.begin(), bytes.end());
+        seqs.push_back({ distance, ll, ml, 0 });
+    }
+    seqs.push_back({ 0, 0, 0, 0 });
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(
+            ZSTD_createCCtx(), ZSTD_freeCCtx);
+    if (!ctx) {
+        ADD_FAILURE() << "Could not allocate the compression context";
+        return {};
+    }
+    for (const auto& [param, value] :
+         { std::pair{ ZSTD_c_compressionLevel, 6 },
+           std::pair{ ZSTD_c_windowLog, 22 },
+           std::pair{ ZSTD_c_minMatch, 4 },
+           std::pair{ ZSTD_c_format, (int)ZSTD_f_zstd1_magicless },
+           std::pair{ ZSTD_c_blockDelimiters,
+                      (int)ZSTD_sf_explicitBlockDelimiters },
+           std::pair{ ZSTD_c_validateSequences, 1 } }) {
+        const size_t result = ZSTD_CCtx_setParameter(ctx.get(), param, value);
+        if (ZSTD_isError(result)) {
+            ADD_FAILURE() << ZSTD_getErrorName(result);
+            return {};
+        }
+    }
+    f.frame.resize(ZSTD_compressBound(f.content.size()));
+    const size_t size = ZSTD_compressSequences(
+            ctx.get(),
+            f.frame.data(),
+            f.frame.size(),
+            seqs.data(),
+            seqs.size(),
+            f.content.data(),
+            f.content.size());
+    if (ZSTD_isError(size)) {
+        ADD_FAILURE() << ZSTD_getErrorName(size);
+        return {};
+    }
+    f.frame.resize(size);
+    return f;
+}
+
+// Inspect only the layout emitted for sequenceWalkFrame: raw history and
+// one compressed block with three explicit FSE distributions.
+bool inspectSequenceWalk(const HostFrame& f, uint32_t& count, uint32_t& maxStep)
+{
+    ZSTD_FrameHeader header{};
+    const auto& bytes = f.frame;
+    if (ZSTD_getFrameHeader_advanced(
+                &header, bytes.data(), bytes.size(), ZSTD_f_zstd1_magicless)
+        != 0) {
+        return false;
+    }
+    const auto word = [&](size_t pos, size_t n) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < n; ++i) {
+            value |= uint64_t{ bytes[pos + i] } << (8 * i);
+        }
+        return value;
+    };
+    size_t pos = header.headerSize;
+    while (pos <= bytes.size() && bytes.size() - pos >= 3) {
+        const uint32_t block = word(pos, 3);
+        pos += 3;
+        const size_t size = block >> 3;
+        if (size > bytes.size() - pos) {
+            return false;
+        }
+        if ((block & 7u) == 0u) {
+            pos += size;
+            continue;
+        }
+        if ((block & 7u) != 5u || size < 5 || (bytes[pos] & 11u) != 10u) {
+            return false;
+        }
+        const size_t end = pos + size;
+        // The four-stream fixture uses a four- or five-byte literals header.
+        if ((bytes[pos] & 4u) == 0) {
+            pos += 4 + (word(pos, 4) >> 18);
+        } else {
+            pos += 5 + (word(pos, 5) >> 22);
+        }
+        if (pos > end || end - pos < 3 || bytes[pos] < 128 || bytes[pos] == 255
+            || bytes[pos + 2] != 0xA8) {
+            return false;
+        }
+        count = ((bytes[pos] - 128u) << 8) + bytes[pos + 1];
+        pos += 3;
+        maxStep = 0;
+        // Extra-bit widths from the Zstandard sequence format.
+        constexpr uint8_t kLiteralExtra[] = { 1,  1,  1,  1,  2,  2, 3,
+                                              3,  4,  6,  7,  8,  9, 10,
+                                              11, 12, 13, 14, 15, 16 };
+        constexpr uint8_t kMatchExtra[]   = { 1,  1,  1,  1,  2,  2,  3,
+                                              3,  4,  4,  5,  7,  8,  9,
+                                              10, 11, 12, 13, 14, 15, 16 };
+        for (int kind = 0; kind < 3; ++kind) {
+            size_t bit      = 0;
+            const auto peek = [&](int n) {
+                uint32_t value = 0;
+                for (int i = 0; i < n; ++i) {
+                    const size_t j = bit + i;
+                    if (j / 8 < end - pos) {
+                        value |= uint32_t((bytes[pos + j / 8] >> (j % 8)) & 1u)
+                                << i;
+                    }
+                }
+                return value;
+            };
+            const int log = 5 + peek(4);
+            if (log > 9) {
+                return false;
+            }
+            bit                 = 4;
+            int remaining       = (1 << log) + 1;
+            int tableMax        = 0;
+            const int maxSymbol = kind == 0 ? 35 : kind == 1 ? 31 : 52;
+            for (int symbol = 0; remaining > 1 && symbol <= maxSymbol;
+                 ++symbol) {
+                int width = 0;
+                for (int n = remaining; n != 0; n >>= 1) {
+                    ++width;
+                }
+                const int threshold = 1 << (width - 1);
+                const int limit     = 2 * threshold - 1 - remaining;
+                int value           = peek(width - 1);
+                if (value < limit) {
+                    bit += width - 1;
+                } else {
+                    value = peek(width);
+                    value -= value >= threshold ? limit : 0;
+                    bit += width;
+                }
+                if (value == 1) {
+                    int skip;
+                    do {
+                        skip = peek(2);
+                        bit += 2;
+                        symbol += skip;
+                    } while (skip == 3 && symbol <= maxSymbol);
+                } else {
+                    const int weight = value == 0 ? 1 : value - 1;
+                    remaining -= weight;
+                    // The first cell for a symbol needs the most state bits.
+                    int stateBits = log;
+                    for (int n = weight; n > 1; n >>= 1) {
+                        --stateBits;
+                    }
+                    const int extra = kind == 1 ? symbol
+                            : kind == 0
+                            ? (symbol < 16 ? 0 : kLiteralExtra[symbol - 16])
+                            : (symbol < 32 ? 0 : kMatchExtra[symbol - 32]);
+                    tableMax        = std::max(tableMax, stateBits + extra);
+                }
+                if (bit > (end - pos) * 8) {
+                    return false;
+                }
+            }
+            if (remaining != 1) {
+                return false;
+            }
+            pos += (bit + 7) / 8;
+            maxStep += tableMax;
+        }
+        return pos < end;
+    }
+    return false;
+}
+
+// Protect both sequence-walk paths. The byte comparison fails if either
+// path reads the wrong state bits or misses a sequence at a tile boundary.
+TEST(ZstdDecodeMatchTest, ParallelSeqWalkCoversMaxStepAboveSixtyFour)
+{
+    const std::vector<HostFrame> frames{ sequenceWalkFrame(false),
+                                         sequenceWalkFrame(true, 1) };
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const HostFrame& f = frames[i];
+        uint32_t count     = 0;
+        uint32_t maxStep   = 0;
+        ASSERT_TRUE(inspectSequenceWalk(f, count, maxStep)) << "frame " << i;
+        ASSERT_GE(count, 4096u);
+        ASSERT_EQ(maxStep > 64u, i != 0) << maxStep;
+        std::vector<uint8_t> cpu;
+        ASSERT_TRUE(
+                test::decompressLibzstd(
+                        f.frame.data(),
+                        f.frame.size(),
+                        f.magicless,
+                        f.content.size(),
+                        cpu));
+        ASSERT_TRUE(cpu == f.content);
+    }
+    expectDecodesExactly(frames, /*checkMissedWrites=*/true);
+}
+
 // Check that Huffman and FSE tables carry across groups of 32 blocks,
 // even when a group contains only raw and RLE blocks. The byte comparison
 // fails if decoding loses a table, uses the wrong table, or skips literals.
