@@ -29,7 +29,7 @@ void setKernels(
 DeviceKernelTable cudaKernelTable(
         const CudaDeviceOptions& options,
         bool transposeSplitWideStores,
-        bool deltaWidePackets)
+        DeltaCudaMode deltaMode)
 {
     DeviceKernelTable kernels{};
     kernels[UtilityKernel::compressedChecksum] =
@@ -39,7 +39,7 @@ DeviceKernelTable cudaKernelTable(
     DecodeKernelTable& table = kernels.decode;
     setKernels(
             table[ZL_StandardTransformID_delta_int],
-            deltaCudaKernels(deltaWidePackets));
+            deltaCudaKernels(deltaMode));
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());

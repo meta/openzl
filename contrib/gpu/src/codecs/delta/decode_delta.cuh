@@ -12,18 +12,37 @@
 #include <cuda_runtime_api.h>
 
 #include "contrib/gpu/src/codecs/delta/decode_delta_binding.hpp"
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda_mode.hpp"
 
 namespace openzl::gpu {
 
-inline constexpr size_t kDeltaSmallRunBytes     = 16 * 1024;
-inline constexpr size_t kDeltaTileBytes         = 8 * 1024;
-inline constexpr unsigned kDeltaExtentTileShift = 4;
-inline constexpr unsigned kDeltaTilesPerExtent  = 1u << kDeltaExtentTileShift;
+inline constexpr size_t kDeltaSmallRunBytes         = 16 * 1024;
+inline constexpr size_t kDeltaSm80WideSmallRunBytes = 12 * 1024;
+inline constexpr size_t kDeltaTileBytes             = 8 * 1024;
+inline constexpr unsigned kDeltaExtentTileShift     = 4;
+inline constexpr unsigned kDeltaTilesPerExtent = 1u << kDeltaExtentTileShift;
 inline constexpr size_t kDeltaExtentBytes =
         kDeltaTileBytes * kDeltaTilesPerExtent;
-inline constexpr size_t kDeltaDenseMediumRuns   = 512;
-inline constexpr size_t kDeltaInlineExtentCount = 64;
-inline constexpr size_t kDeltaInlineScanRuns    = 1024;
+inline constexpr size_t kDeltaDenseMediumRuns     = 512;
+inline constexpr size_t kDeltaSm80DenseMediumRuns = 832;
+inline constexpr size_t kDeltaInlineExtentCount   = 64;
+inline constexpr size_t kDeltaInlineScanRuns      = 1024;
+
+/// The host planner and the warp kernel must agree on which runs to tile.
+__host__ __device__ constexpr size_t deltaSmallRunBytes(
+        size_t width,
+        DeltaCudaMode mode)
+{
+    return mode == DeltaCudaMode::sm80 && width == sizeof(uint64_t)
+            ? kDeltaSm80WideSmallRunBytes
+            : kDeltaSmallRunBytes;
+}
+
+constexpr size_t deltaDenseMediumRuns(DeltaCudaMode mode)
+{
+    return mode == DeltaCudaMode::sm80 ? kDeltaSm80DenseMediumRuns
+                                       : kDeltaDenseMediumRuns;
+}
 
 constexpr size_t deltaMaxWarpRunBytes(size_t width)
 {
@@ -61,20 +80,23 @@ constexpr unsigned deltaTileShift(size_t maxTiles)
     return shift;
 }
 
-constexpr bool
-tileSparseDeltaRuns(size_t runs, size_t mediumRuns, unsigned tileShift)
+constexpr bool tileSparseDeltaRuns(
+        size_t runs,
+        size_t mediumRuns,
+        unsigned tileShift,
+        DeltaCudaMode mode)
 {
     // Sparse launches can spread their work across blocks when the state
     // reserved by the medium runs also covers the shorter neighbors.
-    return mediumRuns != 0 && mediumRuns < kDeltaDenseMediumRuns
+    return mediumRuns != 0 && mediumRuns < deltaDenseMediumRuns(mode)
             && runs <= (mediumRuns * kDeltaTilesPerExtent >> tileShift);
 }
 
-constexpr bool tileDeltaTail(size_t runs, size_t mediumRuns)
+constexpr bool tileDeltaTail(size_t runs, size_t mediumRuns, DeltaCudaMode mode)
 {
     // Only the medium work itself can be dense enough to stay on warps.
     return mediumRuns != 0 && mediumRuns < runs
-            && mediumRuns < kDeltaDenseMediumRuns;
+            && mediumRuns < deltaDenseMediumRuns(mode);
 }
 
 constexpr bool inlineDeltaExtents(size_t extents, size_t runsToScan)
@@ -104,7 +126,7 @@ struct DeltaTileState {
  * start at any byte address, and size and element width may vary per range.
  * Outputs must not overlap inputs or other outputs. Descriptors and buffers
  * must stay valid until decode completes.
- * With @p smallOnly, runs larger than @c kDeltaSmallRunBytes are skipped.
+ * With @p smallOnly, runs larger than the small-run limit are skipped.
  * If @p tail supplies buffers, the skipped ranges are compacted there.
  * The caller must zero the tail count and reserve one slot per skipped range.
  * A zero count launches nothing. Throws on CUDA launch errors.
@@ -112,7 +134,7 @@ struct DeltaTileState {
 void launchDeltaRuns(
         const DeltaRange* runs_d,
         uint32_t count,
-        bool widePackets,
+        DeltaCudaMode mode,
         cudaStream_t stream,
         bool smallOnly     = false,
         DeltaWarpTail tail = {});

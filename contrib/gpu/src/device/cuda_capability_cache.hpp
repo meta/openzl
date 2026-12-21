@@ -12,27 +12,29 @@
 
 namespace openzl::gpu::detail {
 
-/// Caches one feature decision per CUDA ordinal. Failed probes are retried.
+/// Caches one decision per CUDA ordinal; failed probes use the default and
+/// retry.
+template <typename Value>
 class CudaCapabilityCache {
    public:
     template <typename Query>
-    bool supports(int ordinal, Query query)
+    Value get(int ordinal, Query query)
     {
         const std::lock_guard lock(mutex_);
-        const auto cached = support_.find(ordinal);
-        if (cached != support_.end()) {
+        const auto cached = values_.find(ordinal);
+        if (cached != values_.end()) {
             return cached->second;
         }
-        const std::optional<bool> supported = query(ordinal);
-        if (supported.has_value()) {
-            support_.emplace(ordinal, *supported);
+        const std::optional<Value> value = query(ordinal);
+        if (value.has_value()) {
+            values_.emplace(ordinal, *value);
         }
-        return supported.value_or(false);
+        return value.value_or(Value{});
     }
 
    private:
     std::mutex mutex_;
-    std::unordered_map<int, bool> support_;
+    std::unordered_map<int, Value> values_;
 };
 
 } // namespace openzl::gpu::detail

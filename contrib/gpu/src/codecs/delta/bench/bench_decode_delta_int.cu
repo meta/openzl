@@ -249,9 +249,11 @@ void run(const Options& options)
     const auto output_d = deviceAlloc<uint8_t>(batch.expected.size());
     std::vector<DeltaRange> ranges;
     std::vector<DeltaExtent> extents;
-    size_t maxRegularTiles  = 0;
-    size_t mediumRuns       = 0;
-    const auto maxWarpBytes = deltaMaxWarpRunBytes(options.width);
+    size_t maxRegularTiles   = 0;
+    size_t mediumRuns        = 0;
+    const auto mode          = deltaCudaModeOnCurrentDevice();
+    const auto smallRunBytes = deltaSmallRunBytes(options.width, mode);
+    const auto maxWarpBytes  = deltaMaxWarpRunBytes(options.width);
     ranges.reserve(chunks.size());
     for (const auto& chunk : chunks) {
         const DeltaRange range{
@@ -265,7 +267,7 @@ void run(const Options& options)
         const size_t bytes = (chunk.numElts - 1) * options.width;
         if (bytes <= maxWarpBytes) {
             ranges.push_back(range);
-            if (bytes > kDeltaSmallRunBytes) {
+            if (bytes > smallRunBytes) {
                 ++mediumRuns;
                 maxRegularTiles = std::max(
                         maxRegularTiles,
@@ -291,19 +293,20 @@ void run(const Options& options)
     const auto numExtents       = static_cast<uint32_t>(extents.size());
     const unsigned regularShift = deltaTileShift(maxRegularTiles);
     const size_t regularTiles =
-            tileSparseDeltaRuns(count, mediumRuns, regularShift)
+            tileSparseDeltaRuns(count, mediumRuns, regularShift, mode)
             ? size_t{ count } << regularShift
             : 0;
     const auto tailRuns = static_cast<uint32_t>(
-            regularTiles == 0 && tileDeltaTail(count, mediumRuns) ? mediumRuns
-                                                                  : 0);
+            regularTiles == 0 && tileDeltaTail(count, mediumRuns, mode)
+                    ? mediumRuns
+                    : 0);
     const bool compactTail =
             tailRuns != 0 && !inlineDeltaExtents(tailRuns, count);
     DeltaInlineExtents inlineTail{};
     if (tailRuns != 0 && !compactTail) {
         size_t at = 0;
         for (const auto& range : ranges) {
-            if ((range.nbElts - 1) * options.width > kDeltaSmallRunBytes) {
+            if ((range.nbElts - 1) * options.width > smallRunBytes) {
                 inlineTail.extents[at++].run = range;
             }
         }
@@ -316,7 +319,7 @@ void run(const Options& options)
     const auto aggregates_d = deviceAlloc<uint64_t>(numTiles);
     const auto inclusives_d = deviceAlloc<uint64_t>(numTiles);
     const auto flags_d      = deviceAlloc<uint32_t>(numTiles + 1 + compactTail);
-    const bool widePackets  = deltaWidePacketsOnCurrentDevice();
+    const bool widePackets  = mode == DeltaCudaMode::widePackets;
     const CudaStream stream;
     const auto resetOutput = [&] {
         ZL_CUDA_CHECK(cudaMemsetAsync(
@@ -348,7 +351,7 @@ void run(const Options& options)
             launchDeltaRuns(
                     ranges_d.get(),
                     count,
-                    widePackets,
+                    mode,
                     stream.get(),
                     tailRuns != 0,
                     compactTail ? DeltaWarpTail{ tail_d.get(),
