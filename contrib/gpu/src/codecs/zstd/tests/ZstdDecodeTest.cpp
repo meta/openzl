@@ -1513,6 +1513,63 @@ TEST(ZstdDecodeHuffmanTest, WeightNCountWorkspaceLimitMatchesLibzstd)
     }
 }
 
+// In this tree, 10 and 01 are distinct two-bit codes. Starting one bit late
+// in a run of 10s gives valid symbols but never reaches a true boundary.
+// A decoder that trusts that suffix writes 2 instead of 3. The other three
+// streams use mixed code lengths and must retain their output positions.
+TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
+{
+    constexpr uint32_t kSize    = 128 * 1024 - 1;
+    constexpr uint32_t kSegment = (kSize + 3) / 4;
+    HostFrame f;
+    f.content.resize(kSize);
+    // Weights 1, 1, 2, 2 and implied 2 give codes 000, 001, 01, 10, 11.
+    std::vector<uint8_t> payload = { 131, 0x11, 0x22, 0, 0, 0, 0, 0, 0 };
+    std::mt19937_64 rng(17);
+    for (uint32_t s = 0; s < 4; ++s) {
+        BitWriter bits;
+        const uint32_t end = std::min(kSize, (s + 1) * kSegment);
+        for (uint32_t i = end; i-- > s * kSegment;) {
+            const uint8_t symbol = s == 3 ? 3 : (uint8_t)(rng() % 5);
+            f.content[i]         = symbol;
+            bits.add(symbol < 2 ? symbol : symbol - 1, symbol < 2 ? 3 : 2);
+        }
+        const auto bytes = bits.finish();
+        if (s < 3) {
+            payload[3 + 2 * s] = (uint8_t)bytes.size();
+            payload[4 + 2 * s] = (uint8_t)(bytes.size() >> 8);
+        }
+        payload.insert(payload.end(), bytes.begin(), bytes.end());
+    }
+    // Single segment, last compressed block, four-stream literals, no matches.
+    const uint32_t bh = ((uint32_t)(5 + payload.size() + 1) << 3) | 5;
+    const uint64_t lh = ((uint64_t)payload.size() << 22) | (kSize << 4) | 14;
+    f.frame           = {
+        0xA0, (uint8_t)kSize, (uint8_t)(kSize >> 8), (uint8_t)(kSize >> 16),
+        0,    (uint8_t)bh,    (uint8_t)(bh >> 8),    (uint8_t)(bh >> 16)
+    };
+    for (int shift = 0; shift < 40; shift += 8) {
+        f.frame.push_back((uint8_t)(lh >> shift));
+    }
+    f.frame.insert(f.frame.end(), payload.begin(), payload.end());
+    f.frame.push_back(0);
+    std::vector<uint8_t> cpu;
+    ASSERT_TRUE(
+            test::decompressLibzstd(
+                    f.frame.data(), f.frame.size(), true, kSize, cpu));
+    ASSERT_TRUE(cpu == f.content);
+    expectDecodesExactly({ f }, /*checkMissedWrites=*/true);
+
+    // A missing end mark in the periodic stream must fail only its frame.
+    auto corrupt                            = f;
+    corrupt.frame[corrupt.frame.size() - 2] = 0;
+    const auto r = decodeOnGpu({ f, corrupt }, { kSize, kSize }, true);
+    ASSERT_FALSE(ZL_isError(r.report));
+    EXPECT_EQ(r.statuses.at(0), ZstdFrameStatus::ok);
+    EXPECT_TRUE(r.outputs.at(0) == f.content);
+    EXPECT_EQ(r.statuses.at(1), ZstdFrameStatus::corruption);
+}
+
 TEST(ZstdDecodeHuffmanTest, TableLog12UsesCanonicalDecode)
 {
     const HostFrame f = huffmanLog12Frame(1000);
