@@ -26,6 +26,7 @@ cpp_library(
     header_namespace = "",
     deps = [
         "../../../..:zstronglib",
+        "../codecs/bitunpack:plan_bitunpack_output",
         "../codecs/constant:plan_constant_output",
         "../codecs/conversion:plan_conversion_output",
         "../codecs/divide_by:divide_by",

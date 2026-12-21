@@ -1,0 +1,160 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+# Runtime-neutral bitunpack slice descriptor and byte-packing transformation.
+cpp_library(
+    # @autodeps-skip
+    name = "bitunpack",
+    headers = relative_headers(["bitunpack.hpp"]),
+    header_namespace = "",
+)
+
+# Output sizing and wire-header validation for the bitunpack codec.
+cpp_library(
+    # @autodeps-skip
+    name = "plan_bitunpack_output",
+    srcs = ["plan_bitunpack_output.cpp"],
+    headers = relative_headers(["plan_bitunpack_output.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":bitunpack",
+    ],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+# Runtime-neutral checks and descriptor construction for bitunpack runs.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_bitunpack_binding",
+    srcs = ["decode_bitunpack_binding.cpp"],
+    headers = relative_headers(["decode_bitunpack_binding.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":bitunpack",
+    ],
+)
+
+# CUDA decode kernel for bitunpack.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_bitunpack_kernel",
+    srcs = ["decode_bitunpack_kernel.cu"],
+    headers = relative_headers(["decode_bitunpack_kernel.cuh"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    exported_deps = [
+        "../../common:cuda_launch",
+        ":bitunpack",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# CUDA DecodeKernel entry for bitunpack.
+cpp_library(
+    # @autodeps-skip
+    name = "decode_bitunpack_cuda",
+    srcs = ["decode_bitunpack_cuda.cpp"],
+    headers = relative_headers(["decode_bitunpack_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_bitunpack_binding",
+        ":decode_bitunpack_kernel",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Real OpenZL bitunpack frame minting and reflection helpers for tests.
+cpp_library(
+    # @autodeps-skip
+    name = "bitunpack_test_frames",
+    srcs = ["tests/bitunpack_test_frames.cpp"],
+    headers = relative_headers(["tests/bitunpack_test_frames.h"]),
+    header_namespace = "",
+    deps = [
+        "../../../../../cpp:openzl_cpp",
+        "../../../../../tests:utils",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+    exported_deps = ["../../../../..:zstronglib"],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_bitunpack_output_test",
+    srcs = ["tests/PlanBitunpackOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../planning:codec_decode_registry",
+        "fbsource//third-party/googletest:gtest",
+        ":plan_bitunpack_output",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_bitunpack_binding_test",
+    srcs = ["tests/DecodeBitunpackBindingTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "fbsource//third-party/googletest:gtest",
+        ":bitunpack_test_frames",
+        ":decode_bitunpack_binding",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_bitunpack_cuda_test",
+    srcs = ["tests/DecodeBitunpackCudaTest.cpp"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        "../../../testkit:launch_runs",
+        "../../../testkit:testkit",
+        "../../common:cuda_error",
+        "../../common:cuda_raii",
+        "../../common:unread_frame_statuses",
+        "../../decompress:decompress_cuda",
+        "../../decompress:decompress_on_gpu",
+        "../../device:cuda_device",
+        "fbsource//third-party/googletest:gtest",
+        ":bitunpack",
+        ":bitunpack_test_frames",
+        ":decode_bitunpack_cuda",
+        ":decode_bitunpack_kernel",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
