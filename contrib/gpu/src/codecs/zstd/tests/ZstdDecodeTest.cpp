@@ -1034,10 +1034,11 @@ struct BitWriter {
 // repeat offset. Values 2 and 3 rotate different entries into the first slot.
 // The RLE tables have zero-bit state updates. Each sequence reads one offset
 // bit.
-HostFrame repeatOffsetFrame(uint32_t count)
+HostFrame
+repeatOffsetFrame(uint32_t count, uint8_t mlCode = 0, uint32_t pattern = 0)
 {
     const uint32_t literalSize = 8 * count;
-    const uint32_t outputSize  = literalSize + 3 * count;
+    const uint32_t outputSize  = literalSize + (3 + mlCode) * count;
     const uint32_t litHeader   = (literalSize << 4) | 12;
     std::vector<uint8_t> block = { (uint8_t)litHeader,
                                    (uint8_t)(litHeader >> 8),
@@ -1047,10 +1048,15 @@ HostFrame repeatOffsetFrame(uint32_t count)
     }
     block.insert(
             block.end(),
-            { (uint8_t)(0x80 + (count >> 8)), (uint8_t)count, 0x54, 8, 1, 0 });
+            { (uint8_t)(0x80 + (count >> 8)),
+              (uint8_t)count,
+              0x54,
+              8,
+              1,
+              mlCode });
     BitWriter bits;
     for (uint32_t i = count; i-- > 0;) {
-        bits.add(i % 3 == 0, 1);
+        bits.add((i + pattern) % 3 == 0, 1);
     }
     const auto stream = bits.finish();
     block.insert(block.end(), stream.begin(), stream.end());
@@ -1092,6 +1098,58 @@ TEST(ZstdDecodeMatchTest, RepeatOffsetsSurviveFullAndPartialTiles)
     EXPECT_EQ(r.statuses.at(1), ZstdFrameStatus::ok);
     EXPECT_EQ(r.statuses.at(2), ZstdFrameStatus::ok);
     EXPECT_EQ(r.statuses.at(3), ZstdFrameStatus::corruption);
+}
+
+// Mix short, medium, and long streams, with more medium blocks than wide
+// slots. The byte comparison fails if promotion or spillover drops a block,
+// uses another block's tables, or writes to the wrong sequence region.
+TEST(ZstdDecodeMatchTest, MediumStreamsDecodeWithWideAndCompactTables)
+{
+    int device = 0;
+    int numSMs = 0;
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(
+            cudaDeviceGetAttribute(
+                    &numSMs, cudaDevAttrMultiProcessorCount, device),
+            cudaSuccess);
+    ASSERT_GT(numSMs, 0);
+    // At most 32 CTAs per SM can be resident. Each compact CTA takes eight
+    // blocks in its first wave. Use short streams to exceed that capacity
+    // without making the batch large in bytes.
+    std::vector<HostFrame> frames;
+    for (uint32_t count : { 128u, 1024u, 4095u, 4096u }) {
+        const size_t copies = count == 128u ? 256u * numSMs
+                : count == 1024u            ? 4u * numSMs + 1u
+                                            : 1u;
+        std::vector<HostFrame> variants;
+        for (uint8_t mlCode = 0; mlCode < 4; ++mlCode) {
+            auto f = repeatOffsetFrame(count, mlCode, mlCode + count);
+            ASSERT_TRUE(
+                    test::decompressLibzstd(
+                            f.frame.data(),
+                            f.frame.size(),
+                            f.magicless,
+                            (11 + mlCode) * count,
+                            f.content));
+            variants.push_back(std::move(f));
+        }
+        for (size_t i = 0; i < copies; ++i) {
+            frames.push_back(variants[i % variants.size()]);
+        }
+    }
+    zstd::setDecodePathForTesting(zstd::DecodePath::pipeline);
+    const auto r = decodeOnGpuWith(
+            frames,
+            contentSizes(frames),
+            true,
+            /*jumpMinBytes=*/0,
+            /*complementOutputs=*/true);
+    zstd::setDecodePathForTesting(zstd::DecodePath::automatic);
+    ASSERT_FALSE(ZL_isError(r.report));
+    for (size_t i = 0; i < frames.size(); ++i) {
+        EXPECT_EQ(r.statuses[i], ZstdFrameStatus::ok) << i;
+        EXPECT_TRUE(r.outputs[i] == frames[i].content) << i;
+    }
 }
 
 /**
@@ -1527,14 +1585,10 @@ TEST(ZstdDecodeHuffmanTest, WeightNCountWorkspaceLimitMatchesLibzstd)
     }
 }
 
-// In this tree, 10 and 01 are distinct two-bit codes. Starting one bit late
-// in a run of 10s gives valid symbols but never reaches a true boundary.
-// A decoder that trusts that suffix writes 2 instead of 3. The other three
-// streams use mixed code lengths and must retain their output positions.
-TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
+HostFrame fourStreamHuffmanFrame(uint32_t size, bool periodic)
 {
-    constexpr uint32_t kSize    = 128 * 1024 - 1;
-    constexpr uint32_t kSegment = (kSize + 3) / 4;
+    const uint32_t kSize    = size;
+    const uint32_t kSegment = (kSize + 3) / 4;
     HostFrame f;
     f.content.resize(kSize);
     // Weights 1, 1, 2, 2 and implied 2 give codes 000, 001, 01, 10, 11.
@@ -1544,8 +1598,9 @@ TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
         BitWriter bits;
         const uint32_t end = std::min(kSize, (s + 1) * kSegment);
         for (uint32_t i = end; i-- > s * kSegment;) {
-            const uint8_t symbol = s == 3 ? 3 : (uint8_t)(rng() % 5);
-            f.content[i]         = symbol;
+            const uint8_t symbol =
+                    periodic && s == 3 ? 3 : (uint8_t)(rng() % 5);
+            f.content[i] = symbol;
             bits.add(symbol < 2 ? symbol : symbol - 1, symbol < 2 ? 3 : 2);
         }
         const auto bytes = bits.finish();
@@ -1567,6 +1622,17 @@ TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
     }
     f.frame.insert(f.frame.end(), payload.begin(), payload.end());
     f.frame.push_back(0);
+    return f;
+}
+
+// In this tree, 10 and 01 are distinct two-bit codes. Starting one bit late
+// in a run of 10s gives valid symbols but never reaches a true boundary.
+// A decoder that trusts that suffix writes 2 instead of 3. The other three
+// streams use mixed code lengths and must retain their output positions.
+TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
+{
+    constexpr uint32_t kSize = 128 * 1024 - 1;
+    const HostFrame f        = fourStreamHuffmanFrame(kSize, true);
     std::vector<uint8_t> cpu;
     ASSERT_TRUE(
             test::decompressLibzstd(
@@ -1582,6 +1648,46 @@ TEST(ZstdDecodeHuffmanTest, PeriodicStreamNextToVariableLengthStreams)
     EXPECT_EQ(r.statuses.at(0), ZstdFrameStatus::ok);
     EXPECT_TRUE(r.outputs.at(0) == f.content);
     EXPECT_EQ(r.statuses.at(1), ZstdFrameStatus::corruption);
+}
+
+// A batch mixes short blocks and medium blocks with variable-length and
+// periodic streams. If a split loses bytes or a bad end mark affects a
+// sibling frame, the bytes or the frame status differ from the oracle.
+TEST(ZstdDecodeHuffmanTest, MediumAndShortStreamsDecodeNextToCorruption)
+{
+    std::vector<HostFrame> frames{
+        fourStreamHuffmanFrame(6 * 1024, false),
+        fourStreamHuffmanFrame(7 * 1024, true),
+        fourStreamHuffmanFrame(9 * 1024, false),
+        fourStreamHuffmanFrame(8 * 1024, false),
+        fourStreamHuffmanFrame(16 * 1024, false),
+        fourStreamHuffmanFrame(28 * 1024 + 4, true),
+    };
+    for (const HostFrame& f : frames) {
+        std::vector<uint8_t> cpu;
+        ASSERT_TRUE(
+                test::decompressLibzstd(
+                        f.frame.data(),
+                        f.frame.size(),
+                        f.magicless,
+                        f.content.size(),
+                        cpu));
+        ASSERT_TRUE(cpu == f.content);
+    }
+    frames.push_back(frames.back());
+    frames.back().frame[frames.back().frame.size() - 2] = 0;
+    frames[1].frame[frames[1].frame.size() - 2]         = 0;
+    const auto r = decodeOnGpu(frames, contentSizes(frames), true, true);
+    ASSERT_FALSE(ZL_isError(r.report));
+    for (size_t i = 0; i + 1 < frames.size(); ++i) {
+        if (i == 1) {
+            EXPECT_EQ(r.statuses[i], ZstdFrameStatus::corruption);
+            continue;
+        }
+        EXPECT_EQ(r.statuses[i], ZstdFrameStatus::ok) << i;
+        EXPECT_TRUE(r.outputs[i] == frames[i].content) << i;
+    }
+    EXPECT_EQ(r.statuses.back(), ZstdFrameStatus::corruption);
 }
 
 TEST(ZstdDecodeHuffmanTest, TableLog12UsesCanonicalDecode)

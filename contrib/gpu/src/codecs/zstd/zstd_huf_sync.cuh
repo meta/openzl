@@ -19,7 +19,7 @@
 
 namespace openzl::gpu::zstd {
 
-/// Minimum uncompressed literals per 4-stream block routed to self-sync.
+/// Minimum literals in a four-stream block for the four-warp hufSyncKernel.
 constexpr uint32_t kLongHufMinLit = 32768;
 
 /// Threads per CTA for `hufSyncKernel`: four warps, one warp per stream.
@@ -348,19 +348,122 @@ __device__ __noinline__ bool mergeWalk(
     return ra.bitPos == rb.bitPos && rb.bitPos > loBit;
 }
 
-template <typename Lookup>
-__device__ HufSyncResult decodeHufStreamSyncWith(
+struct SyncGroup32 {
+    static constexpr int width = 32;
+    int lane;
+    using W = WarpOps<width>;
+    template <class T>
+    __device__ T shfl(T value, int src) const
+    {
+        return W::shfl(value, src);
+    }
+    __device__ int32_t shflUp(int32_t value, unsigned d) const
+    {
+        return W::shflUp(value, d);
+    }
+    __device__ uint32_t ballot(bool pred) const
+    {
+        return W::ballot(pred);
+    }
+    __device__ void sync() const
+    {
+        W::sync();
+    }
+    __device__ uint32_t inclusiveSum(uint32_t value) const
+    {
+        return W::inclusiveSum(value, lane);
+    }
+};
+
+// Hardware lane 8 * stream + lane belongs to this eight-lane group.
+struct SyncGroup8 {
+    static constexpr int width = 8;
+    int stream;
+    int lane;
+    using W = WarpOps<32>;
+    __device__ uint32_t mask() const
+    {
+        return W::laneGroup(stream * width, width);
+    }
+    template <class T>
+    __device__ T shfl(T value, int src) const
+    {
+        return __shfl_sync(mask(), value, src, width);
+    }
+    __device__ int32_t shflUp(int32_t value, unsigned d) const
+    {
+        return __shfl_up_sync(mask(), value, d, width);
+    }
+    __device__ uint32_t ballot(bool pred) const
+    {
+        return (__ballot_sync(mask(), pred) >> (stream * width)) & 0xffu;
+    }
+    __device__ void sync() const
+    {
+        W::groupSync(mask());
+    }
+    __device__ uint32_t inclusiveSum(uint32_t value) const
+    {
+#pragma unroll
+        for (unsigned d = 1; d < width; d <<= 1) {
+            const uint32_t below = __shfl_up_sync(mask(), value, d, width);
+            value += lane >= (int)d ? below : 0u;
+        }
+        return value;
+    }
+};
+
+struct SyncConfig32 {
+    static constexpr int minBits         = kSyncMinBitsPerLane;
+    static constexpr int minLanes        = 2;
+    static constexpr uint32_t probeSteps = kSyncProbeSteps;
+    static constexpr uint32_t mergeSteps = kSyncMaxMergeSteps;
+    static constexpr int repairRounds    = kSyncMaxRepairRounds;
+    __device__ static bool probe(uint32_t gcd)
+    {
+        return gcd == 1;
+    }
+    __device__ static bool bail(uint32_t failed, int lanes)
+    {
+        using W             = WarpOps<32>;
+        const int count     = W::popc(failed);
+        const uint32_t head = (1u << (max(3, (lanes + 3) / 4) + 1)) - 2u;
+        return (count >= 2 && count * 3 >= lanes - 1)
+                || W::popc(failed & head) >= 2;
+    }
+};
+
+struct SyncConfig8 {
+    static constexpr int minBits         = 1024;
+    static constexpr int minLanes        = 4;
+    static constexpr uint32_t probeSteps = 128;
+    static constexpr uint32_t mergeSteps = 256;
+    static constexpr int repairRounds    = 2;
+    __device__ static bool probe(uint32_t)
+    {
+        return true;
+    }
+    __device__ static bool bail(uint32_t failed, int lanes)
+    {
+        const int count = WarpOps<32>::popc(failed);
+        return count >= 2 || (lanes <= 5 && count >= 1);
+    }
+};
+
+template <typename Group, typename Config, typename Lookup>
+__device__ HufSyncResult decodeHufStreamSyncCore(
         const Lookup& lookup,
         const uint8_t* src,
         size_t srcSize,
         uint32_t codeGcd,
         uint8_t* dst,
         size_t dstSize,
-        int lane,
+        Group group,
         HufSyncTail& outTail)
 {
-    using W = WarpOps<32>;
-    outTail = HufSyncTail{ 0, 0 };
+    using W        = WarpOps<32>;
+    const int lane = group.lane;
+    outTail        = HufSyncTail{ 0, 0 };
     if (srcSize < 1 || srcSize > (1u << 24) || dstSize > (1u << 24)) {
         return HufSyncResult::corrupt;
     }
@@ -373,7 +476,8 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
         return totalBits == 0 ? HufSyncResult::ok : HufSyncResult::corrupt;
     }
     // Every valid Huffman code consumes at least one bit.
-    if (totalBits < (int32_t)dstSize) {
+    if (totalBits < (int32_t)dstSize
+        || totalBits > (int32_t)dstSize * fse::kMaxHufTableLog) {
         return HufSyncResult::corrupt;
     }
 
@@ -381,8 +485,8 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
     view.init(src, srcSize);
     SyncBitCursor cur;
 
-    const int L = min(32, max(1, totalBits / kSyncMinBitsPerLane));
-    if (L <= 1) {
+    const int L = min(Group::width, max(1, totalBits / Config::minBits));
+    if (L < Config::minLanes) {
         // Short stream inside a large block: decode directly on lane 0 in
         // parallel with sibling streams.
         bool ok = false;
@@ -390,7 +494,7 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
             ok = cur.writeSlice(view, lookup, totalBits, dst, (uint32_t)dstSize)
                     == 0;
         }
-        return W::shfl(ok, 0) ? HufSyncResult::ok : HufSyncResult::corrupt;
+        return group.shfl(ok, 0) ? HufSyncResult::ok : HufSyncResult::corrupt;
     }
 
     const auto splitAt = [&](int t) -> int32_t {
@@ -409,32 +513,22 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
     const int32_t hiBit = splitAt(lane);
     const int32_t loBit = splitAt(lane + 1);
 
-    // Early convergence probe before Phase-1 counting: when codeGcd == 1, test
-    // whether (hiBit, hiBit - 1) merge quickly at each split. Defer immediately
-    // when at least two splits fail and they are at least one third of all
-    // splits, or when at least two of the first max(3, ceil(L / 4)) splits
-    // fail (where prefix reuse cannot amortize Phase 1).
-    if (codeGcd == 1u) {
+    // Probe splits before counting. Defer streams whose splits do not converge.
+    if (Config::probe(codeGcd)) {
         bool probeOk = true;
         if (lane > 0 && lane < L) {
-            uint32_t pa = 0, pb = 0;
+            uint32_t a = 0, b = 0;
             probeOk = mergeWalk(
                     view,
                     lookup,
                     hiBit,
-                    hiBit - 1,
+                    hiBit - (int32_t)codeGcd,
                     loBit,
-                    kSyncProbeSteps,
-                    pa,
-                    pb);
+                    Config::probeSteps,
+                    a,
+                    b);
         }
-        const uint32_t probeFailMask = W::ballot(!probeOk);
-        const int failCount          = W::popc(probeFailMask);
-        const int headEnd            = max(3, (L + 3) / 4);
-        const uint32_t headMask      = (1u << (headEnd + 1)) - 2u;
-        const int headFailCount      = W::popc(probeFailMask & headMask);
-        if ((failCount >= 2 && failCount * 3 >= (L - 1))
-            || headFailCount >= 2) {
+        if (Config::bail(group.ballot(!probeOk), L)) {
             outTail = HufSyncTail{ totalBits, 0 };
             return HufSyncResult::deferredTail;
         }
@@ -448,7 +542,7 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
     }
 
     // Phase 2: Round-1 parallel reconciliation from predecessor's Phase-1 exit.
-    const int32_t initPredEnd = W::shflUp(gEnd, 1);
+    const int32_t initPredEnd = group.shflUp(gEnd, 1);
     int32_t curStart          = (lane == 0) ? totalBits : initPredEnd;
     uint32_t curCount         = guessCount;
     int32_t curEnd            = gEnd;
@@ -461,7 +555,7 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
                     hiBit,
                     curStart,
                     loBit,
-                    kSyncMaxMergeSteps,
+                    Config::mergeSteps,
                     gSyms,
                     tSyms)) {
             curCount = tSyms + (guessCount - gSyms);
@@ -470,16 +564,16 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
         }
     }
 
-    int32_t predEnd  = W::shflUp(curEnd, 1);
-    bool laneOk      = valid && (lane == 0 || lane >= L || curStart == predEnd);
-    uint32_t badMask = W::ballot(!laneOk);
+    // curStart already uses the predecessor's initial end. Successful
+    // reconciliation preserves curEnd, so this check needs no second shuffle.
+    uint32_t badMask = group.ballot(!valid);
 
     // Phase 2b: Bounded repair only when few enough lanes failed Round 1 that
     // repair can clear them; otherwise skip wasted repairs and defer the tail.
-    if (badMask != 0 && W::popc(badMask) <= kSyncMaxRepairRounds) {
-        for (int rep = 0; rep < kSyncMaxRepairRounds && badMask != 0; ++rep) {
+    if (badMask != 0 && W::popc(badMask) <= Config::repairRounds) {
+        for (int rep = 0; rep < Config::repairRounds && badMask != 0; ++rep) {
             const int firstBad            = W::ffs(badMask) - 1;
-            const int32_t verifiedPredEnd = W::shfl(curEnd, firstBad - 1);
+            const int32_t verifiedPredEnd = group.shfl(curEnd, firstBad - 1);
             if (lane == firstBad) {
                 const bool predChanged = (verifiedPredEnd != curStart);
                 curStart               = verifiedPredEnd;
@@ -492,7 +586,7 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
                                 hiBit,
                                 curStart,
                                 loBit,
-                                kSyncMaxMergeSteps,
+                                Config::mergeSteps,
                                 gSyms,
                                 tSyms)) {
                         curCount  = tSyms + (guessCount - gSyms);
@@ -506,9 +600,10 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
                 }
                 valid = true;
             }
-            predEnd = W::shflUp(curEnd, 1);
-            laneOk  = valid && (lane == 0 || lane >= L || curStart == predEnd);
-            badMask = W::ballot(!laneOk);
+            const int32_t predEnd = group.shflUp(curEnd, 1);
+            const bool laneOk =
+                    valid && (lane == 0 || lane >= L || curStart == predEnd);
+            badMask = group.ballot(!laneOk);
         }
     }
 
@@ -518,30 +613,29 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
     if (badMask != 0) {
         const int firstBad      = W::ffs(badMask) - 1;
         const uint32_t myCount  = (lane < firstBad) ? curCount : 0u;
-        const uint32_t incl     = W::inclusiveSum(myCount, lane);
+        const uint32_t incl     = group.inclusiveSum(myCount);
         const uint32_t dstOff   = incl - myCount;
-        const uint32_t prefSyms = W::shfl(incl, firstBad - 1);
-        const int32_t tailBit   = W::shfl(curEnd, firstBad - 1);
-        // Lane `firstBad - 1` stops at a nonfinal split (>= 3072 bits above
-        // bit 0) and crosses it by at most 11 bits, so `tailBit` is always
-        // positive; reaching `dstSize` before the tail means corruption.
+        const uint32_t prefSyms = group.shfl(incl, firstBad - 1);
+        const int32_t tailBit   = group.shfl(curEnd, firstBad - 1);
+        // A verified prefix must leave both input bits and output symbols
+        // for the tail.
         if (prefSyms >= dstSize || tailBit <= 0) {
             return HufSyncResult::corrupt;
         }
         if (lane < firstBad) {
             cur.writeSlice(view, lookup, curStart, dst + dstOff, curCount);
         }
-        W::sync();
+        group.sync();
         outTail = HufSyncTail{ tailBit, prefSyms };
         return HufSyncResult::deferredTail;
     }
 
     // Prefix sum verified symbol counts across active lanes [0, L).
     const uint32_t myCount  = (lane < L) ? curCount : 0u;
-    const uint32_t incl     = W::inclusiveSum(myCount, lane);
+    const uint32_t incl     = group.inclusiveSum(myCount);
     const uint32_t dstOff   = incl - myCount;
-    const uint32_t totalSym = W::shfl(incl, L - 1);
-    const int32_t finalBit  = W::shfl(curEnd, L - 1);
+    const uint32_t totalSym = group.shfl(incl, L - 1);
+    const int32_t finalBit  = group.shfl(curEnd, L - 1);
 
     // Exact end check before writing any output byte.
     if (totalSym != dstSize || finalBit != 0) {
@@ -552,8 +646,30 @@ __device__ HufSyncResult decodeHufStreamSyncWith(
     if (lane < L) {
         cur.writeSlice(view, lookup, curStart, dst + dstOff, curCount);
     }
-    W::sync();
+    group.sync();
     return HufSyncResult::ok;
+}
+
+template <typename Lookup>
+__device__ HufSyncResult decodeHufStreamSyncWith(
+        const Lookup& lookup,
+        const uint8_t* src,
+        size_t srcSize,
+        uint32_t codeGcd,
+        uint8_t* dst,
+        size_t dstSize,
+        int lane,
+        HufSyncTail& outTail)
+{
+    return decodeHufStreamSyncCore<SyncGroup32, SyncConfig32>(
+            lookup,
+            src,
+            srcSize,
+            codeGcd,
+            dst,
+            dstSize,
+            SyncGroup32{ lane },
+            outTail);
 }
 
 __device__ __noinline__ inline HufSyncResult decodeHufStreamSyncCanonical(
@@ -661,6 +777,110 @@ __device__ __noinline__ inline bool decodeHufStreamTail(
                    dst + tail.dstOff,
                    rem)
             == 0;
+}
+
+/// Minimum literals in a four-stream block for one-warp self-sync.
+constexpr uint32_t kMedHufMinLit = 12288;
+static_assert(kMedHufMinLit < kLongHufMinLit);
+
+namespace detail {
+
+template <typename Lookup>
+__device__ bool decodeHufStreamSync8With(
+        const Lookup& lookup,
+        const uint8_t* src,
+        size_t srcSize,
+        uint32_t codeGcd,
+        uint8_t* dst,
+        size_t dstSize,
+        int stream,
+        int lane)
+{
+    const SyncGroup8 group{ stream, lane };
+    HufSyncTail tail;
+    const auto result = decodeHufStreamSyncCore<SyncGroup8, SyncConfig8>(
+            lookup, src, srcSize, codeGcd, dst, dstSize, group, tail);
+    if (result != HufSyncResult::deferredTail) {
+        return result == HufSyncResult::ok;
+    }
+    bool ok = true;
+    if (lane == 0) {
+        SyncBitView view;
+        view.init(src, srcSize);
+        SyncBitCursor cur;
+        ok = cur.writeSlice(
+                     view,
+                     lookup,
+                     tail.startBit,
+                     dst + tail.dstOff,
+                     (uint32_t)dstSize - tail.dstOff)
+                == 0;
+    }
+    return WarpOps<32>::groupAll(group.mask(), ok);
+}
+
+__device__ __noinline__ inline bool decodeHufStreamSync8Canonical(
+        const fse::HufCanonical* c,
+        const uint8_t* src,
+        size_t srcSize,
+        uint32_t codeGcd,
+        uint8_t* dst,
+        size_t dstSize,
+        int sIdx,
+        int sl)
+{
+    return decodeHufStreamSync8With(
+            SyncCanonicalLookup{ c },
+            src,
+            srcSize,
+            codeGcd,
+            dst,
+            dstSize,
+            sIdx,
+            sl);
+}
+
+} // namespace detail
+
+/**
+ * Decodes one Huffman stream cooperatively across eight lanes of a warp
+ * (sub-warp @p sIdx in `[0, 3]`, sub-lane @p sl in `[0, 7]`). Falls back to
+ * serial decoding on sub-lane 0 when splits do not converge.
+ */
+__device__ __noinline__ inline bool decodeHufStreamSync8(
+        const uint8_t* src,
+        size_t srcSize,
+        const uint16_t* table,
+        int tableLog,
+        uint32_t codeGcd,
+        uint8_t* dst,
+        size_t dstSize,
+        int sIdx,
+        int sl)
+{
+    if (tableLog < 1 || tableLog > fse::kMaxHufTableLog) {
+        return false;
+    }
+    if (tableLog > fse::kHufFastTableLog) {
+        return detail::decodeHufStreamSync8Canonical(
+                reinterpret_cast<const fse::HufCanonical*>(table),
+                src,
+                srcSize,
+                codeGcd,
+                dst,
+                dstSize,
+                sIdx,
+                sl);
+    }
+    return detail::decodeHufStreamSync8With(
+            detail::SyncFastLookup{ table, 32u - (uint32_t)tableLog },
+            src,
+            srcSize,
+            codeGcd,
+            dst,
+            dstSize,
+            sIdx,
+            sl);
 }
 
 } // namespace openzl::gpu::zstd
