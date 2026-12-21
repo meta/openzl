@@ -16,7 +16,7 @@ struct CudaDeviceOptions {
      * ZstdMatchResolution::pointerJump, resolves the matches of each frame of
      * at least kZstdPointerJumpMinBytes content bytes by pointer jumping,
      * which lowers the latency of a call with large zstd frames, and adds
-     * about 5 bytes of scratch per content byte of these frames. Smaller
+     * about 4 bytes of scratch per content byte of these frames. Smaller
      * frames execute serially. ZstdMatchResolution::serial executes every
      * frame serially, with the least scratch and memory traffic.
      */

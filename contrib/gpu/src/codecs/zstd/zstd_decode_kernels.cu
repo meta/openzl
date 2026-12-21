@@ -1934,7 +1934,11 @@ struct BlockDesc {
     uint32_t hufTreeOff; // tree description that the literals use
     uint32_t nbSeq;
     uint32_t seqOff; // sequence bitstream
-    uint32_t seqSize;
+    // Sequence bitstream size during sequence decode and two-warp execution.
+    // In the pipeline, prefixKernel overwrites this with the staged Huffman
+    // literal end offset from the end of the frame's seqs_d region, or 0
+    // when literals stay in dst_d or src_d.
+    uint32_t seqSizeOrLitStageEnd;
     uint32_t seqStart; // first sequence slot of the frame's region
     uint32_t desc[3];  // per LL, OF, ML: RLE symbol or table description
     uint32_t finalRep[3];
@@ -1948,32 +1952,6 @@ struct BlockDesc {
     uint8_t pad;
     uint32_t frame; // index of the block's frame
 };
-
-/// The Huffman kernel writes the literals of @p b to the end of the block's
-/// output region, where the placement and execution kernels read them.
-__device__ __forceinline__ uint8_t* hufLiteralsDst(
-        const ZstdFrame& f,
-        const BlockDesc& b)
-{
-    return f.dst_d + b.outOff + b.outSize - b.litSize;
-}
-
-/// @returns the literals of @p b: Huffman literals in the destination, and
-/// raw or RLE literals in the frame source.
-__device__ __forceinline__ LiteralSource
-blockLiterals(const ZstdFrame& f, const BlockDesc& b)
-{
-    const bool huf = b.litType == kLitCompressed || b.litType == kLitTreeless;
-    const uint8_t* const ptr = huf ? hufLiteralsDst(f, b) : f.src_d + b.litOff;
-    return LiteralSource{
-        .ptr     = ptr,
-        .rle     = b.litType == kLitRle,
-        .rleByte = b.rleByte,
-        .inDst   = huf,
-        .lo      = huf ? ptr : f.src_d,
-        .hi      = huf ? ptr + b.litSize : f.src_d + f.srcSize,
-    };
-}
 
 /// Indices into `Pipeline::counters_d`.
 enum : int {
@@ -2020,6 +1998,45 @@ struct Pipeline {
     uint64_t totalSeqs;      // entries of seqs_d
 };
 
+/// Returns the Huffman literals destination for block @p b: the proven-free
+/// tail of the frame's `seqs_d` slice when staged for pointer jumping
+/// (`seqSizeOrLitStageEnd != 0`), or the end of the block's output region in
+/// `dst_d`.
+__device__ __forceinline__ uint8_t* hufLiteralsDst(
+        const ZstdFrame& f,
+        const BlockDesc& b,
+        const Pipeline& pl,
+        uint32_t fi)
+{
+    if (b.seqSizeOrLitStageEnd != 0u) {
+        return reinterpret_cast<uint8_t*>(pl.seqs_d + pl.seqBase_d[fi + 1])
+                - b.seqSizeOrLitStageEnd;
+    }
+    return f.dst_d + b.outOff + b.outSize - b.litSize;
+}
+
+/// Returns the literal source of @p b: staged in the frame's `seqs_d` tail,
+/// decoded at the end of the block's output in `dst_d`, or in `src_d`.
+__device__ __forceinline__ LiteralSource blockLiterals(
+        const ZstdFrame& f,
+        const BlockDesc& b,
+        const Pipeline& pl,
+        uint32_t fi)
+{
+    const bool huf = b.litType == kLitCompressed || b.litType == kLitTreeless;
+    const uint8_t* const ptr =
+            huf ? hufLiteralsDst(f, b, pl, fi) : f.src_d + b.litOff;
+    const bool inDst = huf && b.seqSizeOrLitStageEnd == 0u;
+    return LiteralSource{
+        .ptr     = ptr,
+        .rle     = b.litType == kLitRle,
+        .rleByte = b.rleByte,
+        .inDst   = inDst,
+        .lo      = huf ? ptr : f.src_d,
+        .hi      = huf ? ptr + b.litSize : f.src_d + f.srcSize,
+    };
+}
+
 /// A long sequence stream can amortize the cost of expanding the tables.
 constexpr uint32_t kLongSeqMin = 4096;
 
@@ -2037,18 +2054,11 @@ __device__ inline uint32_t seqWorkCount(const uint32_t* counters)
     return counters[kCountLongSeq] + counters[kCountShortSeq];
 }
 
-/// Appends each Huffman block at most once: long 4-stream blocks from the front
-/// of `hufBlocks_d`, short and single-stream blocks from the back.
-__device__ __forceinline__ void enqueueHufBlock(
-        const Pipeline& pl,
-        uint32_t gb,
+__device__ __forceinline__ bool isLongHufBlock(
         bool singleStream,
         uint32_t litSize)
 {
-    const bool isLong   = !singleStream && litSize >= kLongHufMinLit;
-    const uint32_t rank = atomicAdd(
-            &pl.counters_d[isLong ? kCountLongHuf : kCountHufBlocks], 1u);
-    pl.hufBlocks_d[isLong ? rank : pl.totalBlocks - 1 - rank] = gb;
+    return !singleStream && litSize >= kLongHufMinLit;
 }
 
 /// Largest block count of a pipeline launch, because the work lists hold
@@ -2083,6 +2093,15 @@ __host__ __device__ constexpr uint64_t jumpPositionsOfFrame(
     return dstSize == 0 ? 4 : (dstSize + 3) / 4 * 4;
 }
 
+/// Whether frame @p fi resolves its matches by pointer jumping: its range
+/// of the pointer-jump state (@p base, see JumpState) holds its content.
+__device__ __forceinline__ bool
+isJumpFrame(const uint32_t* base, uint32_t fi, size_t dstSize)
+{
+    return base != nullptr && dstSize != 0
+            && base[fi + 1] - base[fi] >= dstSize;
+}
+
 /// Table source of one sequence symbol type, after Repeat_Mode resolution.
 struct TableSource {
     uint8_t mode;
@@ -2092,8 +2111,9 @@ struct TableSource {
 
 /**
  * Parses the table description of one symbol type at @p off in the frame,
- * like ZSTD_buildSeqTable, without building the table. Repeat mode returns
- * the previous source.
+ * like ZSTD_buildSeqTable, without building the table. This function accepts
+ * only non-repeat modes. The frame scan resolves repeat modes after local
+ * parsing.
  *
  * @returns the description size, or -1 on corruption.
  */
@@ -2104,7 +2124,6 @@ __device__ int scanSeqTable(
         const uint8_t* frameSrc,
         uint32_t off,
         uint32_t end,
-        bool hasRepeat,
         TableSource& src,
         int16_t* norm)
 {
@@ -2123,8 +2142,6 @@ __device__ int scanSeqTable(
             src = TableSource{ kModeRle, 0, symbol };
             return 1;
         }
-        case kModeRepeat:
-            return hasRepeat ? 0 : -1;
         default: {
             int lastSymbol = 0;
             int log        = 0;
@@ -2145,235 +2162,826 @@ __device__ int scanSeqTable(
     }
 }
 
+/// Block-header coordinates collected by the serial 3-byte header walk.
+struct ScanHeaderEntry {
+    uint32_t srcOff;
+    uint32_t cSize;
+    uint32_t rawSize;
+    uint8_t type;
+};
+
+/// Block-local parse outputs before cross-block repeat and sequence-budget
+/// scans.
+struct ParsedBlock {
+    BlockDesc desc;
+    TableSource table[3];
+    uint8_t rawMode[3];
+    uint32_t nbSeq;
+    uint32_t treeOff;
+    uint8_t setsTree;
+    uint8_t needsTree;
+    uint8_t setsSeq;
+    uint8_t enqLit;
+    uint8_t enqLongSeq;
+    uint8_t enqShortSeq;
+    uint8_t enqPlace;
+    uint8_t enqLongHuf;
+    uint8_t enqShortHuf;
+};
+
 /**
- * Walks the blocks of frame @p fi on one thread and fills its block
- * descriptors. Writes the frame status: ok, an error, or kStatusFallback when
- * the frame does not fit the pipeline budgets.
+ * Parses one block's local headers and non-repeat FSE table headers without
+ * resolving cross-block repeat dependencies or sequence budgets.
+ *
+ * @returns false on block corruption.
  */
-__device__ void scanFrame(
+__device__ bool parseBlockLocal(
+        const uint8_t* src,
+        uint32_t fi,
+        uint32_t blockMax,
+        const ScanHeaderEntry& he,
+        int16_t* norm,
+        ParsedBlock& out)
+{
+    out          = ParsedBlock{};
+    BlockDesc& b = out.desc;
+    b.frame      = fi;
+    b.srcOff     = he.srcOff;
+    b.cSize      = he.cSize;
+    b.type       = he.type;
+    if (he.type == kBlockRaw || he.type == kBlockRle) {
+        b.outSize = he.rawSize;
+        b.rleByte =
+                he.type == kBlockRle ? (uint8_t)loadByte(src + he.srcOff) : 0;
+        out.enqLit = 1;
+        return true;
+    }
+    if (he.cSize > blockMax) {
+        return false;
+    }
+    const uint8_t* const ip = src + he.srcOff;
+    Literals lit;
+    if (!parseLiterals(ip, he.cSize, lit) || lit.size > blockMax) {
+        return false;
+    }
+    b.litType      = (uint8_t)lit.type;
+    b.litSize      = lit.size;
+    b.singleStream = lit.singleStream;
+    b.litOff       = he.srcOff + lit.headerSize;
+    b.litCSize     = lit.compressedSize;
+    if (lit.type == kLitRle) {
+        b.rleByte = (uint8_t)loadByte(ip + lit.headerSize);
+    } else if (lit.type == kLitCompressed) {
+        out.setsTree = 1;
+        out.treeOff  = b.litOff;
+        b.hufTreeOff = b.litOff;
+    } else if (lit.type == kLitTreeless) {
+        out.needsTree = 1;
+    }
+    const uint8_t* seqHeader = src + he.srcOff + lit.sectionSize;
+    const uint32_t send      = he.srcOff + he.cSize;
+    uint32_t nbSeq           = 0;
+    if (!readSeqCount(seqHeader, src + send, nbSeq)) {
+        return false;
+    }
+    uint32_t sp = (uint32_t)(seqHeader - src);
+    b.nbSeq     = nbSeq;
+    if (nbSeq == 0) {
+        if (sp != send) {
+            return false;
+        }
+        b.outSize = lit.size;
+        if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
+            const bool isLong = isLongHufBlock(lit.singleStream, lit.size);
+            out.enqLongHuf    = isLong ? 1 : 0;
+            out.enqShortHuf   = isLong ? 0 : 1;
+        } else if (lit.size != 0) {
+            out.enqLit = 1;
+        }
+        return true;
+    }
+    if (sp >= send) {
+        return false;
+    }
+    const uint32_t modes = loadByte(src + sp++);
+    if (modes & 3u) {
+        return false;
+    }
+    const uint32_t modeOf[3] = { modes >> 6,
+                                 (modes >> 4) & 3u,
+                                 (modes >> 2) & 3u };
+    const int maxSym[3]      = { kMaxLLSymbol, kMaxOFSymbol, kMaxMLSymbol };
+    const int maxLog[3] = { kMaxLLTableLog, kMaxOFTableLog, kMaxMLTableLog };
+    for (int t = 0; t < 3; ++t) {
+        out.rawMode[t] = (uint8_t)modeOf[t];
+        if (modeOf[t] == kModeRepeat) {
+            continue;
+        }
+        TableSource ts{};
+        const int used = scanSeqTable(
+                modeOf[t], maxSym[t], maxLog[t], src, sp, send, ts, norm);
+        if (used < 0) {
+            return false;
+        }
+        sp += (uint32_t)used;
+        out.table[t]  = ts;
+        b.mode[t]     = ts.mode;
+        b.tableLog[t] = ts.log;
+        b.desc[t]     = ts.desc;
+    }
+    out.setsSeq            = 1;
+    out.nbSeq              = nbSeq;
+    b.seqOff               = sp;
+    b.seqSizeOrLitStageEnd = send - sp;
+    const bool isLng       = nbSeq >= kLongSeqMin;
+    out.enqLongSeq         = isLng ? 1 : 0;
+    out.enqShortSeq        = isLng ? 0 : 1;
+    if (nbSeq <= kPlaceMaxSeq && lit.size >= kPlaceMinLiterals) {
+        b.placed     = 1;
+        out.enqPlace = 1;
+    }
+    if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
+        const bool isLong = isLongHufBlock(lit.singleStream, lit.size);
+        out.enqLongHuf    = isLong ? 1 : 0;
+        out.enqShortHuf   = isLong ? 0 : 1;
+    }
+    return true;
+}
+
+__device__ __forceinline__ TableSource
+shflTableSource(const TableSource& ts, int srcLane)
+{
+    using W               = WarpOps<kWarpSize>;
+    const uint32_t packed = (uint32_t)ts.mode | ((uint32_t)ts.log << 8);
+    const uint32_t shPack = W::shfl(packed, srcLane);
+    const uint32_t shDesc = W::shfl(ts.desc, srcLane);
+    return TableSource{ (uint8_t)(shPack & 0xFFu),
+                        (uint8_t)((shPack >> 8) & 0xFFu),
+                        shDesc };
+}
+
+__device__ __forceinline__ void warpEnqueueBlock(
+        uint32_t* list,
+        uint32_t* counter,
+        bool active,
+        uint32_t gb,
+        bool fromBack,
+        uint32_t totalBlocks,
+        int lane)
+{
+    using W             = WarpOps<kWarpSize>;
+    const uint32_t mask = W::ballot(active);
+    if (mask == 0) {
+        return;
+    }
+    uint32_t base = 0;
+    if (lane == 0) {
+        base = atomicAdd(counter, (uint32_t)W::popc(mask));
+    }
+    base = W::shfl(base, 0);
+    if (active) {
+        const uint32_t rank =
+                base + (uint32_t)W::popc(mask & ((1u << lane) - 1u));
+        list[fromBack ? (totalBlocks - 1u - rank) : rank] = gb;
+    }
+}
+
+/// Maximum blocks scanned serially on one lane in packed mode before deferring
+/// to warp-parallel scanning.
+constexpr uint32_t kInlineMaxBlocks = 4;
+
+enum : uint32_t {
+    kEnqLit      = 1u << 0,
+    kEnqLongSeq  = 1u << 1,
+    kEnqShortSeq = 1u << 2,
+    kEnqPlace    = 1u << 3,
+    kEnqLongHuf  = 1u << 4,
+    kEnqShortHuf = 1u << 5,
+};
+
+__device__ __forceinline__ uint32_t packEnqFlags(const ParsedBlock& pb)
+{
+    return (pb.enqLit ? kEnqLit : 0u) | (pb.enqLongSeq ? kEnqLongSeq : 0u)
+            | (pb.enqShortSeq ? kEnqShortSeq : 0u)
+            | (pb.enqPlace ? kEnqPlace : 0u)
+            | (pb.enqLongHuf ? kEnqLongHuf : 0u)
+            | (pb.enqShortHuf ? kEnqShortHuf : 0u);
+}
+
+/**
+ * Scans a single-block frame on one lane, or up to `kInlineMaxBlocks` blocks
+ * serially on one lane when @p packedMode is true. Reports false when the frame
+ * has more blocks so the warp scans it cooperatively without leaking partial
+ * work. Records enqueue flags in @p enqBase, @p enqCount, and @p enqPacked only
+ * when the frame succeeds so the warp can coalesce list updates after
+ * reconvergence.
+ *
+ * @returns true if frame @p fi is finished, false if deferred to scanFrameWarp.
+ */
+template <bool kEnqueueLists>
+__device__ bool scanInlineOrDefer(
         const ZstdFrame& f,
         uint32_t fi,
         const Pipeline& pl,
         uint32_t* statuses,
-        FailureOutputs failure)
+        FailureOutputs failure,
+        int16_t* norm,
+        bool packedMode,
+        uint32_t& enqBase,
+        uint32_t& enqCount,
+        uint32_t& enqPacked)
 {
+    enqCount            = 0;
+    enqPacked           = 0;
     const FrameHeader h = parseFrameHeader(f);
     if (h.status != ZstdFrameStatus::ok) {
         writeFinalStatus(statuses, fi, h.status, f, failure);
-        return;
+        return true;
     }
     auto fallback = [&]() {
         statuses[fi] = kStatusFallback;
         pl.fallback_d[atomicAdd(&pl.counters_d[kCountFallback], 1u)] = fi;
     };
-    if (f.srcSize >= kPipelineMaxFrame || f.dstSize >= kPipelineMaxFrame) {
-        fallback();
-        return;
-    }
-    // The frame ends past the budget that the launch received.
-    if (pl.blockBase_d[fi + 1] > pl.totalBlocks
+    if (f.srcSize >= kPipelineMaxFrame || f.dstSize >= kPipelineMaxFrame
+        || pl.blockBase_d[fi + 1] > pl.totalBlocks
         || pl.seqBase_d[fi + 1] > pl.totalSeqs) {
         fallback();
-        return;
+        return true;
     }
-    const uint8_t* const src = f.src_d;
-    const uint32_t srcSize   = (uint32_t)f.srcSize;
-    const uint32_t blockMax =
-            (uint32_t)min(h.windowSize, (uint64_t)kBlockSizeMax);
+    const uint8_t* const src   = f.src_d;
+    const uint32_t srcSize     = (uint32_t)f.srcSize;
     const uint32_t blockBase   = pl.blockBase_d[fi];
     const uint32_t blockBudget = pl.blockBase_d[fi + 1] - blockBase;
-    // Keep the sequence budget in 64 bits to match pl.seqBase_d without
-    // narrowing in the scan loop.
+    const uint32_t blockMax =
+            (uint32_t)min(h.windowSize, (uint64_t)kBlockSizeMax);
     const uint64_t seqBudget = pl.seqBase_d[fi + 1] - pl.seqBase_d[fi];
-    BlockDesc* const blocks  = pl.blocks_d + blockBase;
-    int16_t norm[kMaxMLSymbol + 1];
-    TableSource last[3] = {};
-    bool hasSeqTables   = false;
-    uint32_t lastTree   = 0;
-    bool hasTree        = false;
-    uint32_t seqUsed    = 0;
-    uint32_t n          = 0;
-    uint32_t pos        = h.headerEnd;
-    const auto corrupt  = [&]() {
+    uint32_t pos             = h.headerEnd;
+    auto corrupt             = [&]() {
         writeFinalStatus(statuses, fi, ZstdFrameStatus::corruption, f, failure);
     };
-    for (;;) {
+    if (srcSize - pos < 3) {
+        corrupt();
+        return true;
+    }
+    const uint32_t bh0   = loadLE24(src + pos);
+    const bool isLast0   = (bh0 & 1u) != 0;
+    const uint32_t type0 = (bh0 >> 1) & 3u;
+    const uint32_t size0 = bh0 >> 3;
+    if (type0 == 3u) {
+        corrupt();
+        return true;
+    }
+    const uint32_t cSize0 = type0 == 1u ? 1u : size0;
+    if (cSize0 > srcSize - (pos + 3)) {
+        corrupt();
+        return true;
+    }
+    if (blockBudget == 0) {
+        fallback();
+        return true;
+    }
+    if (type0 == kBlockCompressed && size0 > blockMax) {
+        corrupt();
+        return true;
+    }
+    pos += 3;
+    const ScanHeaderEntry he0{ pos, cSize0, size0, (uint8_t)type0 };
+    pos += cSize0;
+    if (isLast0) {
+        ParsedBlock pb;
+        if (!parseBlockLocal(src, fi, blockMax, he0, norm, pb)
+            || pb.needsTree) {
+            corrupt();
+            return true;
+        }
+        if (pb.setsSeq) {
+            if (pb.rawMode[0] == kModeRepeat || pb.rawMode[1] == kModeRepeat
+                || pb.rawMode[2] == kModeRepeat) {
+                corrupt();
+                return true;
+            }
+            if (pb.nbSeq > seqBudget) {
+                fallback();
+                return true;
+            }
+            pb.desc.seqStart = 0;
+        }
+        if (h.checksum) {
+            if (srcSize - pos < 4) {
+                corrupt();
+                return true;
+            }
+            pos += 4;
+        }
+        if (pos != srcSize) {
+            fallback();
+            return true;
+        }
+        pl.blocks_d[blockBase] = pb.desc;
+        if constexpr (kEnqueueLists) {
+            enqBase   = blockBase;
+            enqCount  = 1;
+            enqPacked = packEnqFlags(pb);
+        }
+        pl.scans_d[fi] = FrameScan{ 1, blockMax };
+        statuses[fi]   = (uint32_t)ZstdFrameStatus::ok;
+        return true;
+    }
+    if (!packedMode) {
+        return false;
+    }
+
+    ScanHeaderEntry localHdr[kInlineMaxBlocks];
+    localHdr[0]       = he0;
+    uint32_t count    = 1;
+    uint32_t chainErr = 0; // 0=none, 1=corrupt, 2=fallback
+    bool done         = false;
+#pragma unroll
+    for (uint32_t k = 1; k < kInlineMaxBlocks; ++k) {
         if (srcSize - pos < 3) {
-            return corrupt();
+            chainErr = 1;
+            break;
         }
         const uint32_t bh   = loadLE24(src + pos);
-        const bool isLast   = bh & 1;
-        const uint32_t type = (bh >> 1) & 3;
+        const bool isLast   = (bh & 1u) != 0;
+        const uint32_t type = (bh >> 1) & 3u;
         const uint32_t size = bh >> 3;
         pos += 3;
-        if (type == 3) {
-            return corrupt();
+        if (type == 3u) {
+            chainErr = 1;
+            break;
         }
-        const uint32_t cSize = type == 1 ? 1 : size;
+        const uint32_t cSize = type == 1u ? 1u : size;
         if (cSize > srcSize - pos) {
-            return corrupt();
+            chainErr = 1;
+            break;
         }
-        if (n == blockBudget) {
-            return fallback();
+        if (k == blockBudget) {
+            chainErr = 2;
+            break;
         }
-        BlockDesc& b = blocks[n];
-        b            = BlockDesc{};
-        b.frame      = fi;
-        b.srcOff     = pos;
-        b.cSize      = cSize;
-        b.type       = (uint8_t)type;
-        if (type == kBlockRaw || type == kBlockRle) {
-            b.outSize = size;
-            b.rleByte = type == kBlockRle ? (uint8_t)loadByte(src + pos) : 0;
-            pl.litBlocks_d[atomicAdd(&pl.counters_d[kCountLitBlocks], 1u)] =
-                    blockBase + n;
-        } else {
-            if (size > blockMax) {
-                return corrupt();
-            }
-            const uint8_t* const ip = src + pos;
-            Literals lit;
-            if (!parseLiterals(ip, size, lit)) {
-                return corrupt();
-            }
-            b.litType      = (uint8_t)lit.type;
-            b.litSize      = lit.size;
-            b.singleStream = lit.singleStream;
-            b.litOff       = pos + lit.headerSize;
-            b.litCSize     = lit.compressedSize;
-            if (lit.size > blockMax) {
-                return corrupt();
-            }
-            if (lit.type == kLitRle) {
-                b.rleByte = (uint8_t)loadByte(ip + lit.headerSize);
-            } else if (lit.type == kLitCompressed) {
-                lastTree     = b.litOff;
-                hasTree      = true;
-                b.hufTreeOff = b.litOff;
-            } else if (lit.type == kLitTreeless) {
-                if (!hasTree) {
-                    return corrupt();
-                }
-                b.hufTreeOff = lastTree;
-            }
-            const uint8_t* seqHeader = src + pos + lit.sectionSize;
-            const uint32_t send      = pos + size;
-            uint32_t nbSeq           = 0;
-            if (!readSeqCount(seqHeader, src + send, nbSeq)) {
-                return corrupt();
-            }
-            uint32_t sp = (uint32_t)(seqHeader - src);
-            b.nbSeq     = nbSeq;
-            if (nbSeq == 0) {
-                if (sp != send) {
-                    return corrupt();
-                }
-                b.outSize = lit.size;
-                if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-                    enqueueHufBlock(
-                            pl, blockBase + n, lit.singleStream, lit.size);
-                } else if (lit.size != 0) {
-                    pl.litBlocks_d[atomicAdd(
-                            &pl.counters_d[kCountLitBlocks], 1u)] =
-                            blockBase + n;
-                }
-            } else {
-                if (sp >= send) {
-                    return corrupt();
-                }
-                const uint32_t modes = loadByte(src + sp++);
-                if (modes & 3) {
-                    return corrupt();
-                }
-                const uint32_t modeOf[3] = { modes >> 6,
-                                             (modes >> 4) & 3,
-                                             (modes >> 2) & 3 };
-                const int maxSym[3]      = { kMaxLLSymbol,
-                                             kMaxOFSymbol,
-                                             kMaxMLSymbol };
-                const int maxLog[3]      = { kMaxLLTableLog,
-                                             kMaxOFTableLog,
-                                             kMaxMLTableLog };
-                for (int t = 0; t < 3; ++t) {
-                    TableSource ts = last[t];
-                    const int used = scanSeqTable(
-                            modeOf[t],
-                            maxSym[t],
-                            maxLog[t],
-                            src,
-                            sp,
-                            send,
-                            hasSeqTables,
-                            ts,
-                            norm);
-                    if (used < 0) {
-                        return corrupt();
-                    }
-                    sp += (uint32_t)used;
-                    last[t]       = ts;
-                    b.mode[t]     = ts.mode;
-                    b.tableLog[t] = ts.log;
-                    b.desc[t]     = ts.desc;
-                }
-                hasSeqTables = true;
-                b.seqOff     = sp;
-                b.seqSize    = send - sp;
-                if (nbSeq > seqBudget - seqUsed) {
-                    return fallback();
-                }
-                b.seqStart = seqUsed;
-                seqUsed += nbSeq;
-                const bool isLong   = nbSeq >= kLongSeqMin;
-                const uint32_t rank = atomicAdd(
-                        &pl.counters_d[isLong ? kCountLongSeq : kCountShortSeq],
-                        1u);
-                pl.seqBlocks_d[isLong ? rank : pl.totalBlocks - 1 - rank] =
-                        blockBase + n;
-                if (nbSeq <= kPlaceMaxSeq && lit.size >= kPlaceMinLiterals) {
-                    b.placed = 1;
-                    pl.placeBlocks_d[atomicAdd(
-                            &pl.counters_d[kCountPlaceBlocks], 1u)] =
-                            blockBase + n;
-                }
-                if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-                    enqueueHufBlock(
-                            pl, blockBase + n, lit.singleStream, lit.size);
-                }
-            }
+        if (type == kBlockCompressed && size > blockMax) {
+            chainErr = 1;
+            break;
         }
-        ++n;
+        localHdr[k] = ScanHeaderEntry{ pos, cSize, size, (uint8_t)type };
         pos += cSize;
+        count = k + 1;
         if (isLast) {
+            done = true;
             break;
         }
     }
+    if (!done && chainErr == 0) {
+        return false;
+    }
+
+    bool hasTree        = false;
+    uint32_t lastTree   = 0;
+    bool hasSeqTables   = false;
+    TableSource last[3] = {};
+    uint64_t seqUsed    = 0;
+    uint32_t packed     = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        ParsedBlock pb;
+        if (!parseBlockLocal(src, fi, blockMax, localHdr[k], norm, pb)) {
+            corrupt();
+            return true;
+        }
+        if (pb.setsTree) {
+            lastTree = pb.treeOff;
+            hasTree  = true;
+        } else if (pb.needsTree) {
+            if (!hasTree) {
+                corrupt();
+                return true;
+            }
+            pb.desc.hufTreeOff = lastTree;
+        }
+        if (pb.setsSeq) {
+            for (int t = 0; t < 3; ++t) {
+                if (pb.rawMode[t] == kModeRepeat) {
+                    if (!hasSeqTables) {
+                        corrupt();
+                        return true;
+                    }
+                    pb.desc.mode[t]     = last[t].mode;
+                    pb.desc.tableLog[t] = last[t].log;
+                    pb.desc.desc[t]     = last[t].desc;
+                } else {
+                    last[t] = pb.table[t];
+                }
+            }
+            hasSeqTables = true;
+            if (pb.nbSeq > seqBudget - seqUsed) {
+                fallback();
+                return true;
+            }
+            pb.desc.seqStart = (uint32_t)seqUsed;
+            seqUsed += pb.nbSeq;
+        }
+        pl.blocks_d[blockBase + k] = pb.desc;
+        if constexpr (kEnqueueLists) {
+            packed |= packEnqFlags(pb) << (k * 8u);
+        }
+    }
+    if (chainErr != 0) {
+        if (chainErr == 1) {
+            corrupt();
+        } else {
+            fallback();
+        }
+        return true;
+    }
     if (h.checksum) {
-        // TODO: Verify the zstd content checksum when the frame includes one.
         if (srcSize - pos < 4) {
-            return corrupt();
+            corrupt();
+            return true;
         }
         pos += 4;
     }
-    // The warp-per-frame kernel checks the bytes after the first frame, with
-    // scratch for a Huffman tree. OpenZL encoders write no such bytes.
     if (pos != srcSize) {
         fallback();
-        return;
+        return true;
     }
-    pl.scans_d[fi] = FrameScan{ n, blockMax };
+    if constexpr (kEnqueueLists) {
+        enqBase   = blockBase;
+        enqCount  = count;
+        enqPacked = packed;
+    }
+    pl.scans_d[fi] = FrameScan{ count, blockMax };
     statuses[fi]   = (uint32_t)ZstdFrameStatus::ok;
+    return true;
 }
 
-__global__ void scanFramesKernel(
+/**
+ * Walks one multi-block frame cooperatively on one warp. Lane 0 walks the
+ * ordered 3-byte block headers in 32-block chunks; all 32 lanes parse block
+ * descriptors in parallel and resolve tree/table repeats, sequence budgets,
+ * and first-error precedence with warp scans.
+ */
+template <bool kEnqueueLists>
+__device__ void scanFrameWarp(
+        const ZstdFrame& f,
+        uint32_t fi,
+        const Pipeline& pl,
+        uint32_t* statuses,
+        FailureOutputs failure,
+        ScanHeaderEntry* hdr,
+        int16_t* norm,
+        int lane)
+{
+    using W            = WarpOps<kWarpSize>;
+    const auto corrupt = [&]() {
+        writeFinalStatus(statuses, fi, ZstdFrameStatus::corruption, f, failure);
+    };
+    const auto fallback = [&]() {
+        statuses[fi] = kStatusFallback;
+        pl.fallback_d[atomicAdd(&pl.counters_d[kCountFallback], 1u)] = fi;
+    };
+
+    uint32_t pos      = 0;
+    uint32_t blockMax = 0;
+    uint32_t checksum = 0;
+    if (lane == 0) {
+        const FrameHeader h = parseFrameHeader(f);
+        pos                 = h.headerEnd;
+        blockMax = (uint32_t)min(h.windowSize, (uint64_t)kBlockSizeMax);
+        checksum = h.checksum ? 1u : 0u;
+    }
+    pos      = W::shfl(pos, 0);
+    blockMax = W::shfl(blockMax, 0);
+    checksum = W::shfl(checksum, 0);
+
+    const uint8_t* const src   = f.src_d;
+    const uint32_t srcSize     = (uint32_t)f.srcSize;
+    const uint32_t blockBase   = pl.blockBase_d[fi];
+    const uint32_t blockBudget = pl.blockBase_d[fi + 1] - blockBase;
+    const uint64_t seqBudget   = pl.seqBase_d[fi + 1] - pl.seqBase_d[fi];
+    BlockDesc* const blocks    = pl.blocks_d + blockBase;
+    const uint32_t priorMask   = (1u << lane) - 1u;
+
+    bool carryHasTree    = false;
+    uint32_t carryTree   = 0;
+    bool carryHasSeq     = false;
+    TableSource carry[3] = {};
+    uint64_t carrySeq    = 0;
+
+    for (uint32_t chunkBase = 0;; chunkBase += kWarpSize) {
+        uint32_t count    = 0;
+        uint32_t chainErr = 0; // 0=none, 1=corrupt, 2=fallback
+        uint32_t done     = 0;
+        if (lane == 0) {
+            for (uint32_t k = 0; k < kWarpSize; ++k) {
+                if (srcSize - pos < 3) {
+                    chainErr = 1;
+                    break;
+                }
+                const uint32_t bh   = loadLE24(src + pos);
+                const bool isLast   = (bh & 1u) != 0;
+                const uint32_t type = (bh >> 1) & 3u;
+                const uint32_t size = bh >> 3;
+                pos += 3;
+                if (type == 3u) {
+                    chainErr = 1;
+                    break;
+                }
+                const uint32_t cSize = type == 1u ? 1u : size;
+                if (cSize > srcSize - pos) {
+                    chainErr = 1;
+                    break;
+                }
+                if (chunkBase + k == blockBudget) {
+                    chainErr = 2;
+                    break;
+                }
+                if (type == kBlockCompressed && size > blockMax) {
+                    chainErr = 1;
+                    break;
+                }
+                hdr[k] = ScanHeaderEntry{ pos, cSize, size, (uint8_t)type };
+                pos += cSize;
+                count = k + 1;
+                if (isLast) {
+                    done = 1;
+                    break;
+                }
+            }
+        }
+        W::sync();
+        count    = W::shfl(count, 0);
+        chainErr = W::shfl(chainErr, 0);
+        done     = W::shfl(done, 0);
+        pos      = W::shfl(pos, 0);
+
+        ParsedBlock pb{};
+        uint32_t localErr = 0;
+        if ((uint32_t)lane < count) {
+            if (!parseBlockLocal(src, fi, blockMax, hdr[lane], norm, pb)) {
+                localErr    = 1;
+                pb.setsTree = 0;
+                pb.setsSeq  = 0;
+                pb.nbSeq    = 0;
+            }
+        }
+
+        // Resolve Huffman tree carry across blocks in this chunk.
+        const uint32_t mTree = W::ballot(pb.setsTree != 0);
+        const uint32_t pTree = mTree & priorMask;
+        const bool hasTree   = pTree != 0 || carryHasTree;
+        const int srcTree    = pTree ? (31 - __clz(pTree)) : 0;
+        const uint32_t shTr  = W::shfl(pb.treeOff, srcTree);
+        const uint32_t rTree = pTree ? shTr : carryTree;
+        if (pb.needsTree && localErr == 0) {
+            if (!hasTree) {
+                localErr = 1;
+            } else {
+                pb.desc.hufTreeOff = rTree;
+            }
+        }
+
+        // Resolve FSE repeat-table carries across blocks in this chunk.
+        const uint32_t mSeq = W::ballot(pb.setsSeq != 0);
+        const bool hasSeq   = (mSeq & priorMask) != 0 || carryHasSeq;
+        for (int t = 0; t < 3; ++t) {
+            const uint32_t mT =
+                    W::ballot(pb.setsSeq && pb.rawMode[t] != kModeRepeat);
+            const uint32_t pT     = mT & priorMask;
+            const int srcT        = pT ? (31 - __clz(pT)) : 0;
+            const TableSource shT = shflTableSource(pb.table[t], srcT);
+            const TableSource res = pT ? shT : carry[t];
+            if (pb.setsSeq && pb.rawMode[t] == kModeRepeat && localErr == 0) {
+                if (!hasSeq) {
+                    localErr = 1;
+                } else {
+                    pb.desc.mode[t]     = res.mode;
+                    pb.desc.tableLog[t] = res.log;
+                    pb.desc.desc[t]     = res.desc;
+                }
+            }
+            if (mT != 0) {
+                carry[t] = shflTableSource(pb.table[t], 31 - __clz(mT));
+            }
+        }
+
+        // Exclusive prefix sum of sequence counts against the frame budget.
+        const uint32_t inclSeq  = W::inclusiveSum(pb.nbSeq, lane);
+        const uint64_t seqStart = carrySeq + (uint64_t)(inclSeq - pb.nbSeq);
+        if (pb.setsSeq && localErr == 0) {
+            if (seqStart > seqBudget || pb.nbSeq > seqBudget - seqStart) {
+                localErr = 2;
+            } else {
+                pb.desc.seqStart = (uint32_t)seqStart;
+            }
+        }
+
+        // Lowest failing block index decides corruption vs fallback.
+        const uint32_t mErr =
+                W::ballot((uint32_t)lane < count && localErr != 0);
+        const uint32_t firstErr =
+                mErr ? W::shfl(localErr, W::ffs(mErr) - 1) : chainErr;
+        if (firstErr != 0) {
+            if (lane == 0) {
+                if (firstErr == 1) {
+                    corrupt();
+                } else {
+                    fallback();
+                }
+            }
+            return;
+        }
+
+        const bool valid = (uint32_t)lane < count;
+        if (valid) {
+            blocks[chunkBase + (uint32_t)lane] = pb.desc;
+        }
+        if constexpr (kEnqueueLists) {
+            const uint32_t gb = blockBase + chunkBase + (uint32_t)lane;
+            warpEnqueueBlock(
+                    pl.litBlocks_d,
+                    &pl.counters_d[kCountLitBlocks],
+                    valid && pb.enqLit,
+                    gb,
+                    false,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.seqBlocks_d,
+                    &pl.counters_d[kCountLongSeq],
+                    valid && pb.enqLongSeq,
+                    gb,
+                    false,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.seqBlocks_d,
+                    &pl.counters_d[kCountShortSeq],
+                    valid && pb.enqShortSeq,
+                    gb,
+                    true,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.placeBlocks_d,
+                    &pl.counters_d[kCountPlaceBlocks],
+                    valid && pb.enqPlace,
+                    gb,
+                    false,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.hufBlocks_d,
+                    &pl.counters_d[kCountLongHuf],
+                    valid && pb.enqLongHuf,
+                    gb,
+                    false,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.hufBlocks_d,
+                    &pl.counters_d[kCountHufBlocks],
+                    valid && pb.enqShortHuf,
+                    gb,
+                    true,
+                    pl.totalBlocks,
+                    lane);
+        }
+
+        if (done != 0) {
+            if (lane == 0) {
+                if (checksum != 0 && srcSize - pos < 4) {
+                    corrupt();
+                } else {
+                    if (checksum != 0) {
+                        pos += 4;
+                    }
+                    if (pos != srcSize) {
+                        fallback();
+                    } else {
+                        pl.scans_d[fi] =
+                                FrameScan{ chunkBase + count, blockMax };
+                        statuses[fi] = (uint32_t)ZstdFrameStatus::ok;
+                    }
+                }
+            }
+            return;
+        }
+
+        if (mTree != 0) {
+            carryHasTree = true;
+            carryTree    = W::shfl(pb.treeOff, 31 - __clz(mTree));
+        }
+        if (mSeq != 0) {
+            carryHasSeq = true;
+        }
+        carrySeq += (uint64_t)W::shfl(inclSeq, kWarpSize - 1);
+        W::sync();
+    }
+}
+
+template <bool kEnqueueLists>
+__global__ void __launch_bounds__(kWarpSize) scanFramesWarpKernel(
         const ZstdFrame* __restrict__ frames,
         uint32_t numFrames,
         Pipeline pl,
         uint32_t* __restrict__ statuses,
         FailureOutputs failure)
 {
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numFrames;
-         i += gridDim.x * blockDim.x) {
-        scanFrame(frames[i], i, pl, statuses, failure);
+    using W = WarpOps<kWarpSize>;
+    __shared__ ScanHeaderEntry hdr[kWarpSize];
+    int16_t norm[kMaxMLSymbol + 1];
+    const int lane             = static_cast<int>(threadIdx.x);
+    const bool packedMode      = numFrames >= (uint64_t)gridDim.x * 2u;
+    const uint32_t maxSteps    = packedMode ? kInlineMaxBlocks : 1u;
+    const uint64_t stripStride = (uint64_t)gridDim.x * kWarpSize;
+    for (uint64_t strip = 0; strip < numFrames; strip += stripStride) {
+        const uint64_t fi64 =
+                strip + (uint64_t)blockIdx.x + (uint64_t)lane * gridDim.x;
+        bool isMulti       = false;
+        uint32_t enqBase   = 0;
+        uint32_t enqCount  = 0;
+        uint32_t enqPacked = 0;
+        if (fi64 < numFrames) {
+            const uint32_t fi = (uint32_t)fi64;
+            isMulti           = !scanInlineOrDefer<kEnqueueLists>(
+                    frames[fi],
+                    fi,
+                    pl,
+                    statuses,
+                    failure,
+                    norm,
+                    packedMode,
+                    enqBase,
+                    enqCount,
+                    enqPacked);
+        }
+        if constexpr (kEnqueueLists) {
+            for (uint32_t step = 0; step < maxSteps; ++step) {
+                const bool active = step < enqCount;
+                if (!W::any(active)) {
+                    break;
+                }
+                const uint32_t flags = (enqPacked >> (step * 8u)) & 0xFFu;
+                const uint32_t gb    = enqBase + step;
+                warpEnqueueBlock(
+                        pl.litBlocks_d,
+                        &pl.counters_d[kCountLitBlocks],
+                        active && ((flags & kEnqLit) != 0),
+                        gb,
+                        false,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.seqBlocks_d,
+                        &pl.counters_d[kCountLongSeq],
+                        active && ((flags & kEnqLongSeq) != 0),
+                        gb,
+                        false,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.seqBlocks_d,
+                        &pl.counters_d[kCountShortSeq],
+                        active && ((flags & kEnqShortSeq) != 0),
+                        gb,
+                        true,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.placeBlocks_d,
+                        &pl.counters_d[kCountPlaceBlocks],
+                        active && ((flags & kEnqPlace) != 0),
+                        gb,
+                        false,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.hufBlocks_d,
+                        &pl.counters_d[kCountLongHuf],
+                        active && ((flags & kEnqLongHuf) != 0),
+                        gb,
+                        false,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.hufBlocks_d,
+                        &pl.counters_d[kCountHufBlocks],
+                        active && ((flags & kEnqShortHuf) != 0),
+                        gb,
+                        true,
+                        pl.totalBlocks,
+                        lane);
+            }
+        }
+        uint32_t multiMask = W::ballot(isMulti);
+        while (multiMask != 0) {
+            const int j        = W::ffs(multiMask) - 1;
+            const uint32_t mfi = W::shfl((uint32_t)fi64, j);
+            scanFrameWarp<kEnqueueLists>(
+                    frames[mfi], mfi, pl, statuses, failure, hdr, norm, lane);
+            W::sync();
+            multiMask &= multiMask - 1;
+        }
     }
 }
 
@@ -2628,7 +3236,7 @@ __device__ bool decodeLaneBlock(
     uint2* next         = out;
     const bool ok       = decodeLaneSequences(
             f.src_d + b.seqOff,
-            b.seqSize,
+            b.seqSizeOrLitStageEnd,
             f.src_d,
             f.src_d + f.srcSize,
             b.nbSeq,
@@ -2759,11 +3367,19 @@ __global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
     }
 }
 
-/// Computes block output offsets and checks block sizes against the frame.
+/// Computes block output offsets, checks block sizes against the frame, and
+/// assigns disjoint staging slices for non-placed Huffman literals of jumping
+/// frames at the end of each frame's `seqs_d` region.
+///
+/// Every valid zstd match produces at least 3 bytes, so `3 * seqUsed +
+/// totalLit <= dstSize`. With `seqBudget = floor(dstSize / 3) + 64` 8-byte
+/// slots, the tail holds at least `(8 / 3) * totalLit + 506` free bytes, so
+/// staged literals never overlap decoded sequences.
 __global__ void prefixKernel(
         const ZstdFrame* __restrict__ frames,
         uint32_t numFrames,
         Pipeline pl,
+        const uint32_t* __restrict__ jumpBases,
         uint32_t* __restrict__ statuses,
         FailureOutputs failure)
 {
@@ -2775,21 +3391,41 @@ __global__ void prefixKernel(
         const FrameScan scan    = pl.scans_d[fi];
         BlockDesc* const blocks = pl.blocks_d + pl.blockBase_d[fi];
         const uint32_t dstSize  = (uint32_t)frames[fi].dstSize;
+        const bool jumping      = isJumpFrame(jumpBases, fi, dstSize);
         uint32_t off            = 0;
+        uint32_t stageUsed      = 0;
+        uint64_t seqUsed        = 0;
         bool ok                 = true;
         for (uint32_t k = 0; k < scan.numBlocks && ok; ++k) {
             BlockDesc& b        = blocks[k];
             const uint32_t left = dstSize - off;
             if (b.type == kBlockCompressed) {
                 const uint32_t maxOut = min(scan.blockSizeMax, left);
-                ok = b.litSize <= maxOut && b.outSize <= maxOut;
+                ok = b.litSize <= b.outSize && b.outSize <= maxOut;
+                if (ok && b.nbSeq != 0u) {
+                    seqUsed += b.nbSeq;
+                    const bool huf = b.litType == kLitCompressed
+                            || b.litType == kLitTreeless;
+                    if (jumping && !b.placed && huf && b.litSize != 0u) {
+                        stageUsed += b.litSize;
+                        b.seqSizeOrLitStageEnd = stageUsed;
+                    } else {
+                        b.seqSizeOrLitStageEnd = 0u;
+                    }
+                } else {
+                    b.seqSizeOrLitStageEnd = 0u;
+                }
             } else {
-                ok = b.outSize <= left;
+                ok                     = b.outSize <= left;
+                b.seqSizeOrLitStageEnd = 0u;
             }
             b.outOff = off;
             off += b.outSize;
         }
-        if (!ok || off != dstSize) {
+        const uint64_t seqRegionBytes =
+                (pl.seqBase_d[fi + 1] - pl.seqBase_d[fi]) * sizeof(uint2);
+        if (!ok || off != dstSize
+            || seqUsed * sizeof(uint2) + (uint64_t)stageUsed > seqRegionBytes) {
             writeFinalStatus(
                     statuses,
                     fi,
@@ -2932,13 +3568,17 @@ __device__ void readHufBlockTree(
 
 /**
  * Decodes the Huffman literals of the block in @p slot with the four lanes of
- * a group, to the end of the block's output region. @returns false on
- * corruption, on every lane of the group.
+ * a group. hufLiteralsDst chooses the staging slice at the tail of seqs_d
+ * for non-placed jumping blocks with sequences. Otherwise it chooses the
+ * end of the block's output region in dst_d.
+ * @returns false on corruption, on every lane of the group.
  */
 template <int kWarp>
 __device__ bool decodeHufBlockGroup(
         const ZstdFrame& f,
         const BlockDesc& b,
+        const Pipeline& pl,
+        uint32_t fi,
         HufGroupSlot& slot,
         int gl,
         typename WarpOps<kWarp>::Mask gmask)
@@ -2966,7 +3606,7 @@ __device__ bool decodeHufBlockGroup(
     const uint8_t* const streams = f.src_d + slot.streams;
     const uint32_t streamsSize   = slot.streamsSize;
     const uint32_t litSize       = b.litSize;
-    uint8_t* const litDst        = hufLiteralsDst(f, b);
+    uint8_t* const litDst        = hufLiteralsDst(f, b, pl, fi);
     bool ok                      = true;
     if (b.singleStream) {
         if (gl == 0) {
@@ -3045,7 +3685,7 @@ __global__ void __launch_bounds__(kWarp) hufKernel(
         if (gb != ~0u) {
             const uint32_t fi = pl.blocks_d[gb].frame;
             const bool ok     = decodeHufBlockGroup<kWarp>(
-                    frames[fi], pl.blocks_d[gb], slot, gl, gmask);
+                    frames[fi], pl.blocks_d[gb], pl, fi, slot, gl, gmask);
             if (!ok && gl == 0) {
                 writeFinalStatus(
                         statuses,
@@ -3141,7 +3781,7 @@ __global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
             }
 
             const uint8_t* const streams = f.src_d + sm.slot.streams;
-            uint8_t* const litDst        = hufLiteralsDst(f, b);
+            uint8_t* const litDst        = hufLiteralsDst(f, b, pl, fi);
             Huf4XStream<uint32_t> s;
             HufSyncTail tail{ 0, 0 };
             detail::HufSyncResult res = detail::HufSyncResult::corrupt;
@@ -3278,7 +3918,7 @@ __global__ void __launch_bounds__(kWarp) placeLiteralsKernel(
             continue;
         }
         uint8_t* const out       = f.dst_d + b.outOff;
-        const LiteralSource lits = blockLiterals(f, b);
+        const LiteralSource lits = blockLiterals(f, b, pl, fi);
         for (uint32_t j = 0; j < b.nbSeq; ++j) {
             const uint32_t p = W::shfl(outIncl - (ll + ml), j);
             const uint32_t q = W::shfl(litIncl - ll, j);
@@ -3436,7 +4076,7 @@ __device__ bool executeFrame(
             continue;
         }
         uint8_t* const op        = dst + b.outOff;
-        const LiteralSource lits = blockLiterals(f, b);
+        const LiteralSource lits = blockLiterals(f, b, pl, fi);
         const SeqLimits lim{ b.litSize, b.outSize - b.litSize, b.outOff };
         SubBatchCursor cur{ 0, 0 };
         const uint2* const seqs = frameSeq + b.seqStart;
@@ -3482,15 +4122,6 @@ __device__ bool executeFrame(
         rep[2]            = r2;
     }
     return true;
-}
-
-/// Whether frame @p fi resolves its matches by pointer jumping: its range
-/// of the pointer-jump state (@p base, see JumpState) holds its content.
-__device__ __forceinline__ bool
-isJumpFrame(const uint32_t* base, uint32_t fi, size_t dstSize)
-{
-    return base != nullptr && dstSize != 0
-            && base[fi + 1] - base[fi] >= dstSize;
 }
 
 // Request 16 resident CTAs per SM for high occupancy.
@@ -4426,7 +5057,7 @@ __device__ inline void decodeWideBlock(
     uint32_t matchBytes = 0;
     const bool ok       = decodeParallelSequences<kWarpSize, kParSeqTile, true>(
             f.src_d + b.seqOff,
-            b.seqSize,
+            b.seqSizeOrLitStageEnd,
             f.src_d,
             f.src_d + f.srcSize,
             b.nbSeq,
@@ -4489,7 +5120,7 @@ __device__ void decodeFrameSequences(
                 uint2* next = frameSeq + first;
                 ok          = decodeLaneSequences<false>(
                         f.src_d + b.seqOff,
-                        b.seqSize,
+                        b.seqSizeOrLitStageEnd,
                         f.src_d,
                         f.src_d + f.srcSize,
                         nbSeq,
@@ -4523,7 +5154,7 @@ __device__ void decodeFrameSequences(
         uint32_t matchBytes = 0;
         const bool ok = decodeParallelSequences<kWarp, kParSeqTile, false>(
                 f.src_d + b.seqOff,
-                b.seqSize,
+                b.seqSizeOrLitStageEnd,
                 f.src_d,
                 f.src_d + f.srcSize,
                 nbSeq,
@@ -4815,14 +5446,11 @@ __global__ void __launch_bounds__(2 * kWarp) decodeFramesTwoWarpKernel(
 /**
  * Scratch of the pointer-jump resolution, kept separate from Pipeline so the
  * scan kernel's by-value Pipeline parameter stays small. ptr_d holds the
- * source position of
- * each output position, stage_d the staged Huffman literals of each block
- * (by output position), and rep_d the repeat offsets at each block start
- * (3 per block). positions is a multiple of 4.
+ * source position of each output position, and rep_d holds the repeat offsets
+ * at each block start (3 per block). positions is a multiple of 4.
  */
 struct JumpState {
     uint32_t* ptr_d;
-    uint8_t* stage_d;
     uint32_t* rep_d;
     uint32_t positions;
     /// First position of each frame, then the end of the last frame. A
@@ -5080,27 +5708,14 @@ __global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
         if (!frameOk) {
             continue;
         }
-        const uint32_t gb       = seqBlockAt(pl, w);
-        const BlockDesc& b      = pl.blocks_d[gb];
-        const uint32_t fi       = b.frame;
-        const ZstdFrame f       = frames[fi];
-        const uint32_t blockPos = jumpBase(js, fi) + b.outOff;
-        const bool placed       = b.placed != 0;
-        LiteralSource lits      = blockLiterals(f, b);
-        uint8_t* const op       = f.dst_d + b.outOff;
-        if (!placed && lits.inDst) {
-            // The literal runs move down over the literals of earlier runs,
-            // so they move from a staged copy.
-            uint8_t* const stage = js.stage_d + blockPos;
-            for (uint32_t i = threadIdx.x; i < b.litSize; i += blockDim.x) {
-                stage[i] = lits.ptr[i];
-            }
-            lits.ptr   = stage;
-            lits.inDst = false;
-            lits.lo    = stage;
-            lits.hi    = stage + b.litSize;
-        }
-        __syncthreads();
+        const uint32_t gb         = seqBlockAt(pl, w);
+        const BlockDesc& b        = pl.blocks_d[gb];
+        const uint32_t fi         = b.frame;
+        const ZstdFrame f         = frames[fi];
+        const uint32_t blockPos   = jumpBase(js, fi) + b.outOff;
+        const bool placed         = b.placed != 0;
+        const LiteralSource lits  = blockLiterals(f, b, pl, fi);
+        uint8_t* const op         = f.dst_d + b.outOff;
         const uint32_t* const rep = js.rep_d + 3 * (size_t)gb;
         const uint32_t rep0       = rep[0];
         const uint32_t rep1       = rep[1];
@@ -5315,7 +5930,6 @@ struct PipelineLayout {
     size_t fallback;
     size_t counters;
     size_t jumpPtr; // with pointer jumping only, else 0
-    size_t jumpStage;
     size_t jumpRep;
     size_t jumpBase;
     size_t jumpPositions;
@@ -5366,8 +5980,6 @@ PipelineLayout pipelineLayout(size_t numFrames, const ZstdScratchBudget& budget)
     if (l.jumpPositions != 0) {
         l.jumpPtr = off;
         off += alignUp(l.jumpPositions * sizeof(uint32_t));
-        l.jumpStage = off;
-        off += alignUp(l.jumpPositions);
         l.jumpRep = off;
         off += alignUp(3 * budget.blocks * sizeof(uint32_t));
         l.jumpBase = off;
@@ -5682,6 +6294,19 @@ cudaError_t launchPipeline(
             workListGrid(seqPerSM, 1), (uint32_t)numSMs * kWideBlocksPerSM);
     const uint32_t seqGrid =
             std::max(wideLimit, workListGrid(seqPerSM, kSeqLanes));
+    if (js.ptr_d != nullptr
+        && (err = launchKernel(
+                    jumpBasesKernel,
+                    1,
+                    kBaseThreads,
+                    0,
+                    stream,
+                    frames_d,
+                    numFrames,
+                    js))
+                != cudaSuccess) {
+        return err;
+    }
     if ((err = launchKernel(
                  decodeSeqBlocksKernel,
                  seqGrid,
@@ -5703,6 +6328,7 @@ cudaError_t launchPipeline(
                     frames_d,
                     numFrames,
                     pl,
+                    static_cast<const uint32_t*>(js.base_d),
                     statuses_d,
                     failure))
                 != cudaSuccess) {
@@ -5796,19 +6422,6 @@ cudaError_t launchPipeline(
                     pl,
                     statuses_d,
                     failure))
-                != cudaSuccess) {
-        return err;
-    }
-    if (js.ptr_d != nullptr
-        && (err = launchKernel(
-                    jumpBasesKernel,
-                    1,
-                    kBaseThreads,
-                    0,
-                    stream,
-                    frames_d,
-                    numFrames,
-                    js))
                 != cudaSuccess) {
         return err;
     }
@@ -5958,7 +6571,6 @@ cudaError_t launchDecodeFrames(
     JumpState js{};
     if (l.jumpPositions != 0) {
         js.ptr_d     = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpPtr);
-        js.stage_d   = scratchBase_d + l.jumpStage;
         js.rep_d     = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpRep);
         js.positions = (uint32_t)l.jumpPositions;
         js.base_d    = reinterpret_cast<uint32_t*>(scratchBase_d + l.jumpBase);
@@ -5982,11 +6594,23 @@ cudaError_t launchDecodeFrames(
     if (err != cudaSuccess) {
         return err;
     }
-    constexpr uint32_t kThreads = 128;
-    err                         = launchKernel(
-            scanFramesKernel,
-            (numFrames + kThreads - 1) / kThreads,
-            kThreads,
+    const bool twoWarpPath = useTwoWarp(
+            gDecodePath, numFrames, maxDstSize, numSMs, ccMajor, smemOptin);
+    // Give each frame its own warp up to 2 warps per SM; on larger batches,
+    // keep at least 2 warps per SM so multi-block scans do not drop to ~10
+    // warps at 2 * numSMs + 1, and pack up to 32 frames per warp with strided
+    // assignment as batch size grows.
+    const uint32_t scanGrid = std::min<uint32_t>(
+            numFrames,
+            static_cast<uint32_t>(std::clamp<uint64_t>(
+                    ((uint64_t)numFrames + kWarpSize - 1) / kWarpSize,
+                    (uint64_t)numSMs * 2u,
+                    (uint64_t)numSMs * 16u)));
+    err = launchKernel(
+            twoWarpPath ? scanFramesWarpKernel<false>
+                        : scanFramesWarpKernel<true>,
+            scanGrid,
+            kWarpSize,
             0,
             stream,
             frames_d,
@@ -5997,13 +6621,7 @@ cudaError_t launchDecodeFrames(
     if (err != cudaSuccess) {
         return err;
     }
-    if (useTwoWarp(
-                gDecodePath,
-                numFrames,
-                maxDstSize,
-                numSMs,
-                ccMajor,
-                smemOptin)) {
+    if (twoWarpPath) {
         err = launchTwoWarp(
                 frames_d,
                 numFrames,
