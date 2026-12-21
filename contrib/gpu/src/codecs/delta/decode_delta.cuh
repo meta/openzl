@@ -21,8 +21,15 @@ inline constexpr unsigned kDeltaExtentTileShift = 4;
 inline constexpr unsigned kDeltaTilesPerExtent  = 1u << kDeltaExtentTileShift;
 inline constexpr size_t kDeltaExtentBytes =
         kDeltaTileBytes * kDeltaTilesPerExtent;
-inline constexpr size_t kDeltaDenseRunCount     = 1024;
-inline constexpr size_t kDeltaInlineExtentCount = 32;
+inline constexpr size_t kDeltaDenseMediumRuns   = 512;
+inline constexpr size_t kDeltaInlineExtentCount = 64;
+inline constexpr size_t kDeltaInlineScanRuns    = 1024;
+
+constexpr size_t deltaMaxWarpRunBytes(size_t width)
+{
+    return width == sizeof(uint64_t) ? kDeltaExtentBytes / 2
+                                     : kDeltaExtentBytes;
+}
 
 struct DeltaExtent {
     DeltaRange run;
@@ -59,15 +66,28 @@ tileSparseDeltaRuns(size_t runs, size_t mediumRuns, unsigned tileShift)
 {
     // Sparse launches can spread their work across blocks when the state
     // reserved by the medium runs also covers the shorter neighbors.
-    return runs < kDeltaDenseRunCount && mediumRuns != 0
-            && (runs << tileShift) <= mediumRuns * kDeltaTilesPerExtent;
+    return mediumRuns != 0 && mediumRuns < kDeltaDenseMediumRuns
+            && runs <= (mediumRuns * kDeltaTilesPerExtent >> tileShift);
 }
 
-constexpr bool tileInlineDeltaTail(size_t runs, size_t mediumRuns)
+constexpr bool tileDeltaTail(size_t runs, size_t mediumRuns)
 {
-    return runs < kDeltaDenseRunCount && mediumRuns != 0 && mediumRuns < runs
-            && mediumRuns <= kDeltaInlineExtentCount;
+    // Only the medium work itself can be dense enough to stay on warps.
+    return mediumRuns != 0 && mediumRuns < runs
+            && mediumRuns < kDeltaDenseMediumRuns;
 }
+
+constexpr bool inlineDeltaExtents(size_t extents, size_t runsToScan)
+{
+    // A small tile list need not be cheap to find in a large mixed batch.
+    return extents <= kDeltaInlineExtentCount
+            && runsToScan <= kDeltaInlineScanRuns;
+}
+
+struct DeltaWarpTail {
+    DeltaRange* runs_d = nullptr;
+    uint32_t* count_d  = nullptr;
+};
 
 struct DeltaTileState {
     uint64_t* aggregates_d;
@@ -84,7 +104,9 @@ struct DeltaTileState {
  * start at any byte address, and size and element width may vary per range.
  * Outputs must not overlap inputs or other outputs. Descriptors and buffers
  * must stay valid until decode completes.
- * With @p smallOnly, runs larger than kDeltaSmallRunBytes are skipped.
+ * With @p smallOnly, runs larger than @c kDeltaSmallRunBytes are skipped.
+ * If @p tail supplies buffers, the skipped ranges are compacted there.
+ * The caller must zero the tail count and reserve one slot per skipped range.
  * A zero count launches nothing. Throws on CUDA launch errors.
  */
 void launchDeltaRuns(
@@ -92,7 +114,8 @@ void launchDeltaRuns(
         uint32_t count,
         bool widePackets,
         cudaStream_t stream,
-        bool smallOnly = false);
+        bool smallOnly     = false,
+        DeltaWarpTail tail = {});
 
 /// The caller clears flags_d and next_d before launching tiled work.
 void launchDeltaExtents(

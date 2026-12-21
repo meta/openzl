@@ -381,10 +381,10 @@ TEST(DecodeDeltaCudaTest, KeepsATiledTailInABatchOfIndependentMediumRuns)
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(longRun, 65537));
     std::vector<DeviceRun> runs;
-    runs.reserve(kDeltaDenseRunCount + 1);
-    for (size_t i = 0; i < kDeltaDenseRunCount; ++i) {
+    runs.reserve(kDeltaDenseMediumRuns + 1);
+    for (size_t i = 0; i < kDeltaDenseMediumRuns; ++i) {
         runs.emplace_back(medium, i % 2, 0);
-        if (i == kDeltaDenseRunCount / 2) {
+        if (i == kDeltaDenseMediumRuns / 2) {
             runs.emplace_back(longRun, 1, 1);
         }
     }
@@ -399,8 +399,8 @@ TEST(DecodeDeltaCudaTest, FusesShortAndMediumRunsInOneWarpLaunch)
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 513));
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
     std::vector<DeviceRun> runs;
-    runs.reserve(kDeltaDenseRunCount);
-    for (size_t i = 0; i < kDeltaDenseRunCount / 2; ++i) {
+    runs.reserve(2 * kDeltaDenseMediumRuns);
+    for (size_t i = 0; i < kDeltaDenseMediumRuns; ++i) {
         runs.emplace_back(shortRun, 1, 0);
         runs.emplace_back(medium, i % 2, 0);
     }
@@ -442,6 +442,61 @@ TEST(DecodeDeltaCudaTest, TilesAnIsolatedMediumTailAmongShortRuns)
     }
     runs.emplace_back(tail, 1, 1);
     expectCapturedRoundTrip(runs);
+}
+
+void expectMixedRunGraph(
+        size_t smallRuns,
+        size_t tailRuns,
+        size_t tailBytes,
+        GraphLaunches expected,
+        bool skewTail = false)
+{
+    constexpr size_t width = 8;
+    test::DeltaTestRun small{ .version = 13, .width = width };
+    test::DeltaTestRun tail{ .version = skewTail ? 12u : 13u, .width = width };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(small, 256 / width + 1));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(tail, tailBytes / width + 1));
+    std::vector<DeviceRun> runs;
+    runs.reserve(smallRuns + tailRuns);
+    for (size_t i = 0; i < smallRuns; ++i) {
+        runs.emplace_back(small, 0, 0);
+        if ((i + 1) * tailRuns / smallRuns != i * tailRuns / smallRuns) {
+            runs.emplace_back(tail, skewTail, skewTail && i % 2 != 0);
+        }
+    }
+    expectCapturedRoundTrip(runs, expected);
+}
+
+TEST(DecodeDeltaCudaTest, TilesLongTailsOnBothSidesOfInlineLimit)
+{
+    for (const size_t tailRuns : { size_t{ 32 },
+                                   size_t{ 33 },
+                                   kDeltaInlineExtentCount,
+                                   kDeltaInlineExtentCount + 1 }) {
+        SCOPED_TRACE(tailRuns);
+        expectMixedRunGraph(
+                512,
+                tailRuns,
+                kDeltaExtentBytes,
+                { tailRuns > kDeltaInlineExtentCount ? 2u : 1u, 1, 1 });
+    }
+}
+
+TEST(DecodeDeltaCudaTest, TilesTailsInDenseBatchesOfShortRuns)
+{
+    expectMixedRunGraph(1024, 4, kDeltaExtentBytes, { 1, 1, 1 });
+    expectMixedRunGraph(1024, 4, deltaMaxWarpRunBytes(8), { 1, 1, 1 });
+}
+
+TEST(DecodeDeltaCudaTest, CompactsMediumTailsBeyondInlineLimit)
+{
+    expectMixedRunGraph(
+            512,
+            kDeltaInlineExtentCount + 1,
+            deltaMaxWarpRunBytes(8),
+            { 1, 1, 1 },
+            true);
 }
 
 TEST(DecodeDeltaCudaTest, DecodesOnDefaultAndExplicitStreams)
@@ -702,6 +757,7 @@ TEST(DecodeDeltaCudaTest, RoutesAroundTheWarpCutoffAndTileEdges)
     for (const size_t width : test::kDeltaTestWidths) {
         const size_t threshold  = kDeltaSmallRunBytes / width + 1;
         const size_t tileEdge   = 5 * kDeltaTileBytes / width;
+        const size_t warpLimit  = deltaMaxWarpRunBytes(width) / width + 1;
         const size_t extentEdge = kDeltaExtentBytes / width + 1;
         for (const size_t count : { threshold - 1,
                                     threshold,
@@ -709,6 +765,9 @@ TEST(DecodeDeltaCudaTest, RoutesAroundTheWarpCutoffAndTileEdges)
                                     tileEdge - 1,
                                     tileEdge,
                                     tileEdge + 1,
+                                    warpLimit - 1,
+                                    warpLimit,
+                                    warpLimit + 1,
                                     extentEdge - 1,
                                     extentEdge,
                                     extentEdge + 1 }) {

@@ -558,19 +558,23 @@ __device__ __noinline__ void decodeRun(const DeltaRange& run, unsigned lane)
 template <bool WidePackets, bool SmallOnly = false>
 __global__ __launch_bounds__(kThreads) void decodeDeltaKernel(
         const DeltaRange* runs_d,
-        uint32_t count)
+        uint32_t count,
+        DeltaWarpTail tail)
 {
     const uint32_t i = blockIdx.x * kWarps + threadIdx.x / kWarp;
     if (i >= count || runs_d[i].nbElts == 0) {
         return;
     }
     const DeltaRange& run = runs_d[i];
+    const unsigned lane   = threadIdx.x % kWarp;
     if constexpr (SmallOnly) {
         if ((run.nbElts - 1) * run.eltWidth > kDeltaSmallRunBytes) {
+            if (lane == 0 && tail.runs_d != nullptr) {
+                tail.runs_d[atomicAdd(tail.count_d, 1u)] = run;
+            }
             return;
         }
     }
-    const unsigned lane = threadIdx.x % kWarp;
     switch (run.eltWidth) {
         case 1:
             decodeRun<uint8_t, WidePackets>(run, lane);
@@ -904,7 +908,8 @@ void launchDeltaRuns(
         uint32_t count,
         bool widePackets,
         cudaStream_t stream,
-        bool smallOnly)
+        bool smallOnly,
+        DeltaWarpTail tail)
 {
     if (count == 0) {
         return;
@@ -915,8 +920,8 @@ void launchDeltaRuns(
                                : decodeDeltaKernel<false, true>)
                 : (widePackets ? decodeDeltaKernel<true>
                                : decodeDeltaKernel<false>);
-    ZL_CUDA_CHECK(
-            launchKernel(kernel, blocks, kThreads, 0, stream, runs_d, count));
+    ZL_CUDA_CHECK(launchKernel(
+            kernel, blocks, kThreads, 0, stream, runs_d, count, tail));
 }
 
 void launchDeltaExtents(
