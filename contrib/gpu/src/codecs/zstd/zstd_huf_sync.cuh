@@ -58,6 +58,8 @@ struct SyncBitView {
     const uint8_t* src;
     const uint8_t* srcEnd;
     uint32_t startBit; // (src - (const uint8_t*)words) * 8, in [0, 56]
+    int32_t fullLoIdx; // first word index fully inside [src, srcEnd)
+    int32_t fullHiIdx; // one past last word index fully inside [src, srcEnd)
 
     __device__ __forceinline__ void init(const uint8_t* s, size_t size)
     {
@@ -67,10 +69,16 @@ struct SyncBitView {
         const uintptr_t aligned = a & ~uintptr_t{ 7 };
         words                   = reinterpret_cast<const uint64_t*>(aligned);
         startBit                = (uint32_t)(a - aligned) * 8u;
+        fullLoIdx               = (startBit == 0u) ? 0 : 1;
+        const uintptr_t endA    = reinterpret_cast<uintptr_t>(srcEnd);
+        fullHiIdx               = (int32_t)((endA - aligned) >> 3);
     }
 
     __device__ __forceinline__ uint64_t loadWord(int32_t idx) const
     {
+        if (idx >= fullLoIdx && idx < fullHiIdx) {
+            return __ldg(words + idx);
+        }
         if (idx < 0) {
             return 0;
         }
@@ -145,6 +153,7 @@ struct SyncCanonicalLookup {
 struct SyncBitCursor {
     uint64_t wHi;
     uint64_t wLo;
+    uint64_t wNext;
     uint64_t container;
     int32_t wordIdx;
     uint32_t bitOff; // in [0, 63] immediately after seek() or refill()
@@ -158,6 +167,7 @@ struct SyncBitCursor {
             bitOff    = 0;
             wHi       = 0;
             wLo       = 0;
+            wNext     = 0;
             container = 0;
             return;
         }
@@ -166,19 +176,24 @@ struct SyncBitCursor {
         bitOff               = 63u - (uint32_t)((absBit - 1) & 63);
         wHi                  = v.loadWord(wordIdx);
         wLo                  = v.loadWord(wordIdx - 1);
+        wNext                = v.loadWord(wordIdx - 2);
         container = bitOff ? ((wHi << bitOff) | (wLo >> (64u - bitOff))) : wHi;
     }
 
     /// Requires at most 64 bits consumed since the last seek() or refill().
     __device__ __forceinline__ void refill(const SyncBitView& v)
     {
-        if (bitOff >= 64u) {
+        const bool slide = bitOff >= 64u;
+        if (slide) {
             bitOff -= 64u;
             wHi = wLo;
+            wLo = wNext;
             --wordIdx;
-            wLo = v.loadWord(wordIdx - 1);
         }
         container = bitOff ? ((wHi << bitOff) | (wLo >> (64u - bitOff))) : wHi;
+        if (slide) {
+            wNext = v.loadWord(wordIdx - 2);
+        }
     }
 
     template <typename Lookup>
@@ -563,29 +578,6 @@ __device__ __noinline__ inline HufSyncResult decodeHufStreamSyncCanonical(
 }
 
 } // namespace detail
-
-/// Greatest common divisor of all nonzero codeword lengths in a valid tree.
-__device__ inline uint32_t
-computeHufCodeGcd(const uint8_t* weights, int nbSymbols, int tableLog)
-{
-    uint32_t g = 0;
-    for (int n = 0; n < nbSymbols && g != 1u; ++n) {
-        const uint32_t w = weights[n];
-        if (w != 0u) {
-            uint32_t b = (uint32_t)(tableLog + 1 - (int)w);
-            if (g == 0u) {
-                g = b;
-            } else {
-                while (b != 0u) {
-                    const uint32_t r = g % b;
-                    g                = b;
-                    b                = r;
-                }
-            }
-        }
-    }
-    return g ? g : 1u;
-}
 
 /**
  * Decodes one Huffman stream cooperatively across all 32 lanes of a warp.
