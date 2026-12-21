@@ -79,7 +79,7 @@ enum class ZstdMatchResolution {
     /// literal byte and copies that byte, for all bytes of these frames at
     /// the same time. Smaller frames execute serially in the same launch.
     /// This lowers the latency of a call with large zstd frames, and adds
-    /// about 5 bytes of scratch per content byte of each jumping frame. A
+    /// about 4 bytes of scratch per content byte of each jumping frame. A
     /// launch whose jump positions do not fit in 32 bits executes serially
     /// (ZstdScratchBudget::jumpPositions).
     pointerJump,

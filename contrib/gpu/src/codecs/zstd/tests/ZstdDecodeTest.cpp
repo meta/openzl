@@ -145,6 +145,11 @@ GpuResult decodeOnGpuWith(
     failure.reports_d      = reports_d.get();
     const size_t scratchBytes = zstdDecodeScratchBytes(descs, jumpMinBytes);
     const DevicePtr<uint8_t> scratch_d = deviceAlloc<uint8_t>(scratchBytes + 1);
+    if (complementOutputs && scratchBytes > 0) {
+        // Jumping frames stage some Huffman literals in scratch. Poison it
+        // so stale bytes cannot hide a missed write to those literals.
+        ZL_CUDA_CHECK(cudaMemset(scratch_d.get(), 0xFF, scratchBytes));
+    }
     GpuResult r;
     r.report = decodeZstdFramesCuda(
             descs,
@@ -605,18 +610,16 @@ std::vector<uint8_t> copyLimitData()
 // Protects the run-length limits of the execute stage: a literal run or a
 // match of up to 256 bytes copies on one lane, a longer one on the whole warp,
 // and only sub-batches whose runs are all 32 bytes or shorter use the window.
-// The data has runs on both sides of each limit, and whole sub-batches of
-// 32-byte and of 33-byte matches at a near offset. Its block has more than 32
-// sequences, so the execute stage copies the literals, from Huffman-coded and
-// from raw literal sections. It fails if a copy decodes a run at its limit
-// wrongly, takes a run past its limit, or lets two runs of one sub-batch
-// overlap when their lanes copy at the same time.
+// The data has runs on both sides of each limit. It uses both Huffman and
+// raw literals in blocks with matches. The byte comparison fails if a copy
+// crosses a run boundary or a staged Huffman literal is lost.
 TEST(ZstdDecodeCopyTest, RunsAtTheCopyLimitsDecodeByteExact)
 {
     const std::vector<uint8_t> data = copyLimitData();
     std::vector<HostFrame> frames;
     test::FrameFeatures huffman;
     test::FrameFeatures raw;
+    bool hasUnplacedHuffmanBlock = false;
     for (const int level : { 1, 19 }) {
         LibzstdParams p;
         p.level = level;
@@ -625,19 +628,27 @@ TEST(ZstdDecodeCopyTest, RunsAtTheCopyLimitsDecodeByteExact)
         frames.push_back(libzstdFrame(data, p));
         for (const bool rawLiterals : { false, true }) {
             const HostFrame& f = frames[frames.size() - 2 + rawLiterals];
+            test::FrameFeatures features;
             ASSERT_TRUE(
                     test::inspectFrame(
                             f.frame.data(),
                             f.frame.size(),
                             f.magicless,
-                            rawLiterals ? raw : huffman));
+                            features));
+            (rawLiterals ? raw : huffman).add(features);
+            // More than 32 sequences in a single Huffman block prevent
+            // placement.
+            hasUnplacedHuffmanBlock |= features.compressedBlocks == 1u
+                    && features.huf1Stream + features.huf4Streams == 1u
+                    && features.sequences > 32u;
         }
     }
     ASSERT_EQ(huffman.literalHeavyBlocks + raw.literalHeavyBlocks, 0u);
     ASSERT_GE(huffman.huf1Stream + huffman.huf4Streams, 2u);
+    ASSERT_TRUE(hasUnplacedHuffmanBlock);
     ASSERT_EQ(raw.huf1Stream + raw.huf4Streams, 0u);
 
-    expectDecodesExactly(frames);
+    expectDecodesExactly(frames, /*checkMissedWrites=*/true);
 }
 
 // The Huffman decoder writes the literals three bytes above their final
@@ -737,18 +748,18 @@ size_t scratchBytesOf(
 
 TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
 {
-    // Protects the size of the pointer-jump state: 5 bytes per position (the
+    // Protects the size of the pointer-jump state: 4 bytes per position (the
     // content size of each frame, rounded up to 4), plus the repeat offsets
     // of the blocks and one base per frame. The test fails if the state is
-    // sized from the sequence budget, which gives every frame 192 more
-    // positions, or if serial decodes take the state too.
+    // sized above that bound, is sized from the sequence budget, or charges
+    // serial decodes.
     std::vector<HostFrame> frames;
     for (uint64_t seed = 0; seed < 64; ++seed) {
         frames.push_back(libzstdFrame(
                 makeData(DataKind::text, 1001, 300 + seed), LibzstdParams{}));
     }
     frames.push_back(libzstdFrame(
-            makeData(DataKind::text, 1 << 20, 31), LibzstdParams{}));
+            makeData(DataKind::text, (1 << 20) + 1, 31), LibzstdParams{}));
     size_t positions = 0;
     size_t blocks    = 0;
     for (const HostFrame& f : frames) {
@@ -760,10 +771,13 @@ TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
     const size_t serial = scratchBytesOf(frames);
     const size_t jump   = scratchBytesOf(frames, /*jumpMinBytes=*/0);
 
-    // Each of the 4 regions rounds up to the 256-byte scratch alignment.
-    const size_t exact = 5 * positions + 12 * blocks + 4 * (frames.size() + 1);
-    EXPECT_GE(jump - serial, exact);
-    EXPECT_LE(jump - serial, exact + 4 * 256);
+    const auto alignUp = [](size_t bytes) {
+        return (bytes + kZstdScratchAlignment - 1) / kZstdScratchAlignment
+                * kZstdScratchAlignment;
+    };
+    const size_t exact = alignUp(4 * positions) + alignUp(12 * blocks)
+            + alignUp(4 * (frames.size() + 1));
+    EXPECT_EQ(jump - serial, exact);
 }
 
 TEST(ZstdDecodeScratchTest, FramesBelowTheJumpMinimumTakeNoJumpPositions)
@@ -1888,6 +1902,338 @@ TEST(ZstdDecodeApiTest, PinnedDescriptorsCanBeReusedOnReturn)
     ZL_CUDA_CHECK(cudaMemcpy(
             output.data(), dst_d.get(), output.size(), cudaMemcpyDeviceToHost));
     EXPECT_TRUE(output == frame.content);
+}
+
+struct MultiblockCarryStats {
+    uint32_t numBlocks         = 0;
+    uint32_t rawBlocks         = 0;
+    uint32_t rleBlocks         = 0;
+    uint32_t chunk1CompBlocks  = 0;
+    uint32_t cross31To32Huf    = 0;
+    uint32_t cross63To64Huf    = 0;
+    uint32_t cross31To32Fse[3] = {};
+    uint32_t cross63To64Fse[3] = {};
+};
+
+/// Audits a magicless zstd frame's block headers and counts treeless Huffman
+/// and Repeat_Mode FSE table carries across the 31->32 and 63->64 block
+/// boundaries (zero-indexed 32-block warp-scan chunks).
+bool inspectMultiblockCarries(
+        const std::vector<uint8_t>& buf,
+        MultiblockCarryStats& out)
+{
+    out            = MultiblockCarryStats{};
+    const size_t n = buf.size();
+    if (n < 4) {
+        return false;
+    }
+    const uint8_t fhd        = buf[0];
+    const uint32_t didFlag   = fhd & 3u;
+    const uint32_t singleSeg = (fhd >> 5) & 1u;
+    const uint32_t fcsFlag   = fhd >> 6;
+    const size_t didSize     = didFlag == 3u ? 4u : didFlag;
+    const size_t fcsSize =
+            fcsFlag == 0u ? (singleSeg ? 1u : 0u) : (1u << fcsFlag);
+    size_t pos = 1u + (singleSeg ? 0u : 1u) + didSize + fcsSize;
+
+    int lastTree   = -1;
+    int lastFse[3] = { -1, -1, -1 };
+    uint32_t bi    = 0;
+    for (;;) {
+        if (pos > n || n - pos < 3) {
+            return false;
+        }
+        const uint32_t bh = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8)
+                | ((uint32_t)buf[pos + 2] << 16);
+        const bool isLast    = (bh & 1u) != 0;
+        const uint32_t btype = (bh >> 1) & 3u;
+        const uint32_t bsize = bh >> 3;
+        pos += 3;
+        const uint32_t csize = btype == 1u ? 1u : bsize;
+        if (btype == 3u || csize > n - pos) {
+            return false;
+        }
+        const uint32_t chunk = bi / 32u;
+        if (btype == 0u) {
+            ++out.rawBlocks;
+        } else if (btype == 1u) {
+            ++out.rleBlocks;
+        } else {
+            if (chunk == 1u) {
+                ++out.chunk1CompBlocks;
+            }
+            if (csize == 0) {
+                return false;
+            }
+            const size_t end     = pos + csize;
+            const uint8_t b0     = buf[pos];
+            const uint32_t ltype = b0 & 3u;
+            const uint32_t sfmt  = (b0 >> 2) & 3u;
+            size_t lsec          = 0;
+            if (ltype <= 1u) {
+                const size_t headerSize = sfmt == 3u ? 3u
+                        : sfmt == 1u                 ? 2u
+                                                     : 1u;
+                if (csize < headerSize) {
+                    return false;
+                }
+
+                uint32_t lsize = b0 >> 3;
+                if (sfmt == 1u) {
+                    lsize = ((uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8))
+                            >> 4;
+                } else if (sfmt == 3u) {
+                    lsize = ((uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8)
+                             | ((uint32_t)buf[pos + 2] << 16))
+                            >> 4;
+                }
+                lsec = headerSize + (ltype == 0u ? lsize : 1u);
+            } else {
+                const size_t headerSize = sfmt < 2u ? 3u : sfmt + 2u;
+                if (csize < headerSize) {
+                    return false;
+                }
+                const uint32_t lhc = (uint32_t)buf[pos]
+                        | ((uint32_t)buf[pos + 1] << 8)
+                        | ((uint32_t)buf[pos + 2] << 16)
+                        | (headerSize >= 4u ? ((uint32_t)buf[pos + 3] << 24)
+                                            : 0u);
+
+                uint32_t lcsize = (lhc >> 14) & 0x3FFu;
+                if (sfmt == 2u) {
+                    lcsize = lhc >> 18;
+                } else if (sfmt == 3u) {
+                    lcsize = (lhc >> 22) + ((uint32_t)buf[pos + 4] << 10);
+                }
+                lsec = headerSize + lcsize;
+            }
+            if (ltype == 2u) {
+                lastTree = (int)bi;
+            } else if (ltype == 3u) {
+                if (lastTree < 0) {
+                    return false;
+                }
+                if (chunk == 1u && (uint32_t)(lastTree / 32) < chunk) {
+                    ++out.cross31To32Huf;
+                } else if (chunk >= 2u && (uint32_t)(lastTree / 32) < 2u) {
+                    ++out.cross63To64Huf;
+                }
+            }
+            if (lsec >= csize) {
+                return false;
+            }
+            size_t sp   = pos + lsec;
+            uint32_t nb = buf[sp++];
+            if (nb > 0x7Fu) {
+                if (end - sp < (nb == 0xFFu ? 2u : 1u)) {
+                    return false;
+                }
+                if (nb == 0xFFu) {
+                    nb = ((uint32_t)buf[sp] | ((uint32_t)buf[sp + 1] << 8))
+                            + 0x7F00u;
+                    sp += 2;
+                } else {
+                    nb = ((nb - 0x80u) << 8) + buf[sp++];
+                }
+            }
+            if (nb > 0u) {
+                if (sp == end) {
+                    return false;
+                }
+                const uint8_t m         = buf[sp];
+                const uint32_t modes[3] = { (uint32_t)(m >> 6),
+                                            (uint32_t)((m >> 4) & 3u),
+                                            (uint32_t)((m >> 2) & 3u) };
+                for (int t = 0; t < 3; ++t) {
+                    if (modes[t] == 3u) {
+                        if (lastFse[t] < 0) {
+                            return false;
+                        }
+                        if (chunk == 1u
+                            && (uint32_t)(lastFse[t] / 32) < chunk) {
+                            ++out.cross31To32Fse[t];
+                        } else if (
+                                chunk >= 2u
+                                && (uint32_t)(lastFse[t] / 32) < 2u) {
+                            ++out.cross63To64Fse[t];
+                        }
+                    } else {
+                        lastFse[t] = (int)bi;
+                    }
+                }
+            }
+        }
+        pos += csize;
+        ++bi;
+        if (isLast) {
+            break;
+        }
+    }
+    out.numBlocks = bi;
+    return true;
+}
+
+std::vector<uint8_t> carryProfileBlock(size_t size, uint64_t seed, int profile)
+{
+    std::vector<uint8_t> alpha(24);
+    const uint8_t baseCh = profile == 0 ? (uint8_t)'a' : (uint8_t)0x80u;
+    for (size_t i = 0; i < 24; ++i) {
+        alpha[i] = (uint8_t)(baseCh + i);
+    }
+    std::vector<uint8_t> pool;
+    for (size_t i = 0; i < 24; ++i) {
+        pool.insert(pool.end(), std::max<size_t>(1, (24 - i) / 2), alpha[i]);
+    }
+    std::mt19937_64 vrng(profile == 0 ? 101u : 202u);
+    const size_t tokLen = profile == 0 ? 12u : 10u;
+    std::vector<std::vector<uint8_t>> vocab(20, std::vector<uint8_t>(tokLen));
+    for (auto& tok : vocab) {
+        for (uint8_t& b : tok) {
+            b = alpha[vrng() % alpha.size()];
+        }
+    }
+    std::mt19937_64 rng(seed);
+    std::vector<uint8_t> out;
+    out.reserve(size);
+    const size_t minLit  = profile == 0 ? 4u : 5u;
+    const size_t litSpan = profile == 0 ? 9u : 10u;
+    while (out.size() < size) {
+        const auto& tok = vocab[rng() % vocab.size()];
+        out.insert(out.end(), tok.begin(), tok.end());
+        const size_t nlit = minLit + (rng() % litSpan);
+        for (size_t j = 0; j < nlit && out.size() < size; ++j) {
+            out.push_back(pool[rng() % pool.size()]);
+        }
+    }
+    out.resize(size);
+    return out;
+}
+
+HostFrame compressFlushedBlocks(const std::vector<std::vector<uint8_t>>& chunks)
+{
+    size_t total = 0;
+    for (const auto& c : chunks) {
+        total += c.size();
+    }
+    const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(
+            ZSTD_createCCtx(), ZSTD_freeCCtx);
+    if (ctx == nullptr) {
+        ADD_FAILURE() << "Could not allocate the compression context";
+        return {};
+    }
+    EXPECT_FALSE(ZSTD_isError(
+            ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel, 6)));
+    EXPECT_FALSE(ZSTD_isError(
+            ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_windowLog, 20)));
+    EXPECT_FALSE(ZSTD_isError(
+            ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_minMatch, 7)));
+    EXPECT_FALSE(ZSTD_isError(
+            ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_contentSizeFlag, 1)));
+    EXPECT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(
+            ctx.get(), ZSTD_c_format, ZSTD_f_zstd1_magicless)));
+    EXPECT_FALSE(ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(ctx.get(), total)));
+
+    HostFrame hf;
+    hf.content.reserve(total);
+    std::vector<uint8_t> tmp(65536);
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        hf.content.insert(hf.content.end(), chunks[i].begin(), chunks[i].end());
+        ZSTD_inBuffer inp{ chunks[i].data(), chunks[i].size(), 0 };
+        const ZSTD_EndDirective op =
+                (i + 1 == chunks.size()) ? ZSTD_e_end : ZSTD_e_flush;
+        for (;;) {
+            ZSTD_outBuffer out{ tmp.data(), tmp.size(), 0 };
+            const size_t rem = ZSTD_compressStream2(ctx.get(), &out, &inp, op);
+            if (ZSTD_isError(rem)) {
+                ADD_FAILURE() << ZSTD_getErrorName(rem);
+                return {};
+            }
+            if (out.pos > 0) {
+                hf.frame.insert(
+                        hf.frame.end(), tmp.data(), tmp.data() + out.pos);
+            }
+            if (rem == 0 && inp.pos == inp.size) {
+                break;
+            }
+        }
+    }
+    return hf;
+}
+
+// Check that Huffman and FSE tables carry across groups of 32 blocks,
+// even when a group contains only raw and RLE blocks. The byte comparison
+// fails if decoding loses a table, uses the wrong table, or skips literals.
+TEST(ZstdDecodeMatchTest, MultiBlockCarryAcrossWarpChunksDecodesByteExact)
+{
+    std::mt19937_64 rrng(777);
+    std::vector<std::vector<uint8_t>> switchChunks;
+    for (int i = 0; i < 72; ++i) {
+        if (i == 8 || i == 40) {
+            std::vector<uint8_t> raw(5120);
+            for (uint8_t& b : raw) {
+                b = (uint8_t)rrng();
+            }
+            switchChunks.push_back(std::move(raw));
+        } else if (i == 9 || i == 41) {
+            switchChunks.push_back(
+                    std::vector<uint8_t>(5120, (uint8_t)(0x55 + i)));
+        } else {
+            switchChunks.push_back(carryProfileBlock(
+                    5120, 3100u + (uint64_t)i, i < 36 ? 0 : 1));
+        }
+    }
+    const HostFrame fSwitch = compressFlushedBlocks(switchChunks);
+
+    std::vector<std::vector<uint8_t>> emptyMidChunks;
+    for (int i = 0; i < 72; ++i) {
+        if (i < 32) {
+            emptyMidChunks.push_back(
+                    carryProfileBlock(5120, 5100u + (uint64_t)i, 0));
+        } else if (i < 64) {
+            if (i % 2 == 0) {
+                std::vector<uint8_t> raw(4608);
+                for (uint8_t& b : raw) {
+                    b = (uint8_t)rrng();
+                }
+                emptyMidChunks.push_back(std::move(raw));
+            } else {
+                emptyMidChunks.push_back(
+                        std::vector<uint8_t>(4608, (uint8_t)(0x20 + (i % 32))));
+            }
+        } else {
+            emptyMidChunks.push_back(
+                    carryProfileBlock(5120, 5300u + (uint64_t)i, 0));
+        }
+    }
+    const HostFrame fEmptyMid = compressFlushedBlocks(emptyMidChunks);
+
+    MultiblockCarryStats s0;
+    MultiblockCarryStats s1;
+    ASSERT_TRUE(inspectMultiblockCarries(fSwitch.frame, s0));
+    ASSERT_TRUE(inspectMultiblockCarries(fEmptyMid.frame, s1));
+    ASSERT_GT(s0.numBlocks, 64u);
+    ASSERT_LE(
+            s0.numBlocks,
+            zstdFrameScratchBudget(fSwitch.content.size()).blocks);
+    ASSERT_GE(s0.rawBlocks, 2u);
+    ASSERT_GE(s0.rleBlocks, 2u);
+    ASSERT_GE(s0.cross31To32Huf, 1u);
+    ASSERT_GE(s0.cross63To64Huf, 1u);
+    for (int t = 0; t < 3; ++t) {
+        ASSERT_GE(s0.cross31To32Fse[t], 1u) << "FSE type " << t;
+        ASSERT_GE(s0.cross63To64Fse[t], 1u) << "FSE type " << t;
+    }
+    ASSERT_GT(s1.numBlocks, 64u);
+    ASSERT_LE(
+            s1.numBlocks,
+            zstdFrameScratchBudget(fEmptyMid.content.size()).blocks);
+    ASSERT_EQ(s1.chunk1CompBlocks, 0u);
+    ASSERT_GE(s1.cross63To64Huf, 1u);
+    ASSERT_GE(
+            s1.cross63To64Fse[0] + s1.cross63To64Fse[1] + s1.cross63To64Fse[2],
+            1u);
+
+    expectDecodesExactly({ fSwitch, fEmptyMid }, /*checkMissedWrites=*/true);
 }
 
 } // namespace
