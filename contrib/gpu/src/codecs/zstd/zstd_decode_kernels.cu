@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <new>
 
 #include <cuda/atomic>
 
@@ -1955,22 +1956,28 @@ struct BlockDesc {
 
 /// Indices into `Pipeline::counters_d`.
 enum : int {
-    kCountLongSeq     = 0,  // long streams at the start of `seqBlocks`
-    kCountLitBlocks   = 1,  // entries of `litBlocks`
-    kCountFallback    = 2,  // entries of `fallback`
-    kCursorLit        = 3,  // next `litBlocks` entry for a literals warp
-    kCursorExec       = 4,  // next frame for an execution warp
-    kCountHufBlocks   = 5,  // short/single-stream blocks at end of `hufBlocks`
-    kCursorHuf        = 6,  // next `hufBlocks` entry for a Huffman warp
-    kCountPlaceBlocks = 7,  // entries of `placeBlocks`
-    kCursorPlace      = 8,  // next `placeBlocks` entry for a placement warp
-    kCursorJumpBlock  = 9,  // next `seqBlocks` entry for a pointer-jump CTA
-    kCursorJumpTile   = 10, // next tile of the pointer-jump resolution
-    kCountShortSeq    = 11, // short streams at the end of `seqBlocks`
+    kCountLongSeq   = 0, // long streams at the start of `seqBlocks`
+    kCountLitBlocks = 1, // entries of `litBlocks`
+    kCountFallback  = 2, // entries of `fallback`
+    kCursorLit      = 3, // next `litBlocks` entry for a literals warp
+    kCursorExec     = 4, // next frame for an execution warp
+    kCountHufBlocks = 5, // short/single-stream blocks at end of `hufBlocks`
+    kCursorHuf      = 6, // short Huffman batches of kHufGroups blocks after the
+                         // first wave
+    kCountPlaceBlocks = 7, // entries of `placeBlocks`
+    kCursorPlace      = 8, // next `placeBlocks` entry for a placement warp
+    kCursorJumpBlock =
+            9, // next index in sequence work order for pointer jumping
+    kCursorJumpTile = 10, // next tile of the pointer-jump resolution
+    kCountShortSeq  = 11, // short streams at the end of `seqBlocks`
     kCountLongHuf =
             12, // long 4-stream Huffman blocks at the front of `hufBlocks`
     kCursorLongHuf = 13, // next `hufBlocks` entry past `gridDim.x`
-    kNumCounters   = 16,
+    kCountMedHuf   = 14, // medium 4-stream Huffman blocks at end of `litBlocks`
+    kCountMedSeq   = 15, // medium sequence streams at end of `placeBlocks`
+    kCursorSeq     = 16, // compact sequence batches after the first wave
+    kCursorMedHuf  = 17, // medium Huffman blocks after the first wave
+    kNumCounters   = 18,
 };
 
 /// Per-frame results of the scan.
@@ -1989,9 +1996,11 @@ struct Pipeline {
     uint32_t* blockBase_d;   // numFrames + 1 entries, from frameBasesKernel
     uint64_t* seqBase_d;     // numFrames + 1 entries, from frameBasesKernel
     uint32_t* seqBlocks_d;   // blocks with sequences (global block index)
-    uint32_t* litBlocks_d;   // blocks with raw or RLE content to copy
+    uint32_t* litBlocks_d;   // raw or RLE blocks at the front, medium Huffman
+                             // blocks at the back
     uint32_t* hufBlocks_d;   // blocks with Huffman literals
-    uint32_t* placeBlocks_d; // blocks whose literals move before the execution
+    uint32_t* placeBlocks_d; // placed blocks at the front, medium sequence
+                             // blocks at the back
     uint32_t* fallback_d;    // frames for the warp-per-frame kernel
     uint32_t* counters_d;    // counts and cursors, by kCount* and kCursor*
     uint32_t totalBlocks;    // entries of blocks_d
@@ -2037,28 +2046,53 @@ __device__ __forceinline__ LiteralSource blockLiterals(
     };
 }
 
-/// A long sequence stream can amortize the cost of expanding the tables.
+/// Minimum sequence count that gets priority for wide-table decoding.
 constexpr uint32_t kLongSeqMin = 4096;
 
-/// The scan appends each block at most once, so the two lists cannot overlap.
-/// Read the long streams first, then the short ones in insertion order.
+/// Minimum sequence count for medium streams promoted into spare wide slots.
+/// Must exceed `kPlaceMaxSeq` so medium streams never overlap `placeBlocks`
+/// at the front of `placeBlocks_d`.
+constexpr uint32_t kMedSeqMin = 1024;
+static_assert(kMedSeqMin > kPlaceMaxSeq && kMedSeqMin < kLongSeqMin);
+
+/// Returns global block index @p i in sequence work order: long streams first,
+/// then medium streams from the back of `placeBlocks_d`, then short streams.
 __device__ inline uint32_t seqBlockAt(const Pipeline& pl, uint32_t i)
 {
-    const uint32_t n    = pl.counters_d[kCountLongSeq];
-    const uint32_t slot = i < n ? i : pl.totalBlocks - 1 - (i - n);
-    return pl.seqBlocks_d[slot];
+    const uint32_t nLong = pl.counters_d[kCountLongSeq];
+    if (i < nLong) {
+        return pl.seqBlocks_d[i];
+    }
+    const uint32_t nMed = pl.counters_d[kCountMedSeq];
+    if (i - nLong < nMed) {
+        return pl.placeBlocks_d[pl.totalBlocks - 1u - (i - nLong)];
+    }
+    return pl.seqBlocks_d[pl.totalBlocks - 1u - (i - nLong - nMed)];
 }
 
+/// Returns the total count of sequence blocks across long, medium, and short
+/// lists.
 __device__ inline uint32_t seqWorkCount(const uint32_t* counters)
 {
-    return counters[kCountLongSeq] + counters[kCountShortSeq];
+    return counters[kCountLongSeq] + counters[kCountMedSeq]
+            + counters[kCountShortSeq];
 }
 
+/// Returns true when a 4-stream Huffman block routes to `hufSyncKernel`.
 __device__ __forceinline__ bool isLongHufBlock(
         bool singleStream,
         uint32_t litSize)
 {
     return !singleStream && litSize >= kLongHufMinLit;
+}
+
+/// Returns true when a 4-stream Huffman block routes to 1-warp self-sync.
+__device__ __forceinline__ bool isMedHufBlock(
+        bool singleStream,
+        uint32_t litSize)
+{
+    return !singleStream && litSize >= kMedHufMinLit
+            && litSize < kLongHufMinLit;
 }
 
 /// Largest block count of a pipeline launch, because the work lists hold
@@ -2183,18 +2217,34 @@ struct ParsedBlock {
     uint8_t setsSeq;
     uint8_t enqLit;
     uint8_t enqLongSeq;
+    uint8_t enqMedSeq;
     uint8_t enqShortSeq;
     uint8_t enqPlace;
     uint8_t enqLongHuf;
+    uint8_t enqMedHuf;
     uint8_t enqShortHuf;
 };
 
+__device__ __forceinline__ void
+classifyHufBlock(ParsedBlock& out, bool singleStream, uint32_t litSize)
+{
+    if (isLongHufBlock(singleStream, litSize)) {
+        out.enqLongHuf = 1;
+    } else if (isMedHufBlock(singleStream, litSize)) {
+        out.enqMedHuf = 1;
+    } else {
+        out.enqShortHuf = 1;
+    }
+}
+
 /**
  * Parses one block's local headers and non-repeat FSE table headers without
- * resolving cross-block repeat dependencies or sequence budgets.
+ * resolving cross-block repeat dependencies or sequence budgets. Populates
+ * work-list enqueue flags only when @p kEnqueueLists is true.
  *
  * @returns false on block corruption.
  */
+template <bool kEnqueueLists>
 __device__ bool parseBlockLocal(
         const uint8_t* src,
         uint32_t fi,
@@ -2213,7 +2263,9 @@ __device__ bool parseBlockLocal(
         b.outSize = he.rawSize;
         b.rleByte =
                 he.type == kBlockRle ? (uint8_t)loadByte(src + he.srcOff) : 0;
-        out.enqLit = 1;
+        if constexpr (kEnqueueLists) {
+            out.enqLit = 1;
+        }
         return true;
     }
     if (he.cSize > blockMax) {
@@ -2251,12 +2303,12 @@ __device__ bool parseBlockLocal(
             return false;
         }
         b.outSize = lit.size;
-        if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-            const bool isLong = isLongHufBlock(lit.singleStream, lit.size);
-            out.enqLongHuf    = isLong ? 1 : 0;
-            out.enqShortHuf   = isLong ? 0 : 1;
-        } else if (lit.size != 0) {
-            out.enqLit = 1;
+        if constexpr (kEnqueueLists) {
+            if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
+                classifyHufBlock(out, lit.singleStream, lit.size);
+            } else if (lit.size != 0) {
+                out.enqLit = 1;
+            }
         }
         return true;
     }
@@ -2293,17 +2345,21 @@ __device__ bool parseBlockLocal(
     out.nbSeq              = nbSeq;
     b.seqOff               = sp;
     b.seqSizeOrLitStageEnd = send - sp;
-    const bool isLng       = nbSeq >= kLongSeqMin;
-    out.enqLongSeq         = isLng ? 1 : 0;
-    out.enqShortSeq        = isLng ? 0 : 1;
     if (nbSeq <= kPlaceMaxSeq && lit.size >= kPlaceMinLiterals) {
-        b.placed     = 1;
-        out.enqPlace = 1;
+        b.placed = 1;
     }
-    if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-        const bool isLong = isLongHufBlock(lit.singleStream, lit.size);
-        out.enqLongHuf    = isLong ? 1 : 0;
-        out.enqShortHuf   = isLong ? 0 : 1;
+    if constexpr (kEnqueueLists) {
+        const bool isLng = nbSeq >= kLongSeqMin;
+        const bool isMed = !isLng && nbSeq >= kMedSeqMin;
+        out.enqLongSeq   = isLng ? 1 : 0;
+        out.enqMedSeq    = isMed ? 1 : 0;
+        out.enqShortSeq  = (!isLng && !isMed) ? 1 : 0;
+        if (b.placed != 0) {
+            out.enqPlace = 1;
+        }
+        if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
+            classifyHufBlock(out, lit.singleStream, lit.size);
+        }
     }
     return true;
 }
@@ -2357,14 +2413,19 @@ enum : uint32_t {
     kEnqPlace    = 1u << 3,
     kEnqLongHuf  = 1u << 4,
     kEnqShortHuf = 1u << 5,
+    kEnqMedHuf   = 1u << 6,
+    kEnqMedSeq   = 1u << 7,
 };
+static_assert(kEnqMedSeq <= 0xFFu);
 
 __device__ __forceinline__ uint32_t packEnqFlags(const ParsedBlock& pb)
 {
     return (pb.enqLit ? kEnqLit : 0u) | (pb.enqLongSeq ? kEnqLongSeq : 0u)
+            | (pb.enqMedSeq ? kEnqMedSeq : 0u)
             | (pb.enqShortSeq ? kEnqShortSeq : 0u)
             | (pb.enqPlace ? kEnqPlace : 0u)
             | (pb.enqLongHuf ? kEnqLongHuf : 0u)
+            | (pb.enqMedHuf ? kEnqMedHuf : 0u)
             | (pb.enqShortHuf ? kEnqShortHuf : 0u);
 }
 
@@ -2449,7 +2510,7 @@ __device__ bool scanInlineOrDefer(
     pos += cSize0;
     if (isLast0) {
         ParsedBlock pb;
-        if (!parseBlockLocal(src, fi, blockMax, he0, norm, pb)
+        if (!parseBlockLocal<kEnqueueLists>(src, fi, blockMax, he0, norm, pb)
             || pb.needsTree) {
             corrupt();
             return true;
@@ -2544,7 +2605,8 @@ __device__ bool scanInlineOrDefer(
     uint32_t packed     = 0;
     for (uint32_t k = 0; k < count; ++k) {
         ParsedBlock pb;
-        if (!parseBlockLocal(src, fi, blockMax, localHdr[k], norm, pb)) {
+        if (!parseBlockLocal<kEnqueueLists>(
+                    src, fi, blockMax, localHdr[k], norm, pb)) {
             corrupt();
             return true;
         }
@@ -2717,7 +2779,8 @@ __device__ void scanFrameWarp(
         ParsedBlock pb{};
         uint32_t localErr = 0;
         if ((uint32_t)lane < count) {
-            if (!parseBlockLocal(src, fi, blockMax, hdr[lane], norm, pb)) {
+            if (!parseBlockLocal<kEnqueueLists>(
+                        src, fi, blockMax, hdr[lane], norm, pb)) {
                 localErr    = 1;
                 pb.setsTree = 0;
                 pb.setsSeq  = 0;
@@ -2814,6 +2877,14 @@ __device__ void scanFrameWarp(
                     pl.totalBlocks,
                     lane);
             warpEnqueueBlock(
+                    pl.placeBlocks_d,
+                    &pl.counters_d[kCountMedSeq],
+                    valid && pb.enqMedSeq,
+                    gb,
+                    true,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
                     pl.seqBlocks_d,
                     &pl.counters_d[kCountShortSeq],
                     valid && pb.enqShortSeq,
@@ -2835,6 +2906,14 @@ __device__ void scanFrameWarp(
                     valid && pb.enqLongHuf,
                     gb,
                     false,
+                    pl.totalBlocks,
+                    lane);
+            warpEnqueueBlock(
+                    pl.litBlocks_d,
+                    &pl.counters_d[kCountMedHuf],
+                    valid && pb.enqMedHuf,
+                    gb,
+                    true,
                     pl.totalBlocks,
                     lane);
             warpEnqueueBlock(
@@ -2940,6 +3019,14 @@ __global__ void __launch_bounds__(kWarpSize) scanFramesWarpKernel(
                         pl.totalBlocks,
                         lane);
                 warpEnqueueBlock(
+                        pl.placeBlocks_d,
+                        &pl.counters_d[kCountMedSeq],
+                        active && ((flags & kEnqMedSeq) != 0),
+                        gb,
+                        true,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
                         pl.seqBlocks_d,
                         &pl.counters_d[kCountShortSeq],
                         active && ((flags & kEnqShortSeq) != 0),
@@ -2961,6 +3048,14 @@ __global__ void __launch_bounds__(kWarpSize) scanFramesWarpKernel(
                         active && ((flags & kEnqLongHuf) != 0),
                         gb,
                         false,
+                        pl.totalBlocks,
+                        lane);
+                warpEnqueueBlock(
+                        pl.litBlocks_d,
+                        &pl.counters_d[kCountMedHuf],
+                        active && ((flags & kEnqMedHuf) != 0),
+                        gb,
+                        true,
                         pl.totalBlocks,
                         lane);
                 warpEnqueueBlock(
@@ -3324,7 +3419,7 @@ __device__ inline void decodeWideBlock(
         FailureOutputs failure,
         uint8_t* smem);
 
-__global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
+__global__ void __maxnreg__(80) decodeSeqBlocksKernel(
         const ZstdFrame* __restrict__ frames,
         Pipeline pl,
         uint32_t* __restrict__ statuses,
@@ -3334,17 +3429,29 @@ __global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
     extern __shared__ __align__(16) uint8_t smem[];
     const uint32_t count     = seqWorkCount(pl.counters_d);
     const uint32_t longCount = pl.counters_d[kCountLongSeq];
-    // Use one warp per stream for short lists. On longer lists, give
-    // long streams their own warps only if at least half of the grid
-    // remains for the compact tables.
-    const bool split    = longCount <= min(wideLimit, gridDim.x / 2);
-    const uint32_t wide = count <= wideLimit ? count : (split ? longCount : 0);
-    if (blockIdx.x < wide) {
+    const uint32_t medCount  = pl.counters_d[kCountMedSeq];
+    using W                  = WarpOps<kWarpSize>;
+    // Use wide tables for short lists. For longer lists, give long streams
+    // priority, then fill spare wide slots with medium streams. If long
+    // streams alone exceed the cap, use compact tables for the whole list.
+    const uint32_t wideCap = min(wideLimit, gridDim.x / 2);
+    const uint32_t wide    = count <= wideLimit ? count
+               : longCount <= wideCap ? min(longCount + medCount, wideCap)
+                                      : 0;
+    const uint64_t wave1End =
+            (uint64_t)wide + (uint64_t)(gridDim.x - wide) * kSeqLanes;
+    const bool isWide  = blockIdx.x < wide;
+    const bool hasMore = count > wave1End;
+    if (isWide) {
         decodeWideBlock(frames, pl, statuses, failure, smem);
-        return;
-    }
-    const uint64_t first = wide + (uint64_t)(blockIdx.x - wide) * kSeqLanes;
-    if (first >= count) {
+        W::sync();
+        // Wide and compact warps both claim work after the first wave.
+        if (!hasMore) {
+            return;
+        }
+    } else if (
+            (uint64_t)wide + (uint64_t)(blockIdx.x - wide) * kSeqLanes
+            >= count) {
         return;
     }
     SeqCodeTables& codes = *reinterpret_cast<SeqCodeTables*>(smem);
@@ -3367,12 +3474,11 @@ __global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
     uint16_t* const mlT = ofT + kLaneOFCells;
     int16_t norm[kMaxMLSymbol + 1];
     uint16_t symbolNext[kMaxMLSymbol + 1];
-    for (uint64_t w = first + threadIdx.x; w < count;
-         w += (uint64_t)(gridDim.x - wide) * kSeqLanes) {
+    const auto decodeCompact = [&](uint64_t w) {
         const uint32_t gb = seqBlockAt(pl, (uint32_t)w);
         const uint32_t fi = pl.blocks_d[gb].frame;
         if (!frameOkForBlock(statuses[fi])) {
-            continue;
+            return;
         }
         const ZstdFrame f  = frames[fi];
         BlockDesc& b       = pl.blocks_d[gb];
@@ -3421,6 +3527,32 @@ __global__ void __launch_bounds__(kWarpSize) decodeSeqBlocksKernel(
                     pl.scans_d[fi].blockSizeMax)) {
             writeFinalStatus(
                     statuses, fi, ZstdFrameStatus::corruption, f, failure);
+        }
+    };
+    if (!isWide) {
+        const uint64_t w = (uint64_t)wide
+                + (uint64_t)(blockIdx.x - wide) * kSeqLanes + threadIdx.x;
+        if (w < count) {
+            decodeCompact(w);
+        }
+    }
+    if (hasMore) {
+        const auto mask        = W::laneGroup(0, kSeqLanes);
+        const uint64_t batches = (count - wave1End + kSeqLanes - 1) / kSeqLanes;
+        for (;;) {
+            uint32_t batch = 0;
+            if (threadIdx.x == 0) {
+                batch = atomicAdd(&pl.counters_d[kCursorSeq], 1u);
+            }
+            batch = __shfl_sync(mask, batch, 0);
+            if (batch >= batches) {
+                break;
+            }
+            const uint64_t w =
+                    wave1End + (uint64_t)batch * kSeqLanes + threadIdx.x;
+            if (w < count) {
+                decodeCompact(w);
+            }
         }
     }
 }
@@ -3545,13 +3677,31 @@ __global__ void __launch_bounds__(kWarp) literalsKernel(
     }
 }
 
-/// Blocks of Huffman literals per warp: one block per group of four lanes.
+/// Lanes per short-block group in `hufKernel`.
+constexpr int kHufGroupLanes = 8;
+
+/// Blocks of short Huffman literals per warp: one block per group of eight
+/// lanes.
 template <int kWarp>
-constexpr int kHufGroups = kWarp / 4;
+constexpr int kHufGroups = kWarp / kHufGroupLanes;
 
 /// Shared memory of one group of the Huffman kernel.
 struct alignas(8) HufGroupSlot {
-    uint16_t table[1 << kHufFastTableLog]; // or HufCanonical
+    using FastTable = uint16_t[1 << kHufFastTableLog];
+    union {
+        FastTable table;
+        HufCanonical canonical;
+        HufWeightScratch treeScratch;
+    };
+
+    // The existing stream helpers convert the canonical pointer back to its
+    // original type before reading it.
+    __device__ const uint16_t* decodeTable() const
+    {
+        return tableLog <= kHufFastTableLog
+                ? table
+                : reinterpret_cast<const uint16_t*>(&canonical);
+    }
     uint8_t weights[256];
     uint16_t symbolStart[256];
     uint16_t rankStats[fse::kMaxHufTableLog + 2];
@@ -3742,21 +3892,19 @@ __device__ __forceinline__ void fillHufTableFast(
 }
 
 /**
- * Reads the tree description of the block at `pl.hufBlocks_d[listSlot]` on one
- * thread and fills @p slot. A block whose frame failed, or whose tree is
- * corrupt, gets no work.
+ * Reads the tree description of global block @p gb on one thread and fills
+ * @p slot. A block whose frame failed, or whose tree is corrupt, gets no work.
  */
-__device__ void readHufBlockTree(
+__device__ void readHufBlockTreeGb(
         const ZstdFrame* frames,
         const Pipeline& pl,
         uint32_t* statuses,
         FailureOutputs failure,
-        uint32_t listSlot,
+        uint32_t gb,
         HufWeightScratch& scratch,
         HufGroupSlot& slot)
 {
     slot.gb           = ~0u;
-    const uint32_t gb = pl.hufBlocks_d[listSlot];
     const uint32_t fi = pl.blocks_d[gb].frame;
     if (!frameOkForBlock(statuses[fi])) {
         return;
@@ -3794,10 +3942,35 @@ __device__ void readHufBlockTree(
 }
 
 /**
- * Decodes the Huffman literals of the block in @p slot with the four lanes of
- * a group. hufLiteralsDst chooses the staging slice at the tail of seqs_d
- * for non-placed jumping blocks with sequences. Otherwise it chooses the
- * end of the block's output region in dst_d.
+ * Reads the tree description of the block at `pl.hufBlocks_d[listSlot]` on one
+ * thread and fills @p slot.
+ */
+__device__ __forceinline__ void readHufBlockTree(
+        const ZstdFrame* frames,
+        const Pipeline& pl,
+        uint32_t* statuses,
+        FailureOutputs failure,
+        uint32_t listSlot,
+        HufWeightScratch& scratch,
+        HufGroupSlot& slot)
+{
+    readHufBlockTreeGb(
+            frames,
+            pl,
+            statuses,
+            failure,
+            pl.hufBlocks_d[listSlot],
+            scratch,
+            slot);
+}
+
+/**
+ * Decodes the Huffman literals of the block in @p slot with one group of
+ * `kHufGroupLanes` lanes. All lanes of the group fill the direct table, and
+ * lanes 0..3 decode the four streams (or lane 0 decodes a single stream).
+ * `hufLiteralsDst` chooses the staging slice at the tail of `seqs_d` for
+ * non-placed jumping blocks with sequences, or the end of the block's output
+ * region in `dst_d`.
  * @returns false on corruption, on every lane of the group.
  */
 template <int kWarp>
@@ -3814,13 +3987,14 @@ __device__ bool decodeHufBlockGroup(
     if (slot.tableLog > kHufFastTableLog) {
         if (gl == 0) {
             buildHufCanonical(
-                    *reinterpret_cast<HufCanonical*>(slot.table),
+                    *::new (&slot.canonical) HufCanonical,
                     slot.weights,
                     slot.nbSymbols);
         }
         W::groupSync(gmask);
     } else {
         if (gl == 0) {
+            ::new (&slot.table) HufGroupSlot::FastTable;
             hufSymbolStartsSmem(
                     slot.weights,
                     slot.nbSymbols,
@@ -3836,7 +4010,7 @@ __device__ bool decodeHufBlockGroup(
                 slot.nbSymbols,
                 slot.tableLog,
                 gl,
-                4);
+                kHufGroupLanes);
         W::groupSync(gmask);
     }
     const uint8_t* const srcEnd  = f.src_d + f.srcSize;
@@ -3852,12 +4026,12 @@ __device__ bool decodeHufBlockGroup(
                     streamsSize,
                     f.src_d,
                     srcEnd,
-                    slot.table,
+                    slot.decodeTable(),
                     slot.tableLog,
                     litDst,
                     litSize);
         }
-    } else {
+    } else if (gl < 4) {
         Huf4XStream<uint32_t> s;
         ok = findHuf4XStream(streams, streamsSize, litSize, (uint32_t)gl, s)
                 && decodeHufStream(
@@ -3865,7 +4039,7 @@ __device__ bool decodeHufBlockGroup(
                         s.srcSize,
                         f.src_d,
                         srcEnd,
-                        slot.table,
+                        slot.decodeTable(),
                         slot.tableLog,
                         litDst + s.dstOffset,
                         s.dstSize);
@@ -3873,7 +4047,102 @@ __device__ bool decodeHufBlockGroup(
     return W::groupAll(gmask, ok);
 }
 
-/// Decodes Huffman literals, one block per group of four lanes.
+/**
+ * Decodes one medium 4-stream Huffman block (`[kMedHufMinLit, kLongHufMinLit)`)
+ * cooperatively across all 32 lanes of one warp (eight lanes per stream).
+ */
+__device__ __noinline__ void decodeMedHufWarp(
+        const ZstdFrame* frames,
+        const Pipeline& pl,
+        uint32_t* statuses,
+        FailureOutputs failure,
+        uint32_t gb,
+        HufGroupSlot& slot,
+        int lane)
+{
+    using W          = WarpOps<kWarpSize>;
+    uint32_t codeGcd = 1u;
+    if (lane == 0) {
+        readHufBlockTreeGb(
+                frames,
+                pl,
+                statuses,
+                failure,
+                gb,
+                *::new (&slot.treeScratch) HufWeightScratch,
+                slot);
+        if (slot.gb != ~0u) {
+            codeGcd = computeHufCodeGcdFromRanks(slot.rankStats, slot.tableLog);
+            if (slot.tableLog <= kHufFastTableLog) {
+                ::new (&slot.table) HufGroupSlot::FastTable;
+                hufSymbolStartsSmem(
+                        slot.weights,
+                        slot.nbSymbols,
+                        slot.tableLog,
+                        slot.rankStats,
+                        slot.symbolStart);
+            }
+        }
+    }
+    W::sync();
+    codeGcd             = W::shfl(codeGcd, 0);
+    const uint32_t okGb = slot.gb;
+    if (okGb == ~0u) {
+        return;
+    }
+    const BlockDesc& b = pl.blocks_d[okGb];
+    const uint32_t fi  = b.frame;
+    const ZstdFrame f  = frames[fi];
+    if (slot.tableLog > kHufFastTableLog) {
+        if (lane == 0) {
+            buildHufCanonical(
+                    *::new (&slot.canonical) HufCanonical,
+                    slot.weights,
+                    slot.nbSymbols);
+        }
+        W::sync();
+    } else {
+        fillHufTableFast(
+                slot.table,
+                slot.weights,
+                slot.symbolStart,
+                slot.nbSymbols,
+                slot.tableLog,
+                lane,
+                kWarpSize);
+        W::sync();
+    }
+    const uint8_t* const streams = f.src_d + slot.streams;
+    uint8_t* const litDst        = hufLiteralsDst(f, b, pl, fi);
+    const int sIdx               = lane >> 3;
+    const int sl                 = lane & 7;
+    Huf4XStream<uint32_t> s;
+    bool ok = false;
+    if (findHuf4XStream(
+                streams, slot.streamsSize, b.litSize, (uint32_t)sIdx, s)) {
+        ok = decodeHufStreamSync8(
+                streams + s.srcOffset,
+                s.srcSize,
+                slot.decodeTable(),
+                slot.tableLog,
+                codeGcd,
+                litDst + s.dstOffset,
+                s.dstSize,
+                sIdx,
+                sl);
+    }
+    const bool allOk = W::all(ok);
+    if (!allOk && lane == 0) {
+        writeFinalStatus(statuses, fi, ZstdFrameStatus::corruption, f, failure);
+    }
+}
+
+/**
+ * Decodes medium 4-stream Huffman blocks (one block per warp, eight lanes per
+ * stream) and short or single-stream Huffman blocks (`kHufGroups` blocks per
+ * warp, `kHufGroupLanes` lanes per block) in one launch so medium and short
+ * blocks execute concurrently across SMs.
+ */
 template <int kWarp>
 __global__ void __launch_bounds__(kWarp) hufKernel(
         const ZstdFrame* __restrict__ frames,
@@ -3885,33 +4154,93 @@ __global__ void __launch_bounds__(kWarp) hufKernel(
     extern __shared__ __align__(16) uint8_t smem[];
     HufKernelSmem<kWarp>& sm = *reinterpret_cast<HufKernelSmem<kWarp>*>(smem);
     const int lane           = static_cast<int>(threadIdx.x);
-    const int grp            = lane >> 2;
-    const int gl             = lane & 3;
-    const typename W::Mask gmask = W::laneGroup(grp * 4, 4);
-    const uint32_t count         = pl.counters_d[kCountHufBlocks];
-    if (count == 0) {
+
+    const uint32_t medCount   = pl.counters_d[kCountMedHuf];
+    const uint32_t shortCount = pl.counters_d[kCountHufBlocks];
+    if (medCount == 0u && shortCount == 0u) {
         return;
     }
-    for (;;) {
-        uint32_t base = 0;
-        if (lane == 0) {
-            base = atomicAdd(
-                    &pl.counters_d[kCursorHuf], (uint32_t)kHufGroups<kWarp>);
+    const uint32_t grid = gridDim.x;
+    const bool didMed   = blockIdx.x < medCount;
+    if (didMed) {
+        for (uint32_t mw = blockIdx.x;;) {
+            const uint32_t gb = pl.litBlocks_d[pl.totalBlocks - 1u - mw];
+            decodeMedHufWarp(
+                    frames, pl, statuses, failure, gb, sm.slots[0], lane);
+            W::sync();
+            if (medCount <= grid) {
+                break;
+            }
+            uint32_t rank = 0;
+            if (lane == 0) {
+                rank = atomicAdd(&pl.counters_d[kCursorMedHuf], 1u);
+            }
+            rank = W::shfl(rank, 0);
+            if (rank >= medCount - grid) {
+                break;
+            }
+            mw = grid + rank;
         }
-        base = W::shfl(base, 0);
-        if (base >= count) {
-            break;
+    }
+
+    if (shortCount == 0u) {
+        return;
+    }
+    const uint32_t freeWarps = (medCount < grid) ? (grid - medCount) : 0u;
+    const uint64_t wave1Cap = (uint64_t)freeWarps * (uint64_t)kHufGroups<kWarp>;
+    uint32_t base           = 0;
+    bool hasWave1           = false;
+    if (!didMed) {
+        const uint64_t b64 =
+                (uint64_t)(blockIdx.x - medCount) * (uint64_t)kHufGroups<kWarp>;
+        if (b64 < shortCount) {
+            base     = (uint32_t)b64;
+            hasWave1 = true;
+        } else {
+            return;
+        }
+    } else if ((uint64_t)shortCount <= wave1Cap) {
+        return;
+    }
+
+    const uint32_t remBatches = ((uint64_t)shortCount > wave1Cap)
+            ? (uint32_t)((((uint64_t)shortCount - wave1Cap)
+                          + (uint64_t)kHufGroups<kWarp> - 1u)
+                         / (uint64_t)kHufGroups<kWarp>)
+            : 0u;
+    const uint32_t wave1Base  = (remBatches != 0u) ? (uint32_t)wave1Cap : 0u;
+
+    const int grp = lane / kHufGroupLanes;
+    const int gl  = lane % kHufGroupLanes;
+    const typename W::Mask gmask =
+            W::laneGroup(grp * kHufGroupLanes, kHufGroupLanes);
+    for (;;) {
+        if (hasWave1) {
+            hasWave1 = false;
+        } else {
+            if (remBatches == 0u) {
+                break;
+            }
+            uint32_t batch = 0;
+            if (lane == 0) {
+                batch = atomicAdd(&pl.counters_d[kCursorHuf], 1u);
+            }
+            batch = W::shfl(batch, 0);
+            if (batch >= remBatches) {
+                break;
+            }
+            base = wave1Base + batch * (uint32_t)kHufGroups<kWarp>;
         }
         HufGroupSlot& slot = sm.slots[grp];
         if (gl == 0) {
-            if (base + grp < count) {
+            if ((uint32_t)grp < shortCount - base) {
                 readHufBlockTree(
                         frames,
                         pl,
                         statuses,
                         failure,
-                        pl.totalBlocks - 1 - (base + grp),
-                        *reinterpret_cast<HufWeightScratch*>(slot.table),
+                        pl.totalBlocks - 1u - (base + (uint32_t)grp),
+                        *::new (&slot.treeScratch) HufWeightScratch,
                         slot);
             } else {
                 slot.gb = ~0u;
@@ -3972,12 +4301,13 @@ __global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
                     statuses,
                     failure,
                     w,
-                    *reinterpret_cast<HufWeightScratch*>(sm.slot.table),
+                    *::new (&sm.slot.treeScratch) HufWeightScratch,
                     sm.slot);
             if (sm.slot.gb != ~0u) {
                 sm.codeGcd = computeHufCodeGcdFromRanks(
                         sm.slot.rankStats, sm.slot.tableLog);
                 if (sm.slot.tableLog <= kHufFastTableLog) {
+                    ::new (&sm.slot.table) HufGroupSlot::FastTable;
                     hufSymbolStartsSmem(
                             sm.slot.weights,
                             sm.slot.nbSymbols,
@@ -4000,7 +4330,7 @@ __global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
             if (sm.slot.tableLog > kHufFastTableLog) {
                 if (threadIdx.x == 0) {
                     buildHufCanonical(
-                            *reinterpret_cast<HufCanonical*>(sm.slot.table),
+                            *::new (&sm.slot.canonical) HufCanonical,
                             sm.slot.weights,
                             sm.slot.nbSymbols);
                 }
@@ -4031,7 +4361,7 @@ __global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
                 res = decodeHufStreamSync(
                         streams + s.srcOffset,
                         s.srcSize,
-                        sm.slot.table,
+                        sm.slot.decodeTable(),
                         sm.slot.tableLog,
                         sm.codeGcd,
                         litDst + s.dstOffset,
@@ -4062,7 +4392,7 @@ __global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
                             && decodeHufStreamTail(
                                      streams + fs.srcOffset,
                                      fs.srcSize,
-                                     sm.slot.table,
+                                     sm.slot.decodeTable(),
                                      sm.slot.tableLog,
                                      litDst + fs.dstOffset,
                                      fs.dstSize,
@@ -4312,7 +4642,6 @@ __device__ bool executeFrame(
             resetWindow<kWarp>(win, dst, b.outOff + b.outSize, lane);
             continue;
         }
-        uint8_t* const op        = dst + b.outOff;
         const LiteralSource lits = blockLiterals(f, b, pl, fi);
         const SeqLimits lim{ b.litSize, b.outSize - b.litSize, b.outOff };
         SubBatchCursor cur{ 0, 0 };
@@ -4508,7 +4837,7 @@ __device__ __forceinline__ uint32_t loadAcquire(uint32_t& x)
 
 __device__ __forceinline__ void storeRelaxed(uint32_t& x, uint32_t v)
 {
-    uint32_t old;
+    [[maybe_unused]] uint32_t old;
     asm volatile("atom.relaxed.cta.shared.exch.b32 %0, [%1], %2;"
                  : "=r"(old)
                  : "r"(sharedAddress(x)), "r"(v)
@@ -6077,7 +6406,7 @@ constexpr int kJumpBlockWarps = 8;
  * (prepareSubBatch), and writes only after its own check passes.
  */
 template <int kWarp>
-__global__ void __launch_bounds__(kJumpBlockWarps* kWarp) jumpBlocksKernel(
+__global__ void __launch_bounds__(kJumpBlockWarps* kWarp, 5) jumpBlocksKernel(
         const ZstdFrame* __restrict__ frames,
         Pipeline pl,
         JumpState js,
@@ -6810,7 +7139,7 @@ cudaError_t launchPipeline(
                 != cudaSuccess
         || (err = launchKernel(
                     hufKernel<kWarpSize>,
-                    workListGrid(hufPerSM, kHufGroups<kWarpSize>),
+                    workListGrid(hufPerSM, 1),
                     kWarpSize,
                     kHufSmem,
                     stream,
