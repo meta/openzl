@@ -7,6 +7,7 @@
 #include <cuda/atomic>
 
 #include "contrib/gpu/src/codecs/zstd/zstd_device.cuh"
+#include "contrib/gpu/src/codecs/zstd/zstd_huf_sync.cuh"
 #include "contrib/gpu/src/common/cuda_launch.cuh"
 #include "contrib/gpu/src/common/failure_word.cuh"
 #include "contrib/gpu/src/common/warp_ops.cuh"
@@ -1981,14 +1982,17 @@ enum : int {
     kCountFallback    = 2,  // entries of `fallback`
     kCursorLit        = 3,  // next `litBlocks` entry for a literals warp
     kCursorExec       = 4,  // next frame for an execution warp
-    kCountHufBlocks   = 5,  // entries of `hufBlocks`
+    kCountHufBlocks   = 5,  // short/single-stream blocks at end of `hufBlocks`
     kCursorHuf        = 6,  // next `hufBlocks` entry for a Huffman warp
     kCountPlaceBlocks = 7,  // entries of `placeBlocks`
     kCursorPlace      = 8,  // next `placeBlocks` entry for a placement warp
     kCursorJumpBlock  = 9,  // next `seqBlocks` entry for a pointer-jump CTA
     kCursorJumpTile   = 10, // next tile of the pointer-jump resolution
     kCountShortSeq    = 11, // short streams at the end of `seqBlocks`
-    kNumCounters      = 16,
+    kCountLongHuf =
+            12, // long 4-stream Huffman blocks at the front of `hufBlocks`
+    kCursorLongHuf = 13, // next `hufBlocks` entry past `gridDim.x`
+    kNumCounters   = 16,
 };
 
 /// Per-frame results of the scan.
@@ -2031,6 +2035,20 @@ __device__ inline uint32_t seqBlockAt(const Pipeline& pl, uint32_t i)
 __device__ inline uint32_t seqWorkCount(const uint32_t* counters)
 {
     return counters[kCountLongSeq] + counters[kCountShortSeq];
+}
+
+/// Appends each Huffman block at most once: long 4-stream blocks from the front
+/// of `hufBlocks_d`, short and single-stream blocks from the back.
+__device__ __forceinline__ void enqueueHufBlock(
+        const Pipeline& pl,
+        uint32_t gb,
+        bool singleStream,
+        uint32_t litSize)
+{
+    const bool isLong   = !singleStream && litSize >= kLongHufMinLit;
+    const uint32_t rank = atomicAdd(
+            &pl.counters_d[isLong ? kCountLongHuf : kCountHufBlocks], 1u);
+    pl.hufBlocks_d[isLong ? rank : pl.totalBlocks - 1 - rank] = gb;
 }
 
 /// Largest block count of a pipeline launch, because the work lists hold
@@ -2252,9 +2270,8 @@ __device__ void scanFrame(
                 }
                 b.outSize = lit.size;
                 if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-                    pl.hufBlocks_d[atomicAdd(
-                            &pl.counters_d[kCountHufBlocks], 1u)] =
-                            blockBase + n;
+                    enqueueHufBlock(
+                            pl, blockBase + n, lit.singleStream, lit.size);
                 } else if (lit.size != 0) {
                     pl.litBlocks_d[atomicAdd(
                             &pl.counters_d[kCountLitBlocks], 1u)] =
@@ -2319,9 +2336,8 @@ __device__ void scanFrame(
                             blockBase + n;
                 }
                 if (lit.type == kLitCompressed || lit.type == kLitTreeless) {
-                    pl.hufBlocks_d[atomicAdd(
-                            &pl.counters_d[kCountHufBlocks], 1u)] =
-                            blockBase + n;
+                    enqueueHufBlock(
+                            pl, blockBase + n, lit.singleStream, lit.size);
                 }
             }
         }
@@ -2864,20 +2880,21 @@ struct HufKernelSmem {
 };
 
 /**
- * Reads the tree description of Huffman block @p w on one thread and fills
- * @p slot. A block whose frame failed, or whose tree is corrupt, gets no work.
+ * Reads the tree description of the block at `pl.hufBlocks_d[listSlot]` on one
+ * thread and fills @p slot. A block whose frame failed, or whose tree is
+ * corrupt, gets no work.
  */
 __device__ void readHufBlockTree(
         const ZstdFrame* frames,
         const Pipeline& pl,
         uint32_t* statuses,
         FailureOutputs failure,
-        uint32_t w,
+        uint32_t listSlot,
         HufWeightScratch& scratch,
         HufGroupSlot& slot)
 {
     slot.gb           = ~0u;
-    const uint32_t gb = pl.hufBlocks_d[w];
+    const uint32_t gb = pl.hufBlocks_d[listSlot];
     const uint32_t fi = pl.blocks_d[gb].frame;
     if (!frameOkForBlock(statuses[fi])) {
         return;
@@ -2995,6 +3012,9 @@ __global__ void __launch_bounds__(kWarp) hufKernel(
     const int gl             = lane & 3;
     const typename W::Mask gmask = W::laneGroup(grp * 4, 4);
     const uint32_t count         = pl.counters_d[kCountHufBlocks];
+    if (count == 0) {
+        return;
+    }
     for (;;) {
         uint32_t base = 0;
         if (lane == 0) {
@@ -3013,7 +3033,7 @@ __global__ void __launch_bounds__(kWarp) hufKernel(
                         pl,
                         statuses,
                         failure,
-                        base + grp,
+                        pl.totalBlocks - 1 - (base + grp),
                         *reinterpret_cast<HufWeightScratch*>(slot.table),
                         slot);
             } else {
@@ -3036,6 +3056,165 @@ __global__ void __launch_bounds__(kWarp) hufKernel(
             }
         }
         W::sync();
+    }
+}
+
+/// Shared memory of one 4-warp CTA of `hufSyncKernel`.
+struct HufSyncSmem {
+    HufGroupSlot slot;
+    uint32_t workIdx;
+    uint32_t codeGcd;
+    HufSyncTail tails[4];
+};
+
+/// Decodes long 4-stream Huffman blocks (`litSize >= kLongHufMinLit`),
+/// one 4-warp CTA per block (one warp per stream). Deferred tails from early
+/// probe bailout or prefix reuse coalesce onto warp 0 (lanes 0-3).
+__global__ void __launch_bounds__(kHufSyncThreads) hufSyncKernel(
+        const ZstdFrame* __restrict__ frames,
+        Pipeline pl,
+        uint32_t* __restrict__ statuses,
+        FailureOutputs failure)
+{
+    const uint32_t count = pl.counters_d[kCountLongHuf];
+    uint32_t w           = blockIdx.x;
+    if (w >= count) {
+        return;
+    }
+    extern __shared__ __align__(16) uint8_t smem[];
+    HufSyncSmem& sm     = *reinterpret_cast<HufSyncSmem*>(smem);
+    const int warp      = static_cast<int>(threadIdx.x) / kWarpSize;
+    const int lane      = static_cast<int>(threadIdx.x) % kWarpSize;
+    const uint32_t grid = gridDim.x;
+
+    for (;;) {
+        if (threadIdx.x == 0) {
+            readHufBlockTree(
+                    frames,
+                    pl,
+                    statuses,
+                    failure,
+                    w,
+                    *reinterpret_cast<HufWeightScratch*>(sm.slot.table),
+                    sm.slot);
+            if (sm.slot.gb != ~0u) {
+                sm.codeGcd = computeHufCodeGcd(
+                        sm.slot.weights, sm.slot.nbSymbols, sm.slot.tableLog);
+                for (int i = 0; i < 4; ++i) {
+                    sm.tails[i] = HufSyncTail{ 0, 0 };
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t gb = sm.slot.gb;
+        if (gb != ~0u) {
+            const BlockDesc& b = pl.blocks_d[gb];
+            const uint32_t fi  = b.frame;
+            const ZstdFrame f  = frames[fi];
+
+            if (sm.slot.tableLog > kHufFastTableLog) {
+                if (threadIdx.x == 0) {
+                    buildHufCanonical(
+                            *reinterpret_cast<HufCanonical*>(sm.slot.table),
+                            sm.slot.weights,
+                            sm.slot.nbSymbols);
+                }
+                __syncthreads();
+            } else {
+                if (threadIdx.x == 0) {
+                    fse::hufSymbolStarts(
+                            sm.slot.weights,
+                            sm.slot.nbSymbols,
+                            sm.slot.tableLog,
+                            sm.slot.symbolStart);
+                }
+                __syncthreads();
+                fse::fillHufTable(
+                        sm.slot.table,
+                        sm.slot.weights,
+                        sm.slot.symbolStart,
+                        sm.slot.nbSymbols,
+                        sm.slot.tableLog,
+                        static_cast<int>(threadIdx.x),
+                        kHufSyncThreads);
+                __syncthreads();
+            }
+
+            const uint8_t* const streams = f.src_d + sm.slot.streams;
+            uint8_t* const litDst        = hufLiteralsDst(f, b);
+            Huf4XStream<uint32_t> s;
+            HufSyncTail tail{ 0, 0 };
+            detail::HufSyncResult res = detail::HufSyncResult::corrupt;
+            if (findHuf4XStream(
+                        streams,
+                        sm.slot.streamsSize,
+                        b.litSize,
+                        (uint32_t)warp,
+                        s)) {
+                res = decodeHufStreamSync(
+                        streams + s.srcOffset,
+                        s.srcSize,
+                        sm.slot.table,
+                        sm.slot.tableLog,
+                        sm.codeGcd,
+                        litDst + s.dstOffset,
+                        s.dstSize,
+                        lane,
+                        tail);
+            }
+            if (lane == 0 && res == detail::HufSyncResult::deferredTail) {
+                sm.tails[warp] = tail;
+            }
+            const bool anyCorrupt =
+                    (__syncthreads_or(res == detail::HufSyncResult::corrupt)
+                     != 0);
+            bool allOk = !anyCorrupt;
+            if (!anyCorrupt
+                && (sm.tails[0].startBit | sm.tails[1].startBit
+                    | sm.tails[2].startBit | sm.tails[3].startBit)
+                        != 0) {
+                bool tailOk = true;
+                if (warp == 0 && lane < 4 && sm.tails[lane].startBit > 0) {
+                    Huf4XStream<uint32_t> fs;
+                    tailOk = findHuf4XStream(
+                                     streams,
+                                     sm.slot.streamsSize,
+                                     b.litSize,
+                                     (uint32_t)lane,
+                                     fs)
+                            && decodeHufStreamTail(
+                                     streams + fs.srcOffset,
+                                     fs.srcSize,
+                                     sm.slot.table,
+                                     sm.slot.tableLog,
+                                     litDst + fs.dstOffset,
+                                     fs.dstSize,
+                                     sm.tails[lane]);
+                }
+                allOk = (__syncthreads_and(tailOk) != 0);
+            }
+            if (!allOk && threadIdx.x == 0) {
+                writeFinalStatus(
+                        statuses, fi, ZstdFrameStatus::corruption, f, failure);
+            }
+        }
+        if (count <= grid) {
+            return;
+        }
+        // Claim remaining items past the initial `blockIdx.x` ownership.
+        // At most `count` claims occur across the grid (`count - grid`
+        // successes and `grid` exits), so `kCursorLongHuf` never wraps
+        // even at `UINT32_MAX`.
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            sm.workIdx = atomicAdd(&pl.counters_d[kCursorLongHuf], 1u);
+        }
+        __syncthreads();
+        const uint32_t rank = sm.workIdx;
+        if (rank >= count - grid) {
+            return;
+        }
+        w = grid + rank;
     }
 }
 
@@ -5530,11 +5709,13 @@ cudaError_t launchPipeline(
         return err;
     }
 
-    constexpr size_t kHufSmem = sizeof(HufKernelSmem<kWarpSize>);
-    int litPerSM              = 0;
-    int hufPerSM              = 0;
-    int execPerSM             = 0;
-    int placePerSM            = 0;
+    constexpr size_t kHufSmem     = sizeof(HufKernelSmem<kWarpSize>);
+    constexpr size_t kHufSyncSmem = sizeof(HufSyncSmem);
+    int litPerSM                  = 0;
+    int hufPerSM                  = 0;
+    int hufSyncPerSM              = 0;
+    int execPerSM                 = 0;
+    int placePerSM                = 0;
     if ((err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                  &litPerSM, literalsKernel<kWarpSize>, kWarpSize, 0))
                 != cudaSuccess
@@ -5553,6 +5734,12 @@ cudaError_t launchPipeline(
                 != cudaSuccess
         || (err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &hufPerSM, hufKernel<kWarpSize>, kWarpSize, kHufSmem))
+                != cudaSuccess
+        || (err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &hufSyncPerSM,
+                    hufSyncKernel,
+                    kHufSyncThreads,
+                    kHufSyncSmem))
                 != cudaSuccess
         || (err = cudaFuncSetAttribute(
                     executeFramesKernel<kWarpSize>,
@@ -5576,6 +5763,17 @@ cudaError_t launchPipeline(
                  frames_d,
                  pl,
                  statuses_d))
+                != cudaSuccess
+        || (err = launchKernel(
+                    hufSyncKernel,
+                    workListGrid(hufSyncPerSM, 1),
+                    kHufSyncThreads,
+                    kHufSyncSmem,
+                    stream,
+                    frames_d,
+                    pl,
+                    statuses_d,
+                    failure))
                 != cudaSuccess
         || (err = launchKernel(
                     hufKernel<kWarpSize>,
