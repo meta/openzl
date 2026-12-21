@@ -749,10 +749,9 @@ size_t scratchBytesOf(
 TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
 {
     // Protects the size of the pointer-jump state: 4 bytes per position (the
-    // content size of each frame, rounded up to 4), plus the repeat offsets
-    // of the blocks and one base per frame. The test fails if the state is
-    // sized above that bound, is sized from the sequence budget, or charges
-    // serial decodes.
+    // content size of each frame, rounded up to 4), plus one base per frame.
+    // The test fails if the state is sized above that bound, is sized from the
+    // sequence budget, or charges serial decodes.
     std::vector<HostFrame> frames;
     for (uint64_t seed = 0; seed < 64; ++seed) {
         frames.push_back(libzstdFrame(
@@ -761,11 +760,9 @@ TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
     frames.push_back(libzstdFrame(
             makeData(DataKind::text, (1 << 20) + 1, 31), LibzstdParams{}));
     size_t positions = 0;
-    size_t blocks    = 0;
     for (const HostFrame& f : frames) {
         const size_t size = f.content.size();
         positions += (size + 3) / 4 * 4;
-        blocks += zstdFrameScratchBudget(size).blocks;
     }
 
     const size_t serial = scratchBytesOf(frames);
@@ -775,8 +772,8 @@ TEST(ZstdDecodeScratchTest, PointerJumpStateFollowsTheJumpBudget)
         return (bytes + kZstdScratchAlignment - 1) / kZstdScratchAlignment
                 * kZstdScratchAlignment;
     };
-    const size_t exact = alignUp(4 * positions) + alignUp(12 * blocks)
-            + alignUp(4 * (frames.size() + 1));
+    const size_t exact =
+            alignUp(4 * positions) + alignUp(4 * (frames.size() + 1));
     EXPECT_EQ(jump - serial, exact);
 }
 
@@ -1030,6 +1027,137 @@ struct BitWriter {
     }
 };
 
+// The raw block supplies a three-byte seed. Each sequence copies its match
+// at distance three and consumes no literals.
+HostFrame denseSequenceFrame(uint32_t count, uint8_t seed, uint8_t mlCode)
+{
+    const uint32_t size = 3 + count * (3 + mlCode);
+    HostFrame f;
+    f.frame = {
+        0x60, (uint8_t)(size - 256), (uint8_t)((size - 256) >> 8), 24, 0, 0,
+        seed, (uint8_t)(seed + 1),   (uint8_t)(seed + 2)
+    };
+    BitWriter bits;
+    for (uint32_t i = 0; i < count; ++i) {
+        bits.add(2, 2);
+    }
+    const auto stream    = bits.finish();
+    const uint32_t block = ((7 + (uint32_t)stream.size()) << 3) | 5;
+    f.frame.insert(
+            f.frame.end(),
+            { (uint8_t)block,
+              (uint8_t)(block >> 8),
+              (uint8_t)(block >> 16),
+              0,
+              (uint8_t)(0x80 + (count >> 8)),
+              (uint8_t)count,
+              0x54,
+              0,
+              2,
+              mlCode });
+    f.frame.insert(f.frame.end(), stream.begin(), stream.end());
+    for (uint32_t i = 0; i < size; ++i) {
+        f.content.push_back((uint8_t)(seed + i % 3));
+    }
+    return f;
+}
+
+// A dense frame exceeds its own sequence budget. Normal siblings supply
+// enough slots for some dense frames but not all of them. The test fails if
+// pool allocation or fallback drops a frame or overwrites a sibling's bytes.
+TEST(ZstdDecodeScratchTest, DenseFramesShareSequenceSlotsAndFallBack)
+{
+    constexpr uint32_t kSequences = 4096;
+    std::vector<HostFrame> frames;
+    for (uint8_t mlCode = 0; mlCode < 3; ++mlCode) {
+        auto f = denseSequenceFrame(
+                kSequences, (uint8_t)(11 * (mlCode + 1)), mlCode);
+        std::vector<uint8_t> cpu;
+        ASSERT_TRUE(
+                test::decompressLibzstd(
+                        f.frame.data(),
+                        f.frame.size(),
+                        f.magicless,
+                        f.content.size(),
+                        cpu));
+        ASSERT_TRUE(cpu == f.content);
+        ASSERT_GT(kSequences, zstdFrameScratchBudget(f.content.size()).seqs);
+        frames.push_back(std::move(f));
+    }
+    const auto normal = libzstdFrame(
+            makeData(DataKind::random, 16 * 1024, 47), LibzstdParams{});
+    test::FrameFeatures features;
+    ASSERT_TRUE(
+            test::inspectFrame(
+                    normal.frame.data(),
+                    normal.frame.size(),
+                    normal.magicless,
+                    features));
+    ASSERT_EQ(features.compressedBlocks, 0u);
+    uint64_t pool = zstdFrameScratchBudget(normal.content.size()).seqs;
+    for (const auto& frame : frames) {
+        pool += zstdFrameScratchBudget(frame.content.size()).seqs;
+    }
+    ASSERT_GE(pool, 2 * kSequences);
+    ASSERT_LT(pool, 3 * kSequences);
+    expectDecodesExactly({ frames.front() }, /*checkMissedWrites=*/true);
+    frames.insert(frames.begin() + 1, normal);
+    expectDecodesExactly(frames, /*checkMissedWrites=*/true);
+}
+
+HostFrame fourStreamHuffmanFrame(uint32_t size, bool periodic);
+
+// A frame with an impossible sequence count must report corruption.
+// Valid siblings must retain their own output even if the bad frame is first.
+TEST(ZstdDecodeScratchTest, ImpossibleSequenceCountDoesNotAffectSiblings)
+{
+    HostFrame malformed;
+    malformed.content.resize(16);
+    // Single-segment frame, one compressed block, no literals, 65,536
+    // sequences with RLE tables. The declared output cannot hold the matches.
+    malformed.frame = {
+        0x20, 16, 0x4d, 0, 0, 0, 0xff, 0, 0x81, 0x54, 0, 2, 0, 1
+    };
+    // A 128 KiB window allows this block, but the 16 KiB frame cannot hold
+    // its literals. Keep a leading raw block to exercise the warp scan.
+    constexpr uint32_t kLiterals = 130973;
+    const auto literals          = fourStreamHuffmanFrame(kLiterals, false);
+    HostFrame oversized;
+    oversized.content.resize(16 * 1024);
+    oversized.frame = { 0x40, 0x38, 0, 0x3f, 24, 0, 0, 'a', 'b', 'c' };
+    BitWriter bits;
+    for (int i = 0; i < 33; ++i) {
+        bits.add(2, 2);
+    }
+    const auto stream = bits.finish();
+    const uint32_t block =
+            ((uint32_t)(literals.frame.size() - 9 + 5 + stream.size()) << 3)
+            | 5;
+    oversized.frame.insert(
+            oversized.frame.end(),
+            { (uint8_t)block, (uint8_t)(block >> 8), (uint8_t)(block >> 16) });
+    oversized.frame.insert(
+            oversized.frame.end(),
+            literals.frame.begin() + 8,
+            literals.frame.end() - 1);
+    oversized.frame.insert(oversized.frame.end(), { 33, 0x54, 0, 2, 0 });
+    oversized.frame.insert(oversized.frame.end(), stream.begin(), stream.end());
+    const std::vector<HostFrame> frames{
+        malformed,
+        oversized,
+        denseSequenceFrame(4096, 11, 0),
+        denseSequenceFrame(4096, 22, 1),
+    };
+    const auto r = decodeOnGpu(frames, contentSizes(frames), true, true);
+    ASSERT_FALSE(ZL_isError(r.report));
+    ASSERT_EQ(r.statuses.at(0), ZstdFrameStatus::corruption);
+    ASSERT_EQ(r.statuses.at(1), ZstdFrameStatus::corruption);
+    for (size_t i = 2; i < frames.size(); ++i) {
+        EXPECT_EQ(r.statuses.at(i), ZstdFrameStatus::ok) << i;
+        EXPECT_TRUE(r.outputs.at(i) == frames[i].content) << i;
+    }
+}
+
 // Every sequence copies eight new literals and then three bytes from a
 // repeat offset. Values 2 and 3 rotate different entries into the first slot.
 // The RLE tables have zero-bit state updates. Each sequence reads one offset
@@ -1259,11 +1387,27 @@ TEST(ZstdDecodeMatchTest, LiteralLengthsPastTwoToThe32AreCorrupt)
     // the block, passes the checks of a later sub-batch, and writes far
     // outside the frame. The test fails if a path decodes the frame, or if a
     // write outside the frame faults.
-    const GpuResult r =
-            decodeOnGpu({ wrappingLiteralsFrame() }, { 128 * 1024 }, false);
+    // The raw sibling contributes sequence slots without using them.
+    constexpr uint32_t kSize = 128 * 1024;
+    HostFrame raw;
+    raw.content          = makeData(DataKind::random, kSize, 93);
+    const uint32_t block = (kSize << 3) | 1;
+    raw.frame            = { 0xA0,
+                             0,
+                             0,
+                             2,
+                             0,
+                             (uint8_t)block,
+                             (uint8_t)(block >> 8),
+                             (uint8_t)(block >> 16) };
+    raw.frame.insert(raw.frame.end(), raw.content.begin(), raw.content.end());
+    const GpuResult r = decodeOnGpu(
+            { wrappingLiteralsFrame(), raw }, { kSize, kSize }, false, true);
 
     ASSERT_FALSE(ZL_isError(r.report));
     EXPECT_EQ(r.statuses.at(0), ZstdFrameStatus::corruption);
+    EXPECT_EQ(r.statuses.at(1), ZstdFrameStatus::ok);
+    EXPECT_TRUE(r.outputs.at(1) == raw.content);
 }
 
 TEST(ZstdDecodeErrorTest, TrailingFramesDecodeWhereLibzstdDecodesThem)
