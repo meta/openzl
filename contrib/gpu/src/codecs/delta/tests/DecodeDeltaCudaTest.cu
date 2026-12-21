@@ -795,6 +795,25 @@ TEST(DecodeDeltaCudaTest, DecodesMixedRoutesWidthsAndSeedPlacements)
     expectDeltaShapes(kShapes);
 }
 
+TEST(DecodeDeltaCudaTest, ReplaysSharedTileStateAcrossValueWidths)
+{
+    // Each run spans more than one look-back window. The tiled batch can
+    // contain both packed and separate prefix state on wide-packet devices.
+    test::DeltaTestRun bytes{ .version = 12, .width = 1 };
+    test::DeltaTestRun wide{ .version = 13, .width = 8 };
+    test::DeltaTestRun words{ .version = 13, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(bytes, 37 * kDeltaTileBytes + 1));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(wide, 35 * kDeltaTileBytes / 8 + 2));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(words, 65 * kDeltaTileBytes / 2));
+    const std::array runs{ DeviceRun(bytes, 1, 1),
+                           DeviceRun(wide, 0, 0),
+                           DeviceRun(words, 3, 0) };
+    expectCapturedRoundTrip(runs, { 0, 0, 1 });
+}
+
 TEST(DecodeDeltaCudaTest, RoutesAroundTheWarpCutoffAndTileEdges)
 {
     std::vector<DeltaShape> shapes;

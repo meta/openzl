@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include <cuda/atomic>
+
 #include "contrib/gpu/src/common/cuda_launch.cuh"
 #include "contrib/gpu/src/common/look_back.cuh"
 
@@ -723,6 +725,77 @@ struct TileShared {
     uint32_t index;
 };
 
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+template <typename Value>
+__device__ __forceinline__ uint32_t chainNarrowTile(
+        uint32_t* flags_d,
+        uint32_t first,
+        uint32_t tile,
+        unsigned lane,
+        uint32_t total)
+{
+    static_assert(sizeof(Value) <= sizeof(uint16_t));
+    using TileWord = cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+    constexpr unsigned kFlagShift = 16;
+    constexpr uint32_t kInclusive = kFlagInclusive << kFlagShift;
+    const auto publish            = [&](uint32_t flag, uint32_t sum) {
+        // Prefixes are modulo Value. Publish the tag and its value in one
+        // atomic word, so a reader never needs to order a separate load.
+        TileWord(flags_d[tile])
+                .store(flag | static_cast<Value>(sum),
+                       cuda::memory_order_relaxed);
+    };
+
+    if (tile == first) {
+        if (lane == 0) {
+            publish(kInclusive, total);
+        }
+        return 0;
+    }
+
+    uint32_t previous = 0;
+    if (lane == 0) {
+        previous = TileWord(flags_d[tile - 1]).load(cuda::memory_order_relaxed);
+        if (previous >> kFlagShift != kFlagInclusive) {
+            publish(kFlagAggregate << kFlagShift, total);
+        }
+    }
+    previous = __shfl_sync(kWarpMask, previous, 0);
+    if (previous >> kFlagShift == kFlagInclusive) {
+        const uint32_t prefix = static_cast<Value>(previous);
+        if (lane == 0) {
+            publish(kInclusive, prefix + total);
+        }
+        return prefix;
+    }
+
+    uint32_t prefix = 0;
+    for (uint32_t remaining = tile - first;; remaining -= kWarp) {
+        uint32_t packed = kInclusive;
+        if (lane < remaining) {
+            TileWord entry(flags_d[first + remaining - 1 - lane]);
+            do {
+                packed = entry.load(cuda::memory_order_relaxed);
+            } while (packed == 0);
+        }
+        const unsigned inclusive = __ballot_sync(
+                kWarpMask, packed >> kFlagShift == kFlagInclusive);
+        const uint32_t add = inclusive == 0
+                        || lane <= static_cast<unsigned>(__ffs(inclusive) - 1)
+                ? static_cast<Value>(packed)
+                : 0;
+        prefix += __reduce_add_sync(kWarpMask, add);
+        if (inclusive != 0) {
+            break;
+        }
+    }
+    if (lane == 0) {
+        publish(kInclusive, prefix + total);
+    }
+    return prefix;
+}
+#endif
+
 template <typename Value, typename Packet>
 __device__ __forceinline__ void decodeTile(
         const DeltaRange& run,
@@ -758,31 +831,48 @@ __device__ __forceinline__ void decodeTile(
             }
             const Sum tileTotal =
                     __shfl_sync(kWarpMask, throughWarp, kTileWarps - 1);
-            uint32_t previousFlag = 0;
-            if (indexInRun != 0 && lane == 0) {
-                previousFlag = *reinterpret_cast<const volatile uint32_t*>(
-                        state.flags_d + shared.index - 1);
-            }
             uint64_t beforeTile = 0;
-            if (__shfl_sync(kWarpMask, previousFlag, 0) == kFlagInclusive) {
-                // A finished predecessor already has the entire prefix.
-                if (lane == 0) {
-                    __threadfence();
-                    beforeTile = DeltaLookBackOps::load(
-                            state.inclusives_d + shared.index - 1);
-                    state.inclusives_d[shared.index] = beforeTile + tileTotal;
-                    publishFlag(state.flags_d + shared.index, kFlagInclusive);
-                }
-            } else {
-                beforeTile = chainTile<DeltaLookBackOps>(
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+            if constexpr (
+                    std::is_same_v<Packet, ulonglong4_32a>
+                    && sizeof(Value) <= sizeof(uint16_t)) {
+                beforeTile = chainNarrowTile<Value>(
                         state.flags_d,
-                        state.aggregates_d,
-                        state.inclusives_d,
                         shared.index - indexInRun,
                         shared.index,
                         lane,
                         tileTotal);
+            } else {
+#endif
+                uint32_t previousFlag = 0;
+                if (indexInRun != 0 && lane == 0) {
+                    previousFlag = *reinterpret_cast<const volatile uint32_t*>(
+                            state.flags_d + shared.index - 1);
+                }
+                if (__shfl_sync(kWarpMask, previousFlag, 0) == kFlagInclusive) {
+                    // A finished predecessor already has the entire prefix.
+                    if (lane == 0) {
+                        __threadfence();
+                        beforeTile = DeltaLookBackOps::load(
+                                state.inclusives_d + shared.index - 1);
+                        state.inclusives_d[shared.index] =
+                                beforeTile + tileTotal;
+                        publishFlag(
+                                state.flags_d + shared.index, kFlagInclusive);
+                    }
+                } else {
+                    beforeTile = chainTile<DeltaLookBackOps>(
+                            state.flags_d,
+                            state.aggregates_d,
+                            state.inclusives_d,
+                            shared.index - indexInRun,
+                            shared.index,
+                            lane,
+                            tileTotal);
+                }
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
             }
+#endif
             if (lane == 0) {
                 const auto seed = run.firstInHeader
                         ? static_cast<Value>(run.firstValue)
