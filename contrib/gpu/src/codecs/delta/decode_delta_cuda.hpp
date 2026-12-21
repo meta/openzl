@@ -6,19 +6,13 @@
 
 #pragma once
 
-#include <optional>
-
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda_mode.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 
 namespace openzl::gpu {
 
 /// CUDA decode kernels registered for standard delta_int.
-poly::span<const DecodeKernel> deltaCudaKernels(bool widePackets = false);
-
-/// Probe at stream binding, not in a decode launch.
-std::optional<bool> queryDeltaWidePackets(int ordinal);
-
-/// For benchmarks and tests that bypass the device's stream binding.
-bool deltaWidePacketsOnCurrentDevice();
+poly::span<const DecodeKernel> deltaCudaKernels(
+        DeltaCudaMode mode = DeltaCudaMode::portable);
 
 } // namespace openzl::gpu

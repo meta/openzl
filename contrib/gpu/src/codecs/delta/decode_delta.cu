@@ -555,7 +555,7 @@ __device__ __noinline__ void decodeRun(const DeltaRange& run, unsigned lane)
 // Each warp takes its own descriptor; sizes, alignments, widths and seed
 // placements can all differ within the same launch. With four warps per
 // block, any uint32_t descriptor count fits in a 1D grid.
-template <bool WidePackets, bool SmallOnly = false>
+template <DeltaCudaMode Mode, bool SmallOnly = false>
 __global__ __launch_bounds__(kThreads) void decodeDeltaKernel(
         const DeltaRange* runs_d,
         uint32_t count,
@@ -568,13 +568,15 @@ __global__ __launch_bounds__(kThreads) void decodeDeltaKernel(
     const DeltaRange& run = runs_d[i];
     const unsigned lane   = threadIdx.x % kWarp;
     if constexpr (SmallOnly) {
-        if ((run.nbElts - 1) * run.eltWidth > kDeltaSmallRunBytes) {
+        if ((run.nbElts - 1) * run.eltWidth
+            > deltaSmallRunBytes(run.eltWidth, Mode)) {
             if (lane == 0 && tail.runs_d != nullptr) {
                 tail.runs_d[atomicAdd(tail.count_d, 1u)] = run;
             }
             return;
         }
     }
+    constexpr bool WidePackets = Mode == DeltaCudaMode::widePackets;
     switch (run.eltWidth) {
         case 1:
             decodeRun<uint8_t, WidePackets>(run, lane);
@@ -906,7 +908,7 @@ void launchTiledDescriptors(
 void launchDeltaRuns(
         const DeltaRange* runs_d,
         uint32_t count,
-        bool widePackets,
+        DeltaCudaMode mode,
         cudaStream_t stream,
         bool smallOnly,
         DeltaWarpTail tail)
@@ -915,11 +917,14 @@ void launchDeltaRuns(
         return;
     }
     const unsigned blocks = 1 + (count - 1) / kWarps;
-    const auto kernel     = smallOnly
-                ? (widePackets ? decodeDeltaKernel<true, true>
-                               : decodeDeltaKernel<false, true>)
-                : (widePackets ? decodeDeltaKernel<true>
-                               : decodeDeltaKernel<false>);
+    auto kernel = smallOnly ? decodeDeltaKernel<DeltaCudaMode::portable, true>
+                            : decodeDeltaKernel<DeltaCudaMode::portable>;
+    if (mode == DeltaCudaMode::widePackets) {
+        kernel = smallOnly ? decodeDeltaKernel<DeltaCudaMode::widePackets, true>
+                           : decodeDeltaKernel<DeltaCudaMode::widePackets>;
+    } else if (mode == DeltaCudaMode::sm80 && smallOnly) {
+        kernel = decodeDeltaKernel<DeltaCudaMode::sm80, true>;
+    }
     ZL_CUDA_CHECK(launchKernel(
             kernel, blocks, kThreads, 0, stream, runs_d, count, tail));
 }

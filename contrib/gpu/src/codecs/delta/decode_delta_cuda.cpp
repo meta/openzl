@@ -81,7 +81,7 @@ bool extentScratchSizeOverflows(size_t extents, size_t& bytes)
                     || ZL_overflowAddST(bytes, tailBytes, &bytes)));
 }
 
-template <bool Tiled>
+template <bool Tiled, DeltaCudaMode Mode>
 ZL_Report measureRuns(
         poly::span<const CodecRunInfo> runs,
         ShardMeasure& measure)
@@ -99,7 +99,7 @@ ZL_Report measureRuns(
         size_t n = out.numElts != 0;
         if constexpr (Tiled) {
             n = deltaExtentCount(deltaTileCount(out.numElts, out.eltWidth));
-        } else if (exceedsBytes(out, kDeltaSmallRunBytes)) {
+        } else if (exceedsBytes(out, deltaSmallRunBytes(out.eltWidth, Mode))) {
             measure.values[kMaxTiles] = std::max<uint64_t>(
                     measure.values[kMaxTiles],
                     deltaTileCount(out.numElts, out.eltWidth));
@@ -120,7 +120,7 @@ ZL_Report measureRuns(
     return ZL_returnSuccess();
 }
 
-template <bool Tiled>
+template <bool Tiled, DeltaCudaMode Mode>
 ZL_Report chooseLaunch(
         poly::span<const ShardMeasure> shards,
         BatchChoices& choices)
@@ -159,8 +159,9 @@ ZL_Report chooseLaunch(
         const auto shift           = deltaTileShift(maxTiles);
         choices.values[kTileShift] = shift;
         choices.values[kLaunchTiles] =
-                tileSparseDeltaRuns(count, mediumRuns, shift);
-        if (!choices.values[kLaunchTiles] && tileDeltaTail(count, mediumRuns)) {
+                tileSparseDeltaRuns(count, mediumRuns, shift, Mode);
+        if (!choices.values[kLaunchTiles]
+            && tileDeltaTail(count, mediumRuns, Mode)) {
             choices.values[kTailRuns] = mediumRuns;
         }
     }
@@ -217,7 +218,7 @@ ZL_Report describeRuns(
     return ZL_returnSuccess();
 }
 
-template <bool Tiled, bool WidePackets>
+template <bool Tiled, DeltaCudaMode Mode>
 ZL_Report launchRuns(
         const BatchChoices& choices,
         poly::span<const std::byte> descriptors_h,
@@ -245,7 +246,7 @@ ZL_Report launchRuns(
             kName);
     const size_t tailRuns = Tiled ? 0 : choices.values[kTailRuns];
     ZL_ERR_IF(
-            tailRuns >= count || tailRuns >= kDeltaDenseMediumRuns,
+            tailRuns >= count || tailRuns >= deltaDenseMediumRuns(Mode),
             parameter_invalid,
             "%s: invalid tail count",
             kName);
@@ -280,7 +281,8 @@ ZL_Report launchRuns(
     }
 
     try {
-        const auto cudaStream = static_cast<cudaStream_t>(stream);
+        const auto cudaStream      = static_cast<cudaStream_t>(stream);
+        constexpr bool WidePackets = Mode == DeltaCudaMode::widePackets;
         if (!inlineExtents || tailRuns != 0) {
             ZL_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_d,
@@ -320,7 +322,7 @@ ZL_Report launchRuns(
                                 stride);
                         if (tailRuns != 0
                             && (run.nbElts - 1) * run.eltWidth
-                                    <= kDeltaSmallRunBytes) {
+                                    <= deltaSmallRunBytes(run.eltWidth, Mode)) {
                             continue;
                         }
                         ZL_ERR_IF_GE(
@@ -335,7 +337,7 @@ ZL_Report launchRuns(
                         launchDeltaRuns(
                                 static_cast<const DeltaRange*>(scratch_d),
                                 static_cast<uint32_t>(count),
-                                WidePackets,
+                                Mode,
                                 cudaStream,
                                 /* smallOnly */ true);
                     }
@@ -366,7 +368,7 @@ ZL_Report launchRuns(
                     launchDeltaRuns(
                             tileRuns_d,
                             static_cast<uint32_t>(count),
-                            WidePackets,
+                            Mode,
                             cudaStream,
                             /* smallOnly */ true,
                             { compacted_d, state.next_d + 1 });
@@ -384,7 +386,7 @@ ZL_Report launchRuns(
             launchDeltaRuns(
                     static_cast<const DeltaRange*>(scratch_d),
                     static_cast<uint32_t>(count),
-                    WidePackets,
+                    Mode,
                     cudaStream);
         }
     } catch (const std::exception& e) {
@@ -393,39 +395,32 @@ ZL_Report launchRuns(
     return ZL_returnSuccess();
 }
 
-template <bool Tiled, bool WidePackets>
+template <bool Tiled, DeltaCudaMode Mode>
 constexpr DecodeKernel kernel(const char* name)
 {
     return { .name     = name,
              .accepts  = accepts<Tiled>,
-             .measure  = measureRuns<Tiled>,
-             .choose   = chooseLaunch<Tiled>,
+             .measure  = measureRuns<Tiled, Mode>,
+             .choose   = chooseLaunch<Tiled, Mode>,
              .describe = describeRuns<Tiled>,
-             .launch   = launchRuns<Tiled, WidePackets> };
+             .launch   = launchRuns<Tiled, Mode> };
 }
 
-template <bool WidePackets>
+template <DeltaCudaMode Mode>
 poly::span<const DecodeKernel> kernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        kernel<false, WidePackets>("delta_int.warp.cuda"),
-        kernel<true, WidePackets>("delta_int.tiles.cuda"),
+        kernel<false, Mode>("delta_int.warp.cuda"),
+        kernel<true, Mode>("delta_int.tiles.cuda"),
     };
     return kKernels;
 }
 
 } // namespace
 
-std::optional<bool> queryDeltaWidePackets(int ordinal)
+std::optional<DeltaCudaMode> queryDeltaCudaMode(int ordinal)
 {
-#if CUDART_VERSION >= 13000
-    int runtime, major, minor;
-    if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) {
-        return std::nullopt;
-    }
-    if (runtime < 13000) {
-        return false;
-    }
+    int major, minor;
     if (cudaDeviceGetAttribute(
                 &major, cudaDevAttrComputeCapabilityMajor, ordinal)
                 != cudaSuccess
@@ -434,27 +429,43 @@ std::optional<bool> queryDeltaWidePackets(int ordinal)
                 != cudaSuccess) {
         return std::nullopt;
     }
-    return major == 10 && minor == 0;
-#else
-    (void)ordinal;
-    return false;
-#endif
-}
-
-bool deltaWidePacketsOnCurrentDevice()
-{
+    if (major == 8 && minor == 0) {
+        return DeltaCudaMode::sm80;
+    }
 #if CUDART_VERSION >= 13000
-    int ordinal;
-    return cudaGetDevice(&ordinal) == cudaSuccess
-            && queryDeltaWidePackets(ordinal).value_or(false);
-#else
-    return false;
+    if (major == 10 && minor == 0) {
+        int runtime;
+        if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) {
+            return std::nullopt;
+        }
+        if (runtime >= 13000) {
+            return DeltaCudaMode::widePackets;
+        }
+    }
 #endif
+    return DeltaCudaMode::portable;
 }
 
-poly::span<const DecodeKernel> deltaCudaKernels(bool widePackets)
+DeltaCudaMode deltaCudaModeOnCurrentDevice()
 {
-    return widePackets ? kernels<true>() : kernels<false>();
+    int ordinal;
+    if (cudaGetDevice(&ordinal) != cudaSuccess) {
+        return DeltaCudaMode::portable;
+    }
+    return queryDeltaCudaMode(ordinal).value_or(DeltaCudaMode::portable);
+}
+
+poly::span<const DecodeKernel> deltaCudaKernels(DeltaCudaMode mode)
+{
+    switch (mode) {
+        case DeltaCudaMode::sm80:
+            return kernels<DeltaCudaMode::sm80>();
+        case DeltaCudaMode::widePackets:
+            return kernels<DeltaCudaMode::widePackets>();
+        case DeltaCudaMode::portable:
+            break;
+    }
+    return kernels<DeltaCudaMode::portable>();
 }
 
 } // namespace openzl::gpu

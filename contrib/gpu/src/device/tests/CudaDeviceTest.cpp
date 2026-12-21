@@ -19,6 +19,7 @@
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/device/cuda_capability_cache.hpp"
@@ -57,32 +58,39 @@ int currentDevice()
 
 TEST(CudaDeviceTest, CachesCapabilityPerOrdinal)
 {
-    detail::CudaCapabilityCache cache;
-    std::array queries{ 0, 0 };
-    const auto query = [&](int ordinal) -> std::optional<bool> {
+    detail::CudaCapabilityCache<DeltaCudaMode> cache;
+    const std::array modes{
+        DeltaCudaMode::portable,
+        DeltaCudaMode::widePackets,
+        DeltaCudaMode::sm80,
+    };
+    std::array queries{ 0, 0, 0 };
+    const auto query = [&](int ordinal) -> std::optional<DeltaCudaMode> {
         ++queries.at(static_cast<size_t>(ordinal));
-        return ordinal == 1;
+        return modes.at(static_cast<size_t>(ordinal));
     };
     for (int repeat = 0; repeat < 2; ++repeat) {
-        EXPECT_TRUE(cache.supports(1, query));
-        EXPECT_FALSE(cache.supports(0, query));
+        for (int ordinal = 0; ordinal < static_cast<int>(modes.size());
+             ++ordinal) {
+            EXPECT_EQ(cache.get(ordinal, query), modes[ordinal]);
+        }
     }
-    EXPECT_EQ(queries, (std::array{ 1, 1 }));
+    EXPECT_EQ(queries, (std::array{ 1, 1, 1 }));
 }
 
 TEST(CudaDeviceTest, RetriesAFailedCapabilityQuery)
 {
-    detail::CudaCapabilityCache cache;
+    detail::CudaCapabilityCache<DeltaCudaMode> cache;
     int queries      = 0;
-    const auto query = [&](int) -> std::optional<bool> {
+    const auto query = [&](int) -> std::optional<DeltaCudaMode> {
         if (++queries == 1) {
             return std::nullopt;
         }
-        return true;
+        return DeltaCudaMode::sm80;
     };
-    EXPECT_FALSE(cache.supports(0, query));
-    EXPECT_TRUE(cache.supports(0, query));
-    EXPECT_TRUE(cache.supports(0, query));
+    EXPECT_EQ(cache.get(0, query), DeltaCudaMode::portable);
+    EXPECT_EQ(cache.get(0, query), DeltaCudaMode::sm80);
+    EXPECT_EQ(cache.get(0, query), DeltaCudaMode::sm80);
     EXPECT_EQ(queries, 2);
 }
 
@@ -135,6 +143,37 @@ TEST(CudaDeviceTest, BindsTransposeSplitKernelsToTheStreamDevice)
     }
     for (auto& worker : workers) {
         worker.get();
+    }
+}
+
+TEST(CudaDeviceTest, SelectsDeltaModeWhenBindingStream)
+{
+    const auto device = makeCurrentCudaDevice();
+    ASSERT_NE(device, nullptr);
+    constexpr auto delta = ZL_StandardTransformID_delta_int;
+    const auto portable  = deltaCudaKernels(DeltaCudaMode::portable);
+    EXPECT_EQ(
+            device->kernelTable().decode[delta].front().choose,
+            portable.front().choose);
+
+    const auto mode = deltaCudaModeOnCurrentDevice();
+    cudaDeviceProp properties{};
+    ZL_CUDA_CHECK(cudaGetDeviceProperties(&properties, currentDevice()));
+    if (properties.major == 8 && properties.minor == 0) {
+        EXPECT_EQ(mode, DeltaCudaMode::sm80);
+    }
+    const auto expected = deltaCudaKernels(mode);
+    const CudaStream explicitStream;
+    for (auto native : { cudaStream_t{ nullptr }, explicitStream.get() }) {
+        std::optional<Stream> stream;
+        ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+        ASSERT_TRUE(stream.has_value());
+        const auto& kernels = stream->kernelTable().decode[delta];
+        ASSERT_EQ(kernels.size(), expected.size());
+        for (size_t i = 0; i < kernels.size(); ++i) {
+            EXPECT_EQ(kernels[i].choose, expected[i].choose);
+            EXPECT_EQ(kernels[i].launch, expected[i].launch);
+        }
     }
 }
 
