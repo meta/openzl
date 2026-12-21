@@ -31,7 +31,7 @@ constexpr size_t kMaxTiles          = 0;
 constexpr size_t kMediumRuns        = 1;
 constexpr size_t kTileShift         = 0;
 constexpr size_t kLaunchTiles       = 1;
-constexpr size_t kInlineTailRuns    = 2;
+constexpr size_t kTailRuns          = 2;
 
 template <bool Tiled>
 using Descriptor = std::conditional_t<Tiled, DeltaExtent, DeltaRange>;
@@ -46,12 +46,15 @@ bool exceedsBytes(const StreamShape& output, size_t bytes)
     return output.numElts != 0 && output.numElts - 1 > bytes / output.eltWidth;
 }
 
+bool needsExtents(const StreamShape& output)
+{
+    return exceedsBytes(output, deltaMaxWarpRunBytes(output.eltWidth));
+}
+
 template <bool Tiled>
 bool accepts(const CodecRunInfo& run)
 {
-    return isDeltaRun(run)
-            && exceedsBytes(run.outputs.front().shape, kDeltaExtentBytes)
-            == Tiled;
+    return isDeltaRun(run) && needsExtents(run.outputs.front().shape) == Tiled;
 }
 
 template <bool Tiled>
@@ -61,17 +64,21 @@ constexpr size_t maxDescriptors()
                  : size_t{ UINT32_MAX };
 }
 
-bool stateSizeOverflows(size_t count, size_t& bytes)
+bool stateSizeOverflows(size_t count, size_t counters, size_t& bytes)
 {
     return ZL_overflowMulST(count, kStateBytesPerTile, &bytes)
-            || ZL_overflowAddST(bytes, sizeof(uint32_t), &bytes);
+            || ZL_overflowAddST(bytes, counters * sizeof(uint32_t), &bytes);
 }
 
-bool extentStateSizeOverflows(size_t extents, size_t& bytes)
+template <bool Tiled>
+bool extentScratchSizeOverflows(size_t extents, size_t& bytes)
 {
-    size_t tiles;
+    size_t tiles, tailBytes;
     return ZL_overflowMulST(extents, kDeltaTilesPerExtent, &tiles)
-            || stateSizeOverflows(tiles, bytes);
+            || stateSizeOverflows(tiles, Tiled ? 1 : 2, bytes)
+            || (!Tiled
+                && (ZL_overflowMulST(extents, sizeof(DeltaRange), &tailBytes)
+                    || ZL_overflowAddST(bytes, tailBytes, &bytes)));
 }
 
 template <bool Tiled>
@@ -106,7 +113,7 @@ ZL_Report measureRuns(
     const size_t stateExtents = Tiled ? count : measure.values[kMediumRuns];
     if (stateExtents != 0) {
         ZL_ERR_IF(
-                extentStateSizeOverflows(
+                extentScratchSizeOverflows<Tiled>(
                         stateExtents, measure.scratch.extraBytes),
                 temporaryLibraryLimitation);
     }
@@ -153,16 +160,15 @@ ZL_Report chooseLaunch(
         choices.values[kTileShift] = shift;
         choices.values[kLaunchTiles] =
                 tileSparseDeltaRuns(count, mediumRuns, shift);
-        if (!choices.values[kLaunchTiles]
-            && tileInlineDeltaTail(count, mediumRuns)) {
-            choices.values[kInlineTailRuns] = mediumRuns;
+        if (!choices.values[kLaunchTiles] && tileDeltaTail(count, mediumRuns)) {
+            choices.values[kTailRuns] = mediumRuns;
         }
     }
     const size_t stateExtents = Tiled ? count : mediumRuns;
     if (stateExtents != 0) {
         size_t stateBytes;
         ZL_ERR_IF(
-                extentStateSizeOverflows(stateExtents, stateBytes)
+                extentScratchSizeOverflows<Tiled>(stateExtents, stateBytes)
                         || ZL_overflowAddST(bytes, stateBytes, &bytes),
                 allocation);
     }
@@ -185,8 +191,7 @@ ZL_Report describeRuns(
             continue;
         }
         ZL_ERR_IF(
-                exceedsBytes(run.info.outputs.front().shape, kDeltaExtentBytes)
-                        != Tiled,
+                needsExtents(run.info.outputs.front().shape) != Tiled,
                 logicError);
         const size_t n = Tiled ? deltaExtentCount(deltaTileCount(
                                          range->nbElts, range->eltWidth))
@@ -238,18 +243,21 @@ ZL_Report launchRuns(
             parameter_invalid,
             "%s: invalid descriptor scratch",
             kName);
-    const size_t inlineTailRuns = Tiled ? 0 : choices.values[kInlineTailRuns];
+    const size_t tailRuns = Tiled ? 0 : choices.values[kTailRuns];
     ZL_ERR_IF(
-            inlineTailRuns >= count || inlineTailRuns > kDeltaInlineExtentCount,
+            tailRuns >= count || tailRuns >= kDeltaDenseMediumRuns,
             parameter_invalid,
-            "%s: invalid inline tail count",
+            "%s: invalid tail count",
             kName);
-    const size_t tiledDescriptors =
-            inlineTailRuns == 0 ? count : inlineTailRuns;
+    const size_t tiledDescriptors = tailRuns == 0 ? count : tailRuns;
     const bool tile =
-            Tiled || choices.values[kLaunchTiles] != 0 || inlineTailRuns != 0;
+            Tiled || choices.values[kLaunchTiles] != 0 || tailRuns != 0;
+    const bool inlineExtents = tile
+            && inlineDeltaExtents(tiledDescriptors, tailRuns == 0 ? 0 : count);
+    const size_t compactRuns = inlineExtents ? 0 : tailRuns;
     const auto tileShift = static_cast<unsigned>(choices.values[kTileShift]);
     size_t numTiles      = 0;
+    size_t compactBytes  = 0;
     if (tile) {
         ZL_ERR_IF(
                 choices.values[kTileShift] > kDeltaExtentTileShift
@@ -260,18 +268,20 @@ ZL_Report launchRuns(
         numTiles = tiledDescriptors << tileShift;
         size_t stateBytes;
         ZL_ERR_IF(
-                stateSizeOverflows(numTiles, stateBytes)
-                        || stateBytes > scratchBytes - bytes,
+                stateSizeOverflows(
+                        numTiles, compactRuns == 0 ? 1 : 2, stateBytes)
+                        || ZL_overflowMulST(
+                                compactRuns, sizeof(DeltaRange), &compactBytes)
+                        || compactBytes > scratchBytes - bytes
+                        || stateBytes > scratchBytes - bytes - compactBytes,
                 parameter_invalid,
                 "%s: insufficient tile state",
                 kName);
     }
 
-    const bool inlineExtents =
-            tile && tiledDescriptors <= kDeltaInlineExtentCount;
     try {
         const auto cudaStream = static_cast<cudaStream_t>(stream);
-        if (!inlineExtents || inlineTailRuns != 0) {
+        if (!inlineExtents || tailRuns != 0) {
             ZL_CUDA_CHECK(cudaMemcpyAsync(
                     scratch_d,
                     descriptors_h.data(),
@@ -281,8 +291,9 @@ ZL_Report launchRuns(
         }
         // All values decode; shape/header errors are handled during planning.
         if (tile) {
-            auto* const aggregates_d = reinterpret_cast<uint64_t*>(
-                    static_cast<std::byte*>(scratch_d) + bytes);
+            auto* const extra_d = static_cast<std::byte*>(scratch_d) + bytes;
+            auto* const aggregates_d =
+                    reinterpret_cast<uint64_t*>(extra_d + compactBytes);
             auto* const inclusives_d = aggregates_d + numTiles;
             auto* const flags_d =
                     reinterpret_cast<uint32_t*>(inclusives_d + numTiles);
@@ -290,7 +301,10 @@ ZL_Report launchRuns(
                 aggregates_d, inclusives_d, flags_d, flags_d + numTiles
             };
             ZL_CUDA_CHECK(cudaMemsetAsync(
-                    flags_d, 0, (numTiles + 1) * sizeof(*flags_d), cudaStream));
+                    flags_d,
+                    0,
+                    (numTiles + 1 + (compactRuns != 0)) * sizeof(*flags_d),
+                    cudaStream));
             if (inlineExtents) {
                 // Kernel argument storage owns this copy, including in a graph.
                 DeltaInlineExtents packed{};
@@ -304,7 +318,7 @@ ZL_Report launchRuns(
                                 &run,
                                 descriptors_h.data() + i * stride,
                                 stride);
-                        if (inlineTailRuns != 0
+                        if (tailRuns != 0
                             && (run.nbElts - 1) * run.eltWidth
                                     <= kDeltaSmallRunBytes) {
                             continue;
@@ -317,7 +331,7 @@ ZL_Report launchRuns(
                     }
                     ZL_ERR_IF_NE(
                             packedCount, tiledDescriptors, parameter_invalid);
-                    if (inlineTailRuns != 0) {
+                    if (tailRuns != 0) {
                         launchDeltaRuns(
                                 static_cast<const DeltaRange*>(scratch_d),
                                 static_cast<uint32_t>(count),
@@ -342,10 +356,26 @@ ZL_Report launchRuns(
                         WidePackets,
                         cudaStream);
             } else {
+                const auto* tileRuns_d =
+                        static_cast<const DeltaRange*>(scratch_d);
+                if (compactRuns != 0) {
+                    auto* const compacted_d =
+                            reinterpret_cast<DeltaRange*>(extra_d);
+                    // The warp launch fills the tile list as it decodes the
+                    // short runs. Both kernels use the caller's stream.
+                    launchDeltaRuns(
+                            tileRuns_d,
+                            static_cast<uint32_t>(count),
+                            WidePackets,
+                            cudaStream,
+                            /* smallOnly */ true,
+                            { compacted_d, state.next_d + 1 });
+                    tileRuns_d = compacted_d;
+                }
                 launchDeltaTiledRuns(
-                        static_cast<const DeltaRange*>(scratch_d),
+                        tileRuns_d,
                         state,
-                        static_cast<uint32_t>(count),
+                        static_cast<uint32_t>(tiledDescriptors),
                         tileShift,
                         WidePackets,
                         cudaStream);

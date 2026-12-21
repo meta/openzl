@@ -249,8 +249,9 @@ void run(const Options& options)
     const auto output_d = deviceAlloc<uint8_t>(batch.expected.size());
     std::vector<DeltaRange> ranges;
     std::vector<DeltaExtent> extents;
-    size_t maxRegularTiles = 0;
-    size_t mediumRuns      = 0;
+    size_t maxRegularTiles  = 0;
+    size_t mediumRuns       = 0;
+    const auto maxWarpBytes = deltaMaxWarpRunBytes(options.width);
     ranges.reserve(chunks.size());
     for (const auto& chunk : chunks) {
         const DeltaRange range{
@@ -262,7 +263,7 @@ void run(const Options& options)
             true,
         };
         const size_t bytes = (chunk.numElts - 1) * options.width;
-        if (bytes <= kDeltaExtentBytes) {
+        if (bytes <= maxWarpBytes) {
             ranges.push_back(range);
             if (bytes > kDeltaSmallRunBytes) {
                 ++mediumRuns;
@@ -293,21 +294,28 @@ void run(const Options& options)
             tileSparseDeltaRuns(count, mediumRuns, regularShift)
             ? size_t{ count } << regularShift
             : 0;
+    const auto tailRuns = static_cast<uint32_t>(
+            regularTiles == 0 && tileDeltaTail(count, mediumRuns) ? mediumRuns
+                                                                  : 0);
+    const bool compactTail =
+            tailRuns != 0 && !inlineDeltaExtents(tailRuns, count);
     DeltaInlineExtents inlineTail{};
-    uint32_t tailRuns = 0;
-    if (regularTiles == 0 && tileInlineDeltaTail(count, mediumRuns)) {
+    if (tailRuns != 0 && !compactTail) {
+        size_t at = 0;
         for (const auto& range : ranges) {
             if ((range.nbElts - 1) * options.width > kDeltaSmallRunBytes) {
-                inlineTail.extents[tailRuns++].run = range;
+                inlineTail.extents[at++].run = range;
             }
         }
     }
+    const auto tail_d =
+            deviceAlloc<DeltaRange>(compactTail ? tailRuns : size_t{ 0 });
     const size_t tailTiles   = size_t{ tailRuns } << regularShift;
     const size_t extentTiles = size_t{ numExtents } << kDeltaExtentTileShift;
     const size_t numTiles = std::max({ regularTiles, tailTiles, extentTiles });
     const auto aggregates_d = deviceAlloc<uint64_t>(numTiles);
     const auto inclusives_d = deviceAlloc<uint64_t>(numTiles);
-    const auto flags_d      = deviceAlloc<uint32_t>(size_t{ numTiles } + 1);
+    const auto flags_d      = deviceAlloc<uint32_t>(numTiles + 1 + compactTail);
     const bool widePackets  = deltaWidePacketsOnCurrentDevice();
     const CudaStream stream;
     const auto resetOutput = [&] {
@@ -318,7 +326,7 @@ void run(const Options& options)
         ZL_CUDA_CHECK(cudaMemsetAsync(
                 flags_d.get(),
                 0,
-                (tiles + 1) * sizeof(uint32_t),
+                (tiles + 1 + compactTail) * sizeof(uint32_t),
                 stream.get()));
         return DeltaTileState{ aggregates_d.get(),
                                inclusives_d.get(),
@@ -326,6 +334,8 @@ void run(const Options& options)
                                flags_d.get() + tiles };
     };
     const auto launch = [&] {
+        const auto tailState =
+                tailRuns != 0 ? resetTileState(tailTiles) : DeltaTileState{};
         if (regularTiles != 0) {
             launchDeltaTiledRuns(
                     ranges_d.get(),
@@ -340,12 +350,23 @@ void run(const Options& options)
                     count,
                     widePackets,
                     stream.get(),
-                    tailRuns != 0);
+                    tailRuns != 0,
+                    compactTail ? DeltaWarpTail{ tail_d.get(),
+                                                 tailState.next_d + 1 }
+                                : DeltaWarpTail{});
         }
-        if (tailRuns != 0) {
+        if (compactTail) {
+            launchDeltaTiledRuns(
+                    tail_d.get(),
+                    tailState,
+                    tailRuns,
+                    regularShift,
+                    widePackets,
+                    stream.get());
+        } else if (tailRuns != 0) {
             launchInlineDeltaExtents(
                     inlineTail,
-                    resetTileState(tailTiles),
+                    tailState,
                     tailRuns,
                     regularShift,
                     widePackets,
