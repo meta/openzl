@@ -12,7 +12,7 @@
 #include <new>
 #include <vector>
 
-#include "contrib/gpu/src/codecs/delta/decode_delta_cuda.hpp"
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda_mode.hpp"
 #include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
@@ -35,20 +35,18 @@ void clearLastError()
     (void)cudaGetLastError();
 }
 
-#if CUDART_VERSION >= 13000
-bool supportsDeltaWidePackets(int ordinal)
+DeltaCudaMode deltaModeForDevice(int ordinal)
 {
-    static auto& cache = *new detail::CudaCapabilityCache();
-    return cache.supports(ordinal, [](int device) {
-        const auto pending   = cudaPeekAtLastError();
-        const auto supported = queryDeltaWidePackets(device);
-        if (!supported.has_value() && cudaPeekAtLastError() != pending) {
+    static auto& cache = *new detail::CudaCapabilityCache<DeltaCudaMode>();
+    return cache.get(ordinal, [](int device) {
+        const auto pending = cudaPeekAtLastError();
+        const auto mode    = queryDeltaCudaMode(device);
+        if (!mode.has_value() && cudaPeekAtLastError() != pending) {
             clearLastError();
         }
-        return supported;
+        return mode;
     });
 }
-#endif
 
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
@@ -412,11 +410,7 @@ ZL_Report joinOnCurrentDevice(
 class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
-            : Device(cudaKernelTable(options))
-#if CUDART_VERSION >= 13000
-              ,
-              options_(options)
-#endif
+            : Device(cudaKernelTable(options)), options_(options)
     {
     }
 
@@ -429,9 +423,7 @@ class CudaDevice final : public Device {
         if (native != nullptr) {
             ZL_ERR_IF_ERR(checkStreamDevice(
                     static_cast<cudaStream_t>(native), ordinal));
-        }
-#if CUDART_VERSION >= 13000
-        if (native == nullptr) {
+        } else {
             const auto pending = cudaPeekAtLastError();
             if (cudaGetDevice(&ordinal) != cudaSuccess) {
                 if (cudaPeekAtLastError() != pending) {
@@ -441,19 +433,20 @@ class CudaDevice final : public Device {
             }
         }
         try {
-            if (supportsDeltaWidePackets(ordinal)) {
-                std::call_once(wideKernelsOnce_, [this] {
-                    wideKernels_ = std::make_unique<const DeviceKernelTable>(
-                            cudaKernelTable(options_, true));
+            const auto mode = deltaModeForDevice(ordinal);
+            if (mode != DeltaCudaMode::portable) {
+                auto& specialized = mode == DeltaCudaMode::sm80 ? sm80Kernels_
+                                                                : wideKernels_;
+                std::call_once(specialized.once, [this, &specialized, mode] {
+                    specialized.table =
+                            std::make_unique<const DeviceKernelTable>(
+                                    cudaKernelTable(options_, mode));
                 });
-                kernels = wideKernels_.get();
+                kernels = specialized.table.get();
             }
         } catch (const std::bad_alloc&) {
             ZL_ERR(allocation, "Selecting CUDA kernels failed");
         }
-#else
-        (void)kernels;
-#endif
         return ZL_returnSuccess();
     }
 
@@ -631,11 +624,13 @@ class CudaDevice final : public Device {
     }
 
    private:
-#if CUDART_VERSION >= 13000
-    CudaDeviceOptions options_;
-    std::once_flag wideKernelsOnce_;
-    std::unique_ptr<const DeviceKernelTable> wideKernels_;
-#endif
+    struct SpecializedKernels {
+        std::once_flag once;
+        std::unique_ptr<const DeviceKernelTable> table;
+    };
+    const CudaDeviceOptions options_;
+    SpecializedKernels sm80Kernels_;
+    SpecializedKernels wideKernels_;
 };
 
 } // namespace

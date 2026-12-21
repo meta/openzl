@@ -203,11 +203,11 @@ void prepare(
 
 void prepareBatches(
         const BoundBatch& bound,
-        std::vector<PreparedBatch>& batches)
+        std::vector<PreparedBatch>& batches,
+        DeltaCudaMode mode = deltaCudaModeOnCurrentDevice())
 {
     size_t accepted = 0;
-    for (const auto& kernel :
-         deltaCudaKernels(deltaWidePacketsOnCurrentDevice())) {
+    for (const auto& kernel : deltaCudaKernels(mode)) {
         std::vector<BoundCodecRun> matching;
         for (const auto& run : bound.runs) {
             if (kernel.accepts(run.info)) {
@@ -280,10 +280,11 @@ struct GraphLaunches {
 
 void expectCapturedRoundTrip(
         poly::span<const DeviceRun> device,
-        GraphLaunches expected = {})
+        GraphLaunches expected = {},
+        DeltaCudaMode mode     = deltaCudaModeOnCurrentDevice())
 {
     std::vector<PreparedBatch> batches;
-    ASSERT_NO_FATAL_FAILURE(prepareBatches(BoundBatch(device), batches));
+    ASSERT_NO_FATAL_FAILURE(prepareBatches(BoundBatch(device), batches, mode));
     const CudaStream stream;
 
     ZL_CUDA_CHECK(
@@ -380,11 +381,13 @@ TEST(DecodeDeltaCudaTest, KeepsATiledTailInABatchOfIndependentMediumRuns)
     test::DeltaTestRun longRun{ .version = 12, .width = 8 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(longRun, 65537));
+    const size_t denseRuns =
+            deltaDenseMediumRuns(deltaCudaModeOnCurrentDevice());
     std::vector<DeviceRun> runs;
-    runs.reserve(kDeltaDenseMediumRuns + 1);
-    for (size_t i = 0; i < kDeltaDenseMediumRuns; ++i) {
+    runs.reserve(denseRuns + 1);
+    for (size_t i = 0; i < denseRuns; ++i) {
         runs.emplace_back(medium, i % 2, 0);
-        if (i == kDeltaDenseMediumRuns / 2) {
+        if (i == denseRuns / 2) {
             runs.emplace_back(longRun, 1, 1);
         }
     }
@@ -398,13 +401,28 @@ TEST(DecodeDeltaCudaTest, FusesShortAndMediumRunsInOneWarpLaunch)
     test::DeltaTestRun medium{ .version = 12, .width = 2 };
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(shortRun, 513));
     ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    const size_t denseRuns =
+            deltaDenseMediumRuns(deltaCudaModeOnCurrentDevice());
     std::vector<DeviceRun> runs;
-    runs.reserve(2 * kDeltaDenseMediumRuns);
-    for (size_t i = 0; i < kDeltaDenseMediumRuns; ++i) {
+    runs.reserve(2 * denseRuns);
+    for (size_t i = 0; i < denseRuns; ++i) {
         runs.emplace_back(shortRun, 1, 0);
         runs.emplace_back(medium, i % 2, 0);
     }
     expectCapturedRoundTrip(runs, { 1, 1, 0 });
+}
+
+TEST(DecodeDeltaCudaTest, Sm80TilesAtThePortableMediumDensityCutoff)
+{
+    test::DeltaTestRun medium{ .version = 13, .width = 2 };
+    ASSERT_NO_FATAL_FAILURE(test::encodeDeltaTestRun(medium, 16385));
+    std::vector<DeviceRun> runs;
+    runs.reserve(kDeltaDenseMediumRuns);
+    for (size_t i = 0; i < kDeltaDenseMediumRuns; ++i) {
+        runs.emplace_back(medium, i % 2, 0);
+    }
+    expectCapturedRoundTrip(runs, { 1, 1, 0 }, DeltaCudaMode::portable);
+    expectCapturedRoundTrip(runs, { 1, 0, 1 }, DeltaCudaMode::sm80);
 }
 
 TEST(DecodeDeltaCudaTest, TilesSparseRegularRunsWithASeedOnlyNeighbor)
@@ -449,7 +467,8 @@ void expectMixedRunGraph(
         size_t tailRuns,
         size_t tailBytes,
         GraphLaunches expected,
-        bool skewTail = false)
+        bool skewTail      = false,
+        DeltaCudaMode mode = deltaCudaModeOnCurrentDevice())
 {
     constexpr size_t width = 8;
     test::DeltaTestRun small{ .version = 13, .width = width };
@@ -465,7 +484,7 @@ void expectMixedRunGraph(
             runs.emplace_back(tail, skewTail, skewTail && i % 2 != 0);
         }
     }
-    expectCapturedRoundTrip(runs, expected);
+    expectCapturedRoundTrip(runs, expected, mode);
 }
 
 TEST(DecodeDeltaCudaTest, TilesLongTailsOnBothSidesOfInlineLimit)
@@ -497,6 +516,31 @@ TEST(DecodeDeltaCudaTest, CompactsMediumTailsBeyondInlineLimit)
             deltaMaxWarpRunBytes(8),
             { 1, 1, 1 },
             true);
+}
+
+TEST(DecodeDeltaCudaTest, Sm80TilesWideTailsAboveItsSmallRunLimit)
+{
+    constexpr auto mode     = DeltaCudaMode::sm80;
+    constexpr size_t cutoff = deltaSmallRunBytes(sizeof(uint64_t), mode);
+    for (size_t bytes : { cutoff - 8, cutoff, cutoff + 8 }) {
+        SCOPED_TRACE(bytes);
+        expectMixedRunGraph(
+                512, 4, bytes, { 1, 1, size_t{ bytes > cutoff } }, true, mode);
+    }
+    expectMixedRunGraph(
+            512,
+            4,
+            kDeltaSmallRunBytes,
+            { 1, 1, 0 },
+            true,
+            DeltaCudaMode::portable);
+    expectMixedRunGraph(
+            512,
+            kDeltaInlineExtentCount + 1,
+            kDeltaSmallRunBytes,
+            { 1, 1, 1 },
+            true,
+            mode);
 }
 
 TEST(DecodeDeltaCudaTest, DecodesOnDefaultAndExplicitStreams)
