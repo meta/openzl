@@ -594,8 +594,8 @@ __global__ __launch_bounds__(kThreads) void decodeDeltaKernel(
     }
 }
 
-#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
-__device__ __forceinline__ ulonglong4_32a
+template <typename Packet>
+__device__ __forceinline__ Packet
 loadShiftedTilePacket(const uint4* src_d, unsigned skew)
 {
     const uint4 lo       = __ldg(src_d);
@@ -608,12 +608,12 @@ loadShiftedTilePacket(const uint4* src_d, unsigned skew)
     const auto slide = [&](auto wordOffset) {
         constexpr unsigned kFirst = decltype(wordOffset)::value;
         uint32_t words[8];
-#    pragma unroll
+#pragma unroll
         for (unsigned j = 0; j < 8; ++j) {
             words[j] = __funnelshift_r(
                     raw[kFirst + j], raw[kFirst + j + 1], shift);
         }
-        return pack(words);
+        return packWords<Packet>(words);
     };
     switch (skew / sizeof(uint32_t)) {
         case 0:
@@ -626,7 +626,6 @@ loadShiftedTilePacket(const uint4* src_d, unsigned skew)
             return slide(std::integral_constant<unsigned, 3>{});
     }
 }
-#endif
 
 template <typename Value, typename Packet>
 __device__ __forceinline__ Packet loadTilePacket(
@@ -674,10 +673,7 @@ __device__ __forceinline__ Packet loadTilePacket(
     }
 
     const bool aligned = skew % alignof(Value) == 0;
-#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
-    if constexpr (
-            std::is_same_v<Packet, ulonglong4_32a>
-            && sizeof(Value) == sizeof(uint64_t)) {
+    if constexpr (sizeof(Value) == sizeof(uint64_t)) {
         const unsigned offset = elt * sizeof(Value);
         const unsigned skew16 = skew % sizeof(uint4);
         // Use three aligned 16-byte loads to avoid bytewise u64 loads.
@@ -685,12 +681,11 @@ __device__ __forceinline__ Packet loadTilePacket(
         if (skew >= sizeof(uint32_t) && !aligned && offset >= skew16
             && offset + 3 * sizeof(uint4) - skew16
                     <= deltaCount * sizeof(Value)) {
-            return loadShiftedTilePacket(
+            return loadShiftedTilePacket<Packet>(
                     reinterpret_cast<const uint4*>(src_d + offset - skew16),
                     skew16);
         }
     }
-#endif
 
     // A partial packet, or one too close to either input boundary to realign.
     uint32_t words[kWords]{};

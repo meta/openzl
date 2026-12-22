@@ -287,7 +287,7 @@ void run(const Options& options)
                 ++denseExtentRuns;
                 maxDenseTiles       = std::max(maxDenseTiles, tiles);
                 denseExtentsAligned = denseExtentsAligned
-                        && hasDenseDeltaWarpAlignment(range);
+                        && hasDenseDeltaWarpAlignment(range, mode);
             }
             const size_t count = deltaExtentCount(tiles);
             if (count

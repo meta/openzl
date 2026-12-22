@@ -130,7 +130,7 @@ ZL_Report measureRuns(
                         stateExtents, measure.scratch.extraBytes),
                 temporaryLibraryLimitation);
     }
-    if constexpr (!Tiled && Mode == DeltaCudaMode::widePackets) {
+    if constexpr (!Tiled && Mode != DeltaCudaMode::portable) {
         if (count != 0 && count == measure.values[kSmallMixRuns]
             && count <= kDeltaSmallMixMaxRuns) {
             // Another shard can supply the medium work. Reserve enough
@@ -315,7 +315,7 @@ ZL_Report launchRuns(
     bool useDenseWarps = denseWarpExtents;
     if (denseWarpExtents) {
         ZL_ERR_IF(
-                Mode != DeltaCudaMode::widePackets
+                Mode == DeltaCudaMode::portable
                         || count < deltaDenseMediumRuns(Mode),
                 parameter_invalid);
         // Binding supplies the addresses after choose(). An offset batch
@@ -323,7 +323,7 @@ ZL_Report launchRuns(
         for (size_t i = 0; i < count; ++i) {
             DeltaRange run;
             std::memcpy(&run, descriptors_h.data() + i * stride, stride);
-            if (!hasDenseDeltaWarpAlignment(run)) {
+            if (!hasDenseDeltaWarpAlignment(run, Mode)) {
                 useDenseWarps = false;
                 break;
             }

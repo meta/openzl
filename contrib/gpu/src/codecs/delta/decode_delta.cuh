@@ -23,13 +23,14 @@ inline constexpr unsigned kDeltaExtentTileShift     = 4;
 inline constexpr unsigned kDeltaTilesPerExtent = 1u << kDeltaExtentTileShift;
 inline constexpr size_t kDeltaExtentBytes =
         kDeltaTileBytes * kDeltaTilesPerExtent;
-inline constexpr size_t kDeltaDenseMediumRuns     = 512;
-inline constexpr size_t kDeltaSm80DenseMediumRuns = 832;
-inline constexpr size_t kDeltaDenseLongRuns       = 768;
-inline constexpr size_t kDeltaInlineExtentCount   = 64;
-inline constexpr size_t kDeltaInlineScanRuns      = 1024;
-inline constexpr size_t kDeltaSmallMixMaxRuns     = 1024;
-inline constexpr size_t kDeltaSmallMixMaxTiles    = 4;
+inline constexpr size_t kDeltaDenseMediumRuns       = 512;
+inline constexpr size_t kDeltaSm80DenseMediumRuns   = 832;
+inline constexpr size_t kDeltaSm80MaxDenseWarpBytes = 9 * kDeltaTileBytes;
+inline constexpr size_t kDeltaDenseLongRuns         = 768;
+inline constexpr size_t kDeltaInlineExtentCount     = 64;
+inline constexpr size_t kDeltaInlineScanRuns        = 1024;
+inline constexpr size_t kDeltaSmallMixMaxRuns       = 1024;
+inline constexpr size_t kDeltaSmallMixMaxTiles      = 4;
 
 /// The host planner and the warp kernel must agree on which runs to tile.
 __host__ __device__ constexpr size_t deltaSmallRunBytes(
@@ -58,9 +59,12 @@ canUseDenseDeltaWarpExtent(size_t numElts, size_t width, DeltaCudaMode mode)
 {
     // Keep the ordinary extent route for sparse batches and larger runs.
     // A dense-warp candidate always fits in one extent.
-    return mode == DeltaCudaMode::widePackets && width == sizeof(uint64_t)
+    const size_t maxBytes = mode == DeltaCudaMode::sm80
+            ? kDeltaSm80MaxDenseWarpBytes
+            : kDeltaExtentBytes;
+    return mode != DeltaCudaMode::portable && width == sizeof(uint64_t)
             && numElts > deltaMaxWarpRunBytes(width) / width + 1
-            && numElts - 1 <= kDeltaExtentBytes / width;
+            && numElts - 1 <= maxBytes / width;
 }
 
 constexpr bool useDenseDeltaWarpExtents(
@@ -69,6 +73,9 @@ constexpr bool useDenseDeltaWarpExtents(
         size_t maxTiles,
         DeltaCudaMode mode)
 {
+    if (mode == DeltaCudaMode::sm80) {
+        return count == eligible && count >= deltaDenseMediumRuns(mode);
+    }
     // The first tile beyond the regular warp limit still benefits at the
     // regular density cutoff. Longer runs need more independent warps.
     constexpr size_t kFirstExtentTiles =
@@ -87,12 +94,15 @@ constexpr unsigned deltaDenseExtentTileShift(size_t count, bool widePackets)
             : kDeltaExtentTileShift;
 }
 
-inline bool hasDenseDeltaWarpAlignment(const DeltaRange& run)
+inline bool hasDenseDeltaWarpAlignment(
+        const DeltaRange& run,
+        DeltaCudaMode mode)
 {
     const auto src = reinterpret_cast<uintptr_t>(run.src_d)
             + (run.firstInHeader ? 0 : run.eltWidth);
-    const auto dst = reinterpret_cast<uintptr_t>(run.dst_d);
-    return ((src | dst) & 31u) == 0;
+    const auto dst       = reinterpret_cast<uintptr_t>(run.dst_d);
+    const uintptr_t mask = mode == DeltaCudaMode::sm80 ? 15u : 31u;
+    return ((src | dst) & mask) == 0;
 }
 
 struct DeltaExtent {
@@ -121,7 +131,7 @@ canTileSmallDeltaMixRun(size_t numElts, size_t width, DeltaCudaMode mode)
 {
     // A near-cutoff run has at least one full tile. Leave tiny runs and
     // the portable schedules alone.
-    return mode == DeltaCudaMode::widePackets && width == sizeof(uint64_t)
+    return mode != DeltaCudaMode::portable && width == sizeof(uint64_t)
             && numElts > kDeltaTileBytes / width
             && deltaTileCount(numElts, width) <= kDeltaSmallMixMaxTiles;
 }
