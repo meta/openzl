@@ -11,7 +11,10 @@
 #else
 #    include "tools/protobuf/tests/test_schema.pb.h"
 #endif
+#include "openzl/codecs/zl_clustering.h"
 #include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/codecs/Conversion.hpp"
+#include "openzl/cpp/codecs/Tokenize.hpp"
 #include "tools/protobuf/ProtoDeserializer.h"
 #include "tools/protobuf/ProtoSerializer.h"
 
@@ -179,4 +182,110 @@ TEST(TestProtoSerializer, UnknownFieldIdThrows)
     EXPECT_THROW(
             deserializer.deserialize(serialized, wrongSchema),
             std::runtime_error);
+}
+
+TEST(TestProtoSerializer, TrainingInputsUseNativeStringType)
+{
+    auto obj = genTestSchema();
+    obj.add_repeated_string("alpha");
+    obj.add_repeated_string("");
+    obj.add_repeated_string("beta");
+
+    ProtoSerializer serializer;
+    auto inputs = serializer.getTrainingInputs(obj);
+
+    ASSERT_EQ(inputs.size(), kNumInputs);
+    const auto& strings = inputs.at(static_cast<size_t>(InputType::STRING));
+    ASSERT_EQ(strings.type(), openzl::Type::String);
+    // optional_string("string") + optional_bytes("bytes") + 3 repeated_string
+    ASSERT_EQ(strings.numElts(), 5u);
+    const uint32_t* lens = strings.stringLens();
+    ASSERT_NE(lens, nullptr);
+    EXPECT_EQ(lens[0], 6u);
+    EXPECT_EQ(lens[1], 5u);
+    EXPECT_EQ(lens[2], 5u);
+    EXPECT_EQ(lens[3], 0u);
+    EXPECT_EQ(lens[4], 4u);
+
+    // FIELD_LENGTH should hold only the 4 repeated field counts (no string
+    // lengths).
+    const auto& lengths =
+            inputs.at(static_cast<size_t>(InputType::FIELD_LENGTH));
+    ASSERT_EQ(lengths.type(), openzl::Type::Numeric);
+    EXPECT_EQ(lengths.numElts(), 4u);
+}
+
+TEST(TestProtoSerializer, StringEdgeCasesRoundTrip)
+{
+    ProtoSerializer serializer;
+    ProtoDeserializer deserializer;
+
+    // Message with zero strings (empty ZL_Type_string stream).
+    {
+        TestSchema noStrings;
+        noStrings.set_optional_int32(42);
+        auto serialized   = serializer.serialize(noStrings);
+        auto deserialized = deserializer.deserialize<TestSchema>(serialized);
+        EXPECT_TRUE(
+                google::protobuf::util::MessageDifferencer::Equals(
+                        noStrings, deserialized));
+    }
+
+    // Empty strings, embedded null bytes, and repeated duplicate strings.
+    {
+        TestSchema edge;
+        edge.set_optional_string("");
+        edge.set_optional_bytes(std::string("a\0b\0\xff", 5));
+        edge.add_repeated_string("");
+        edge.add_repeated_string("repeated-token");
+        edge.add_repeated_string("repeated-token");
+        edge.add_repeated_string("");
+        edge.add_repeated_string("tail");
+
+        auto serialized   = serializer.serialize(edge);
+        auto deserialized = deserializer.deserialize<TestSchema>(serialized);
+        EXPECT_TRUE(
+                google::protobuf::util::MessageDifferencer::Equals(
+                        edge, deserialized));
+    }
+}
+
+TEST(TestProtoSerializer, StringCodecGraphRoundTrip)
+{
+    // Verify that OpenZL string-typed codecs (TokenizeString +
+    // SeparateStringComponents) can now compress InputType::STRING directly.
+    openzl::Compressor compressor;
+    compressor.setParameter(
+            openzl::CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    auto separated = openzl::nodes::SeparateStringComponents{}(
+            compressor, ZL_GRAPH_COMPRESS_GENERIC, ZL_GRAPH_COMPRESS_GENERIC);
+    auto tokenized = openzl::nodes::TokenizeString{ /*sort=*/false }(
+            compressor, separated, ZL_GRAPH_COMPRESS_GENERIC);
+
+    int tag                             = static_cast<int>(InputType::STRING);
+    ZL_ClusteringConfig_Cluster cluster = {};
+    cluster.typeSuccessor               = { ZL_Type_string, 1, 0, 3 };
+    cluster.memberTags                  = &tag;
+    cluster.nbMemberTags                = 1;
+    ZL_ClusteringConfig config          = {};
+    config.clusters                     = &cluster;
+    config.nbClusters                   = 1;
+    compressor.selectStartingGraph(ZL_Clustering_registerGraph(
+            compressor.get(), &config, &tokenized, 1));
+
+    ProtoSerializer serializer;
+    serializer.setCompressor(std::move(compressor));
+    ProtoDeserializer deserializer;
+
+    TestSchema obj = genTestSchema();
+    for (int i = 0; i < 64; ++i) {
+        obj.add_repeated_string(
+                (i % 4 == 0) ? "common_key_alpha" : "common_key_beta");
+    }
+
+    auto serialized   = serializer.serialize(obj);
+    auto deserialized = deserializer.deserialize<TestSchema>(serialized);
+    EXPECT_TRUE(
+            google::protobuf::util::MessageDifferencer::Equals(
+                    obj, deserialized));
 }

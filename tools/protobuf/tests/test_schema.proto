@@ -41,4 +41,5 @@ message TestSchema
     repeated int32 repeated_int32         = 18;
     repeated NestedSchema repeated_nested = 19;
     repeated EnumSchema repeated_enum     = 20;
+    repeated string repeated_string       = 21;
 }
