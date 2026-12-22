@@ -33,6 +33,7 @@
 #include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/common/wire_format.h"
+#include "openzl/compress/private_nodes.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/decompress/decode_frameheader.h"
@@ -393,6 +394,129 @@ TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
             EXPECT_EQ(decoded, cpuDecoded);
         }
     }
+}
+
+void expectBitpackFrame(bool serial)
+{
+    constexpr size_t kFirstElts  = 32773;
+    constexpr size_t kSecondElts = 40001;
+    const size_t width           = serial ? 1 : 4;
+    std::vector<uint8_t> original((kFirstElts + kSecondElts) * width);
+    const uint32_t mask = serial ? 7 : 0x1ffff;
+    for (size_t i = 0; i < kFirstElts + kSecondElts; ++i) {
+        const auto value = static_cast<uint32_t>(i * 31337 + i / 17) & mask;
+        for (size_t b = 0; b < width; ++b) {
+            original[i * width + b] = static_cast<uint8_t>(value >> (8 * b));
+        }
+    }
+    // Keep API output serialized; the INT graph converts the input bytes to
+    // numeric values before bitpacking (the inverse conversion follows it).
+    Compressor compressor;
+    const GraphID graph = serial
+            ? ZL_GRAPH_BITPACK_SERIAL
+            : nodes::ConvertSerialToNumLE32{}(compressor, ZL_GRAPH_BITPACK_INT);
+    const auto frame    = testkit::makeMultiChunkFrame(
+            compressor,
+            { { kFirstElts * width, graph }, { kSecondElts * width, graph } },
+            Input::refSerial(original.data(), original.size()));
+    const auto codecs = testkit::standardCodecsPerChunk(frame);
+    ASSERT_EQ(codecs.size(), 2u);
+    static_assert(ZL_StandardTransformID_bitpack_serial == 27);
+    static_assert(ZL_StandardTransformID_bitpack_int == 28);
+    const std::vector<uint32_t> expected = serial
+            ? std::vector<uint32_t>{ 27 }
+            : std::vector<uint32_t>{
+                  28, ZL_StandardTransformID_convert_serial_to_num_le
+              };
+    for (auto actual : codecs) {
+        auto sorted = expected;
+        std::sort(actual.begin(), actual.end());
+        std::sort(sorted.begin(), sorted.end());
+        EXPECT_EQ(actual, sorted);
+    }
+
+    constexpr size_t kGuard   = 33;
+    constexpr uint8_t kCanary = 0xda;
+    std::vector<uint8_t> actual(original.size() + 2 * kGuard);
+    const auto dst_d   = deviceAlloc<uint8_t>(actual.size());
+    const auto frame_d = deviceAlloc<char>(frame.size());
+    ZL_CUDA_CHECK(cudaMemcpy(
+            frame_d.get(), frame.data(), frame.size(), cudaMemcpyHostToDevice));
+    const CudaStream stream;
+    // Keep the device and its stream-ordered pool alive through completion.
+    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
+        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
+    };
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    const auto failure_d  = deviceAlloc<uint64_t>(1);
+    const auto statuses_d = deviceAlloc<uint32_t>(1);
+    ASSERT_NE(device, nullptr);
+    ASSERT_NE(dctx, nullptr);
+    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    for (const bool host : { true, false }) {
+        SCOPED_TRACE(host ? "host frame" : "device frame");
+        ZL_CUDA_CHECK(cudaMemsetAsync(
+                dst_d.get(), kCanary, actual.size(), stream.get()));
+        const ZL_GPU_Frame source{
+            .src_d   = host ? nullptr : frame_d.get(),
+            .src_h   = host ? frame.data() : nullptr,
+            .srcSize = frame.size(),
+        };
+        void* const dst       = dst_d.get() + kGuard;
+        const size_t capacity = original.size();
+        size_t written        = 0;
+        uint32_t fallback     = 0;
+        const ZL_GPU_DecodeStatus status{
+            .failure_d       = failure_d.get(),
+            .frameStatuses_d = statuses_d.get(),
+            .cpuFallback_h   = &fallback,
+        };
+        const auto result = ZL_GPU_DCtx_decompress(
+                dctx.get(),
+                &dst,
+                &capacity,
+                &written,
+                &source,
+                1,
+                &status,
+                stream.get());
+        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        ASSERT_FALSE(ZL_isError(result))
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+        EXPECT_EQ(ZL_validResult(result), 1u);
+        EXPECT_EQ(fallback, 0u);
+        uint32_t frameStatus = 1;
+        ZL_CUDA_CHECK(cudaMemcpy(
+                &frameStatus,
+                statuses_d.get(),
+                sizeof(frameStatus),
+                cudaMemcpyDeviceToHost));
+        EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
+        EXPECT_EQ(written, original.size());
+        ZL_CUDA_CHECK(cudaMemcpy(
+                actual.data(),
+                dst_d.get(),
+                actual.size(),
+                cudaMemcpyDeviceToHost));
+        const auto begin    = actual.cbegin() + kGuard;
+        const auto end      = begin + original.size();
+        const auto isCanary = [](uint8_t byte) { return byte == kCanary; };
+        EXPECT_TRUE(std::all_of(actual.cbegin(), begin, isCanary));
+        EXPECT_TRUE(std::equal(begin, end, original.cbegin()));
+        EXPECT_TRUE(std::all_of(end, actual.cend(), isCanary));
+    }
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesBitpackSerialInTwoChunks)
+{
+    expectBitpackFrame(true);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesBitpackIntInTwoChunks)
+{
+    expectBitpackFrame(false);
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)

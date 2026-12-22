@@ -4,6 +4,7 @@
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 
 #include "contrib/gpu/src/checksum/cuda_checksum.hpp"
+#include "contrib/gpu/src/codecs/bitpack/decode_bitpack_cuda.hpp"
 #include "contrib/gpu/src/codecs/bitunpack/decode_bitunpack_cuda.hpp"
 #include "contrib/gpu/src/codecs/divide_by/decode_divide_by_cuda.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
@@ -35,6 +36,9 @@ DeviceKernelTable cudaKernelTable(
     kernels[UtilityKernel::contentChecksum] =
             cudaChecksumKernel(ZL_ErrorCode_contentChecksumWrong);
     DecodeKernelTable& table = kernels.decode;
+    setKernels(
+            table[ZL_StandardTransformID_bitpack_serial], bitpackCudaKernels());
+    setKernels(table[ZL_StandardTransformID_bitpack_int], bitpackCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());

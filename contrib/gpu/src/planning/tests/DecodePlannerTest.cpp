@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -149,9 +150,9 @@ std::string makeUnsupportedFrame()
         values[i] = static_cast<int32_t>(i % 31);
     }
     Compressor compressor;
-    return testkit::makeFrameWithGraph(
+    return testkit::makeFrameNodeToStore(
             compressor,
-            graphs::Bitpack{}(),
+            nodes::DeltaInt::node,
             Input::refNumeric<int32_t>(values.data(), values.size()));
 }
 
