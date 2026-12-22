@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdint>
 
+#include "contrib/gpu/src/codecs/bitpack/bitpack.hpp"
+#include "contrib/gpu/src/codecs/bitpack/plan_bitpack_output.hpp"
 #include "contrib/gpu/src/codecs/bitunpack/plan_bitunpack_output.hpp"
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
@@ -55,6 +57,8 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
     };
+    registry[ZL_StandardTransformID_bitpack_int] = { kBitpackMinFormatVersion,
+                                                     planBitpackIntOutputs };
     registry[ZL_StandardTransformID_transpose_split] = {
         kTransposeSplitMinFormatVersion, planTransposeSplitOutputs
     };
