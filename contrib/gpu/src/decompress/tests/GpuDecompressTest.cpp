@@ -783,8 +783,8 @@ TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
 
 TEST(GPUDecompressTest, PlansFrameOnHostDevice)
 {
-    // Chunk 0 uses Bitpack, which has no GPU planner, so planning rejects the
-    // frame. This test runs without a GPU, so it fails if any step before
+    // Chunk 1 uses delta_int, which has no GPU planner, so planning rejects
+    // the frame. This test runs without a GPU, so it fails if any step before
     // planning calls the CUDA runtime instead of the device it receives.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     const ZL_GPU_Frame source{
@@ -1354,8 +1354,8 @@ TEST(GPUDecompressTest, DCtxPoolResetsErrorsAndParametersWhenReusingAContext)
 
 TEST(GPUDecompressTest, DCtxPoolTakesBackTheContextsOfARejectedFrame)
 {
-    // Chunk 0 uses Bitpack, which has no GPU planner, so planning rejects the
-    // frame. This fails if the contexts of its chunks do not go back to the
+    // Chunk 1 uses delta_int, which has no GPU planner, so planning rejects
+    // the frame. This fails if the contexts of its chunks do not go back to the
     // pool.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
     gpu::ParsedFrames parsed;
