@@ -765,5 +765,22 @@ TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
     ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
 }
 
+TEST(CudaDeviceTest, CreationKeepsPendingCudaErrorAndCurrentDevice)
+{
+    // Creation and destruction must not access the CUDA runtime. This fails if
+    // makeCurrentCudaDevice clears a caller's pending CUDA error or changes
+    // the current device. (Like KeepsAnErrorThatTheCallerLeftPending, only a
+    // build linking a single CUDA runtime observes pending-error interference
+    // across translation units.)
+    const int callerDevice = currentDevice();
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    {
+        const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+        ASSERT_NE(device, nullptr);
+    }
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
+    EXPECT_EQ(currentDevice(), callerDevice);
+}
+
 } // namespace
 } // namespace openzl::gpu

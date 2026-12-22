@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 # openzl_gpu plans and runs decodes against the Device interface and needs no
 # GPU toolkit. Each runtime backend is an optional library on top of it.
@@ -38,7 +39,10 @@ apply_openzl_compile_options_to_target(openzl_gpu)
 
 if (OPENZL_GPU_CUDA)
     # CMake picks the oldest architecture that nvcc supports when this is
-    # unset. The BF16 kernels need sm_80 or newer.
+    # unset. The BF16 kernels need sm_80 or newer. This default builds the
+    # portable tokenize path; pass -DCMAKE_CUDA_ARCHITECTURES=100 (or a list
+    # containing 100, such as "80;100") with CUDA 13 or newer to include the
+    # Blackwell sector-store tokenize kernels.
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 80)
     endif()
@@ -63,6 +67,11 @@ if (OPENZL_GPU_CUDA)
         src/codecs/float_deconstruct/bench/bench_decode_bf16.cu
     )
     target_link_libraries(bench_decode_bf16 PRIVATE openzl_gpu_cuda)
+
+    add_executable(bench_decode_tokenize
+        src/codecs/tokenize/bench/bench_decode_tokenize.cu
+    )
+    target_link_libraries(bench_decode_tokenize PRIVATE openzl_gpu_cuda)
 endif()
 
 # The Nimble frame benchmark makes its frames with testkit, which links the

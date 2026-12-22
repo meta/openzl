@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -27,9 +28,17 @@
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
+#include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/graph_builders.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
+#include "openzl/decompress/dctx2.h"
+#include "openzl/decompress/decode_frameheader.h"
 #include "openzl/openzl.hpp"
+#include "openzl/shared/mem.h"
+#include "openzl/shared/xxhash.h"
+#include "openzl/zl_decompress.h"
 #include "openzl/zl_version.h"
 
 namespace openzl::gpu {
@@ -69,6 +78,268 @@ TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructInTwoChunks)
 
     ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
     EXPECT_EQ(decoded, bytesOf(values));
+}
+
+void expectTokenizeInTwoChunks(bool fixed)
+{
+    constexpr size_t kFirstChunkElts  = 513;
+    constexpr size_t kSecondChunkElts = 769;
+    std::vector<uint32_t> values(kFirstChunkElts + kSecondChunkElts);
+    // The chunks use disjoint dictionaries of 64 and 257 entries, so
+    // the CPU encoder emits one- and two-byte indices, respectively.
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t symbol = i < kFirstChunkElts
+                ? i % 64
+                : 512 + (i - kFirstChunkElts) % 257;
+        values[i]           = static_cast<uint32_t>(symbol) * 2654435761u;
+    }
+
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID indices   = testkit::storeNum(compressor);
+    const GraphID tokenize  = fixed
+             ? nodes::TokenizeStruct{}(
+                      compressor, testkit::storeStruct(compressor), indices)
+             : nodes::TokenizeNumeric{}(
+                      compressor, testkit::storeNum(compressor), indices);
+    const GraphID graph     = fixed
+                ? nodes::ConvertSerialToStruct{ sizeof(uint32_t) }(
+                      compressor, tokenize)
+                : nodes::ConvertSerialToNumLE32{}(compressor, tokenize);
+    const size_t size       = values.size() * sizeof(uint32_t);
+    const std::string frame = testkit::makeMultiChunkFrame(
+            compressor,
+            {
+                    testkit::ChunkSpec{ kFirstChunkElts * sizeof(uint32_t),
+                                        graph },
+                    testkit::ChunkSpec{ kSecondChunkElts * sizeof(uint32_t),
+                                        graph },
+            },
+            Input::refSerial(values.data(), size));
+
+    // Confirm both chunks contain the codec, so decoding stored bytes
+    // cannot pass the test without exercising the registered decoder.
+    const uint32_t transform = fixed ? ZL_StandardTransformID_tokenize_fixed
+                                     : ZL_StandardTransformID_tokenize_numeric;
+    const auto codecs        = testkit::standardCodecsPerChunk(frame);
+    ASSERT_EQ(codecs.size(), 2u);
+    for (const auto& chunk : codecs) {
+        ASSERT_EQ(std::count(chunk.begin(), chunk.end(), transform), 1);
+    }
+
+    ZL_ErrorCode code         = ZL_ErrorCode_no_error;
+    const std::string decoded = testkit::decompressOnGpu(frame, size, code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, bytesOf(values));
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesNumericTokenizeInTwoChunks)
+{
+    expectTokenizeInTwoChunks(false);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesFixedTokenizeInTwoChunks)
+{
+    expectTokenizeInTwoChunks(true);
+}
+
+struct ParsedSingleChunkHeader {
+    size_t chunkOffset         = 0;
+    size_t chunkHeaderSize     = 0;
+    size_t chunkSize           = 0;
+    size_t totalTHSize         = 0;
+    uint32_t formatVersion     = 0;
+    bool hasCompressedChecksum = false;
+    std::vector<DFH_NodeInfo> nodes;
+};
+
+void parseSingleChunkHeader(
+        const std::string& frame,
+        ParsedSingleChunkHeader& out)
+{
+    openzl::FrameInfo frameInfo{ std::string_view{ frame } };
+    const ZL_Report hdrSizeRes = ZL_getHeaderSize(frame.data(), frame.size());
+    ASSERT_FALSE(ZL_isError(hdrSizeRes));
+    out.chunkOffset = ZL_validResult(hdrSizeRes);
+    openzl::DCtx dctx;
+    ASSERT_FALSE(ZL_isError(ZL_DCtx_setParameter(
+            dctx.get(), ZL_DParam_enableCodecFusion, ZL_TernaryParam_disable)));
+    ASSERT_FALSE(
+            ZL_isError(DCTX_initFromFrameInfo(dctx.get(), frameInfo.get())));
+    const auto chunkRes = DCTX_prepareFrameChunk(
+            dctx.get(), frame.data(), frame.size(), out.chunkOffset);
+    ASSERT_FALSE(ZL_RES_isError(chunkRes));
+    const DCTX_FrameChunkInfo chunk = ZL_RES_value(chunkRes);
+    const DFH_Struct* const header  = DCtx_getFrameHeader(dctx.get());
+    ASSERT_NE(header, nullptr);
+    out.chunkHeaderSize = chunk.chunkHeaderSize;
+    out.chunkSize       = chunk.chunkSize;
+    out.totalTHSize     = header->totalTHSize;
+    out.formatVersion   = header->formatVersion;
+    out.hasCompressedChecksum =
+            FrameInfo_hasCompressedChecksum(header->frameinfo) != 0;
+    const size_t n          = VECTOR_SIZE(header->nodes);
+    const DFH_NodeInfo* ptr = VECTOR_DATA(header->nodes);
+    out.nodes.assign(ptr, ptr + n);
+}
+
+void injectTokenizeCodecHeaderByte(
+        const std::string& baseline,
+        uint32_t expectedTrid,
+        uint8_t headerByte,
+        std::string& patched)
+{
+    ParsedSingleChunkHeader info;
+    ASSERT_NO_FATAL_FAILURE(parseSingleChunkHeader(baseline, info));
+    ASSERT_GE(info.formatVersion, static_cast<uint32_t>(ZL_CHUNK_VERSION_MIN));
+    ASSERT_LT(info.nodes.size(), 127u);
+    ASSERT_TRUE(info.hasCompressedChecksum);
+
+    size_t tokIdx = info.nodes.size();
+    for (size_t i = 0; i < info.nodes.size(); ++i) {
+        ASSERT_EQ(info.nodes[i].trpid.trt, trt_standard);
+        if (info.nodes[i].trpid.trid == expectedTrid) {
+            ASSERT_EQ(info.nodes[i].trhSize, 0u);
+            tokIdx = i;
+        }
+    }
+    ASSERT_LT(tokIdx, info.nodes.size());
+
+    const size_t baseCkPos        = info.chunkOffset + info.chunkSize - 4;
+    const uint32_t baseStoredCk   = ZL_readCE32(baseline.data() + baseCkPos);
+    const uint32_t baseComputedCk = static_cast<uint32_t>(XXH3_64bits(
+            baseline.data() + info.chunkOffset, info.chunkSize - 4));
+    ASSERT_EQ(baseStoredCk, baseComputedCk);
+
+    // Locate the trhSizes bitmap inside the v21+ chunk header:
+    //   1 byte nbDecoders varint + 1 byte nbStoredStreams varint
+    // + ceil(nbNodes / 8) bytes trt bitpack
+    // + ceil(nbNodes * tridBits / 8) bytes standard trID bitpack.
+    const size_t trtBytes = (info.nodes.size() + 7) / 8;
+    const size_t tridBits = static_cast<size_t>(
+            ZL_StandardTransformID_numBits(info.formatVersion));
+    const size_t tridBytes      = (info.nodes.size() * tridBits + 7) / 8;
+    const size_t trhBitmapPos   = info.chunkOffset + 2 + trtBytes + tridBytes;
+    const size_t trhBitmapBytes = (info.nodes.size() + 7) / 8;
+
+    for (size_t i = 0; i < info.nodes.size(); ++i) {
+        const bool bit = (static_cast<uint8_t>(baseline[trhBitmapPos + i / 8])
+                          >> (i % 8))
+                & 1u;
+        ASSERT_EQ(bit, info.nodes[i].trhSize > 0);
+    }
+
+    size_t varintInsertPos = trhBitmapPos + trhBitmapBytes;
+    size_t thInsertOffset  = 0;
+    for (size_t j = 0; j < tokIdx; ++j) {
+        if (info.nodes[j].trhSize > 0) {
+            while ((static_cast<uint8_t>(baseline[varintInsertPos]) & 0x80u)
+                   != 0) {
+                ++varintInsertPos;
+            }
+            ++varintInsertPos;
+            thInsertOffset += info.nodes[j].trhSize;
+        }
+    }
+
+    const size_t thStreamPos = info.chunkOffset + info.chunkHeaderSize;
+    patched                  = baseline;
+    // Set bit tokIdx in trhSizes bitmap and insert varint 0x00 (size 0+1 = 1).
+    patched[trhBitmapPos + tokIdx / 8] = static_cast<char>(
+            static_cast<uint8_t>(patched[trhBitmapPos + tokIdx / 8])
+            | static_cast<uint8_t>(1u << (tokIdx % 8)));
+    patched.insert(varintInsertPos, 1, static_cast<char>(0x00));
+    // Insert the 1-byte codec header payload into thstream (shifted by +1).
+    patched.insert(
+            thStreamPos + 1 + thInsertOffset, 1, static_cast<char>(headerByte));
+
+    // Recompute the chunk's XXH3 compressed checksum (chunk grew by 2 bytes).
+    const size_t newChunkSize = info.chunkSize + 2;
+    const size_t newCkPos     = info.chunkOffset + newChunkSize - 4;
+    const uint32_t newCk      = static_cast<uint32_t>(
+            XXH3_64bits(patched.data() + info.chunkOffset, newChunkSize - 4));
+    ZL_writeCE32(&patched[newCkPos], newCk);
+
+    ParsedSingleChunkHeader check;
+    ASSERT_NO_FATAL_FAILURE(parseSingleChunkHeader(patched, check));
+    ASSERT_EQ(check.totalTHSize, info.totalTHSize + 1);
+    ASSERT_EQ(check.nodes[tokIdx].trpid.trid, expectedTrid);
+    ASSERT_EQ(check.nodes[tokIdx].trhSize, 1u);
+    ASSERT_EQ(
+            static_cast<uint8_t>(
+                    patched[check.chunkOffset + check.chunkHeaderSize
+                            + check.nodes[tokIdx].trhStart]),
+            headerByte);
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesTokenizeFramesWithNonEmptyCodecHeader)
+{
+    // Protects CPU/GPU parity when a checksum-valid tokenize_numeric or
+    // tokenize_fixed node carries a non-empty codec header, which core's
+    // DI_tokenize ignores. Fails if the GPU planner reports corruption, if
+    // binding rejects the run to CPU fallback, or if GPU output differs from
+    // CPU ZL_DCtx_decompress.
+    std::vector<uint32_t> values;
+    values.reserve(32);
+    for (size_t i = 0; i < 8; ++i) {
+        values.push_back(10u);
+        values.push_back(20u);
+        values.push_back(10u);
+        values.push_back(30u);
+    }
+    const size_t size = values.size() * sizeof(uint32_t);
+
+    for (const bool fixed : { false, true }) {
+        SCOPED_TRACE(fixed ? "tokenize_fixed" : "tokenize_numeric");
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        compressor.setParameter(
+                CParam::StoreOnExpansion, ZL_TernaryParam_disable);
+        compressor.setParameter(
+                CParam::CompressedChecksum, ZL_TernaryParam_enable);
+        compressor.setParameter(
+                CParam::ContentChecksum, ZL_TernaryParam_enable);
+        const GraphID tokenize     = fixed
+                    ? nodes::TokenizeStruct{}(
+                          compressor, graphs::Store{}(), graphs::Store{}())
+                    : nodes::TokenizeNumeric{}(
+                          compressor, graphs::Store{}(), graphs::Store{}());
+        const GraphID graph        = fixed
+                       ? nodes::ConvertSerialToStruct{ sizeof(uint32_t) }(
+                          compressor, tokenize)
+                       : nodes::ConvertSerialToNumLE32{}(compressor, tokenize);
+        const std::string baseline = testkit::makeFrameWithGraph(
+                compressor, graph, Input::refSerial(values.data(), size));
+
+        const uint32_t trid = fixed ? ZL_StandardTransformID_tokenize_fixed
+                                    : ZL_StandardTransformID_tokenize_numeric;
+        std::string patched;
+        ASSERT_NO_FATAL_FAILURE(
+                injectTokenizeCodecHeaderByte(baseline, trid, 0x42, patched));
+
+        // Verify CPU core decodes the patched checksum-valid frame cleanly.
+        std::string cpuDecoded(size, '\0');
+        openzl::DCtx cpuDctx;
+        const ZL_Report cpuResult = ZL_DCtx_decompress(
+                cpuDctx.get(),
+                cpuDecoded.data(),
+                cpuDecoded.size(),
+                patched.data(),
+                patched.size());
+        ASSERT_FALSE(ZL_isError(cpuResult))
+                << ZL_ErrorCode_toString(ZL_errorCode(cpuResult));
+        ASSERT_EQ(ZL_validResult(cpuResult), size);
+        ASSERT_EQ(cpuDecoded, bytesOf(values));
+
+        // GPU decode must plan, bind, and decode on GPU with no error or CPU
+        // fallback.
+        ZL_ErrorCode gpuCode = ZL_ErrorCode_no_error;
+        const std::string gpuDecoded =
+                testkit::decompressOnGpu(patched, size, gpuCode);
+        ASSERT_EQ(gpuCode, ZL_ErrorCode_no_error)
+                << ZL_ErrorCode_toString(gpuCode);
+        EXPECT_EQ(gpuDecoded, cpuDecoded);
+    }
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)
