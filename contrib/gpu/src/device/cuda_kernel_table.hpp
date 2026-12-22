@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda_mode.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 
@@ -12,6 +13,7 @@ namespace openzl::gpu {
 /// kernels.
 DeviceKernelTable cudaKernelTable(
         const CudaDeviceOptions& options = {},
-        bool transposeSplitWideStores    = false);
+        bool transposeSplitWideStores    = false,
+        DeltaCudaMode deltaMode          = DeltaCudaMode::portable);
 
 } // namespace openzl::gpu

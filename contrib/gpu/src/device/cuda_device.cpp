@@ -5,6 +5,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <new>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/delta/decode_delta_cuda_mode.hpp"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
 #include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
@@ -35,20 +37,20 @@ void clearLastError()
     (void)cudaGetLastError();
 }
 
-#if CUDART_VERSION >= 12090
-bool supportsTransposeSplitWideStores(int ordinal)
+template <auto Query>
+auto kernelFeatureForDevice(int ordinal)
 {
-    static auto& cache = *new detail::CudaCapabilityCache();
-    return cache.supports(ordinal, [](int device) {
-        const auto pending   = cudaPeekAtLastError();
-        const auto supported = queryTransposeSplitWideStores(device);
-        if (!supported.has_value() && cudaPeekAtLastError() != pending) {
+    using Feature      = typename decltype(Query(ordinal))::value_type;
+    static auto& cache = *new detail::CudaCapabilityCache<Feature>();
+    return cache.get(ordinal, [](int device) {
+        const auto pending = cudaPeekAtLastError();
+        const auto feature = Query(device);
+        if (!feature.has_value() && cudaPeekAtLastError() != pending) {
             clearLastError();
         }
-        return supported;
+        return feature;
     });
 }
-#endif
 
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
@@ -425,9 +427,7 @@ class CudaDevice final : public Device {
         if (native != nullptr) {
             ZL_ERR_IF_ERR(checkStreamDevice(
                     static_cast<cudaStream_t>(native), ordinal));
-        }
-#if CUDART_VERSION >= 12090
-        if (native == nullptr) {
+        } else {
             const auto pending = cudaPeekAtLastError();
             if (cudaGetDevice(&ordinal) != cudaSuccess) {
                 if (cudaPeekAtLastError() != pending) {
@@ -437,28 +437,40 @@ class CudaDevice final : public Device {
             }
         }
         try {
-            if (supportsTransposeSplitWideStores(ordinal)) {
-                const DeviceKernelTable* wide =
-                        wideKernelsPtr_.load(std::memory_order_acquire);
-                if (wide == nullptr) {
-                    const std::lock_guard<std::mutex> lock(wideKernelsMutex_);
-                    wide = wideKernelsPtr_.load(std::memory_order_relaxed);
-                    if (wide == nullptr) {
-                        wideKernels_ =
-                                std::make_unique<const DeviceKernelTable>(
-                                        cudaKernelTable(options_, true));
-                        wide = wideKernels_.get();
-                        wideKernelsPtr_.store(wide, std::memory_order_release);
+#if CUDART_VERSION >= 12090
+            const bool transposeSplitWideStores =
+                    kernelFeatureForDevice<queryTransposeSplitWideStores>(
+                            ordinal);
+#else
+            constexpr bool transposeSplitWideStores = false;
+#endif
+            const auto deltaMode =
+                    kernelFeatureForDevice<queryDeltaCudaMode>(ordinal);
+            const unsigned key = (transposeSplitWideStores ? 1u : 0u)
+                    | (static_cast<unsigned>(deltaMode) << 1);
+            if (key != 0) {
+                auto& entry = specializedKernels_[key - 1];
+                const DeviceKernelTable* table =
+                        entry.published.load(std::memory_order_acquire);
+                if (table == nullptr) {
+                    const std::lock_guard<std::mutex> lock(
+                            specializedKernelsMutex_);
+                    table = entry.published.load(std::memory_order_relaxed);
+                    if (table == nullptr) {
+                        entry.table = std::make_unique<const DeviceKernelTable>(
+                                cudaKernelTable(
+                                        options_,
+                                        transposeSplitWideStores,
+                                        deltaMode));
+                        table = entry.table.get();
+                        entry.published.store(table, std::memory_order_release);
                     }
                 }
-                kernels = wide;
+                kernels = table;
             }
         } catch (const std::bad_alloc&) {
             // The baseline table decodes every run, so keep it on OOM.
         }
-#else
-        (void)kernels;
-#endif
         return ZL_returnSuccess();
     }
 
@@ -636,12 +648,15 @@ class CudaDevice final : public Device {
     }
 
    private:
-    [[maybe_unused]] const CudaDeviceOptions options_;
-#if CUDART_VERSION >= 12090
-    std::mutex wideKernelsMutex_;
-    std::atomic<const DeviceKernelTable*> wideKernelsPtr_{ nullptr };
-    std::unique_ptr<const DeviceKernelTable> wideKernels_;
-#endif
+    struct SpecializedKernelTable {
+        std::atomic<const DeviceKernelTable*> published{ nullptr };
+        std::unique_ptr<const DeviceKernelTable> table;
+    };
+
+    const CudaDeviceOptions options_;
+    std::mutex specializedKernelsMutex_;
+    // Two Transpose choices for each Delta mode, excluding the base table.
+    std::array<SpecializedKernelTable, 5> specializedKernels_{};
 };
 
 } // namespace
