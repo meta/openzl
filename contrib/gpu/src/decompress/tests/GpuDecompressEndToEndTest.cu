@@ -1918,7 +1918,7 @@ TEST(GpuDecompressEndToEndTest,
 {
     // Protects the default match resolution of zstd: a 1 MiB frame resolves
     // its matches by pointer jumping, so a device with default options
-    // requests about 5 bytes more per decompressed zstd byte from its memory
+    // requests about 4 bytes more per decompressed zstd byte from its memory
     // provider than serial execution. The test fails if the default changes,
     // or if a serial decode reserves the pointer-jump state.
     const std::string values = test::makeCompressibleBytes(1 << 20, 5);
@@ -1935,7 +1935,8 @@ TEST(GpuDecompressEndToEndTest,
             { .zstdMatchResolution = ZstdMatchResolution::pointerJump });
 
     EXPECT_EQ(byDefault, jump);
-    EXPECT_GE(jump, serial + 5 * values.size());
+    EXPECT_GE(jump, serial + 4 * values.size());
+    EXPECT_LT(jump, serial + 5 * values.size());
 }
 
 TEST(GpuDecompressEndToEndTest, ReportsEachCorruptZstdFrame)

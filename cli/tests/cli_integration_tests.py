@@ -802,8 +802,6 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(result, 0)
 
     def test_version_and_short_version_are_identical(self):
-        import subprocess
-
         version_out = subprocess.check_output(
             f"{command_utils.CLI_CPP} --version", shell=True
         ).decode()

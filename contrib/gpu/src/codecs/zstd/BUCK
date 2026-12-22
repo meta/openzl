@@ -59,6 +59,7 @@ cpp_library(
     headers = relative_headers([
         "zstd_decode_kernels.cuh",
         "zstd_device.cuh",
+        "zstd_huf_sync.cuh",
     ]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],

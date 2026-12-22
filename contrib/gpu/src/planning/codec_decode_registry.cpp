@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 
+#include "contrib/gpu/src/codecs/bitunpack/plan_bitunpack_output.hpp"
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
 #include "contrib/gpu/src/codecs/delta/plan_delta_output.hpp"
@@ -59,6 +60,7 @@ constexpr auto kRegistry = [] {
                                                    planZigzagOutputs };
     registry[ZL_StandardTransformID_divide_by] = { kDivideByMinFormatVersion,
                                                    planDivideByOutputs };
+    registry[ZL_StandardTransformID_bitunpack] = { 6, planBitunpackOutputs };
     registry[ZL_StandardTransformID_zstd]      = { 3,
                                                    planZstdOutputs,
                                                    kZstdInputPrefixMax };

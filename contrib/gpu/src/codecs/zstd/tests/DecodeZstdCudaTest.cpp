@@ -318,8 +318,8 @@ TEST(DecodeZstdCudaTest, PointerJumpingFromSixteenKiBIsTheDefault)
             serial,
             zstdDecodeDeviceScratchBytes(1, zstdFrameScratchBudget(300000))
                     + sizeof(ZstdFrameStatus));
-    // About 5 bytes per content byte of the run.
-    EXPECT_GE(jump, serial + 5 * 300000);
+    // Jump scratch includes a 4-byte pointer per output byte.
+    EXPECT_GE(jump, serial + 4 * 300000);
 }
 
 } // namespace
