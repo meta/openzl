@@ -2,10 +2,14 @@
 
 #include <google/protobuf/util/message_differencer.h>
 #include <gtest/gtest.h>
-#if ZL_FBCODE_IS_RELEASE
-#    include "openzl/prod/tools/protobuf/tests/test_schema.pb.h"
+#if defined(ZL_IS_FBCODE) && (ZL_IS_FBCODE == 1)
+#    if ZL_FBCODE_IS_RELEASE
+#        include "openzl/prod/tools/protobuf/tests/test_schema.pb.h"
+#    else
+#        include "openzl/dev/tools/protobuf/tests/test_schema.pb.h"
+#    endif
 #else
-#    include "openzl/dev/tools/protobuf/tests/test_schema.pb.h"
+#    include "tools/protobuf/tests/test_schema.pb.h"
 #endif
 #include "openzl/cpp/Compressor.hpp"
 #include "tools/protobuf/ProtoDeserializer.h"
@@ -104,4 +108,75 @@ TEST(TestProtoSerializer, CustomCompressor)
             google::protobuf::util::MessageDifferencer::Equivalent(
                     obj, destored));
     EXPECT_NE(stored.size(), serialized.size());
+}
+
+TEST(TestProtoSerializer, EmptyMessageRoundTrip)
+{
+    TestSchema empty;
+    ProtoSerializer serializer;
+    ProtoDeserializer deserializer;
+
+    auto serialized   = serializer.serialize(empty);
+    auto deserialized = deserializer.deserialize<TestSchema>(serialized);
+    EXPECT_TRUE(
+            google::protobuf::util::MessageDifferencer::Equals(
+                    empty, deserialized));
+}
+
+TEST(TestProtoSerializer, NestedEmptyAndPopulatedMessagesRoundTrip)
+{
+    TestSchema obj;
+    obj.mutable_optional_nested(); // explicitly present empty submessage
+    obj.add_repeated_nested();     // empty element 0
+    obj.add_repeated_nested()->set_optional_int32(42);
+    obj.add_repeated_nested(); // empty element 2
+    obj.add_repeated_nested()->set_optional_int32(-7);
+
+    ProtoSerializer serializer;
+    ProtoDeserializer deserializer;
+
+    auto serialized   = serializer.serialize(obj);
+    auto deserialized = deserializer.deserialize<TestSchema>(serialized);
+    EXPECT_TRUE(
+            google::protobuf::util::MessageDifferencer::Equals(
+                    obj, deserialized));
+}
+
+TEST(TestProtoSerializer, TrainingInputsEmitStopSentinelInFieldIdStream)
+{
+    auto obj = genTestSchema();
+    ProtoSerializer serializer;
+    auto inputs = serializer.getTrainingInputs(obj);
+
+    ASSERT_EQ(inputs.size(), kNumInputs);
+    const auto& fieldIds = inputs.at(static_cast<size_t>(InputType::FIELD_ID));
+    ASSERT_EQ(fieldIds.type(), openzl::Type::Numeric);
+    ASSERT_EQ(fieldIds.eltWidth(), sizeof(uint32_t));
+    ASSERT_GT(fieldIds.numElts(), 0u);
+
+    const auto* ids = static_cast<const uint32_t*>(fieldIds.ptr());
+    // Root message + 1 optional nested + 4 repeated nested = 6 kStop sentinels.
+    size_t stopCount = 0;
+    for (size_t i = 0; i < fieldIds.numElts(); ++i) {
+        if (ids[i] == kStop) {
+            ++stopCount;
+        }
+    }
+    EXPECT_EQ(stopCount, 6u);
+    EXPECT_EQ(ids[fieldIds.numElts() - 1], kStop);
+}
+
+TEST(TestProtoSerializer, UnknownFieldIdThrows)
+{
+    TestSchema obj;
+    obj.set_optional_int32(123); // field number 1, absent from NestedSchema
+
+    ProtoSerializer serializer;
+    ProtoDeserializer deserializer;
+    auto serialized = serializer.serialize(obj);
+
+    NestedSchema wrongSchema;
+    EXPECT_THROW(
+            deserializer.deserialize(serialized, wrongSchema),
+            std::runtime_error);
 }

@@ -19,18 +19,17 @@ using CPPType         = google::protobuf::FieldDescriptor::CppType;
 enum class InputType {
     INVALID      = -1,
     FIELD_ID     = 0,
-    FIELD_TYPE   = 1,
-    FIELD_LENGTH = 2,
-    INT32        = 3,
-    INT64        = 4,
-    UINT32       = 5,
-    UINT64       = 6,
-    FLOAT        = 7,
-    DOUBLE       = 8,
-    BOOL         = 9,
-    ENUM         = 10,
-    STRING       = 11,
-    MAX          = 11 // keep last
+    FIELD_LENGTH = 1,
+    INT32        = 2,
+    INT64        = 3,
+    UINT32       = 4,
+    UINT64       = 5,
+    FLOAT        = 6,
+    DOUBLE       = 7,
+    BOOL         = 8,
+    ENUM         = 9,
+    STRING       = 10,
+    MAX          = 10 // keep last
 };
 constexpr size_t kNumInputs = (int)InputType::MAX + 1;
 
@@ -42,6 +41,8 @@ constexpr std::array<InputType, CPPType::MAX_CPPTYPE + 1> CPPTypeToInputType = {
     InputType::UINT64,  InputType::DOUBLE, InputType::FLOAT,  InputType::BOOL,
     InputType::ENUM,    InputType::STRING, InputType::INVALID
 };
+// Sentinel written to FIELD_ID to mark the end of a message. Protobuf field
+// numbers are strictly >= 1, so 0 is guaranteed not to collide with any field.
 constexpr uint32_t kStop = 0;
 
 /**
@@ -58,10 +59,6 @@ auto call(const InputType& t, Func&& f, Args&&... args)
     switch (t) {
         case InputType::FIELD_ID:
             return f.template operator()<InputType::FIELD_ID>(
-                    std::forward<Args>(args)...);
-            break;
-        case InputType::FIELD_TYPE:
-            return f.template operator()<InputType::FIELD_TYPE>(
                     std::forward<Args>(args)...);
             break;
         case InputType::FIELD_LENGTH:
