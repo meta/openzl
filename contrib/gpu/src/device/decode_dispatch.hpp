@@ -47,6 +47,13 @@ ZL_Report chooseDecodeShards(
         poly::span<const CodecRunInfo> runs,
         std::vector<DecodeShard>& shards);
 
+/// Selects a kernel from @p table's decode table for each run and groups runs
+/// with the same kernel into a shard.
+ZL_Report chooseDecodeShards(
+        const DeviceKernelTable& table,
+        poly::span<const CodecRunInfo> runs,
+        std::vector<DecodeShard>& shards);
+
 /**
  * Enqueues a batch decode with @p kernel's @c DecodeKernel::launch on
  * @p stream. Empty @p descriptors_h is a no-op.

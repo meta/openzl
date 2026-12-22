@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -67,7 +68,8 @@ Result<DecodeInfo> buildDecodeInfo(
 struct PlannedShard {
     /// Wave index in @c WorkSchedule::waves.
     size_t wave = 0;
-    /// Kernel from the device table; lives as long as the device.
+    /// Kernel from the table used to plan the decode; that table must outlive
+    /// this shard.
     const DecodeKernel* kernel = nullptr;
     /// Codec runs in this shard, in wave order.
     std::vector<PlannedCodecRunIndex> codecRuns;
@@ -91,7 +93,7 @@ struct PlannedShard {
  * accepts a run, a kernel @c measure error, or @c allocation on host OOM.
  */
 Result<std::vector<PlannedShard>> planDecodeShards(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const WorkSchedule& schedule,
         const DecodeInfo& info);
 

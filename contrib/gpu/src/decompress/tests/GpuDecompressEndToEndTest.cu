@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <string>
@@ -339,6 +340,58 @@ TEST(GpuDecompressEndToEndTest, DecodesTokenizeFramesWithNonEmptyCodecHeader)
         ASSERT_EQ(gpuCode, ZL_ErrorCode_no_error)
                 << ZL_ErrorCode_toString(gpuCode);
         EXPECT_EQ(gpuDecoded, cpuDecoded);
+    }
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
+{
+    for (int width : { 2, 4, 8, 17 }) {
+        SCOPED_TRACE(width);
+        const size_t recordBytes = static_cast<size_t>(width);
+        const size_t shortBytes  = 17 * recordBytes;
+        const size_t longBytes   = 8193 * recordBytes;
+        std::string values(shortBytes + longBytes, '\0');
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<char>((37 * i) ^ (i / 128));
+        }
+
+        Compressor compressor;
+        compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+        const GraphID transpose = testkit::transposeSplit(
+                compressor,
+                std::vector<GraphID>(recordBytes, graphs::Store{}()));
+        const GraphID graph =
+                nodes::ConvertSerialToStruct(width)(compressor, transpose);
+        const auto frame = testkit::makeMultiChunkFrame(
+                compressor,
+                { { shortBytes, graph }, { longBytes, graph } },
+                Input::refSerial(values));
+
+        const auto codecs = testkit::standardCodecsPerChunk(frame);
+        ASSERT_EQ(codecs.size(), 2u);
+        for (const auto& chunk : codecs) {
+            ASSERT_EQ(
+                    std::count(
+                            chunk.begin(),
+                            chunk.end(),
+                            ZL_StandardTransformID_transpose_split),
+                    1);
+        }
+
+        const auto cpuDecoded = openzl::DCtx{}.decompressSerial(frame);
+        ASSERT_EQ(cpuDecoded, values);
+        ZL_ErrorCode code = ZL_ErrorCode_no_error;
+        auto decoded = testkit::decompressOnGpu(frame, cpuDecoded.size(), code);
+        EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        if (code == ZL_ErrorCode_no_error) {
+            EXPECT_EQ(decoded, cpuDecoded);
+        }
+        decoded = testkit::decompressHostFrameOnGpu(
+                frame, cpuDecoded.size(), code);
+        EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        if (code == ZL_ErrorCode_no_error) {
+            EXPECT_EQ(decoded, cpuDecoded);
+        }
     }
 }
 

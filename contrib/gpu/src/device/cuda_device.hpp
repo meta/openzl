@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -9,7 +10,7 @@
 
 namespace openzl::gpu {
 
-/** Settings of a CUDA device. They fix its kernel table at creation. */
+/** Settings fixed when a CUDA device handle is created. */
 struct CudaDeviceOptions {
     /**
      * How the zstd block pipeline copies matches. The default,
@@ -29,7 +30,8 @@ struct CudaDeviceOptions {
  *
  * The caller makes the right device current and passes streams that belong to
  * it. Creation and destruction do not access the CUDA runtime. Operations
- * never change the current device.
+ * never change the current device. Stream binding selects the kernel table for
+ * the current CUDA device.
  *
  * All devices of the process share one private memory pool for each CUDA
  * device. The first allocation on a CUDA device creates its pool, and the

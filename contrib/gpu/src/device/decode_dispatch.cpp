@@ -65,6 +65,14 @@ ZL_Report chooseDecodeShards(
     return ZL_returnSuccess();
 }
 
+ZL_Report chooseDecodeShards(
+        const DeviceKernelTable& table,
+        poly::span<const CodecRunInfo> runs,
+        std::vector<DecodeShard>& shards)
+{
+    return chooseDecodeShards(table.decode, runs, shards);
+}
+
 ZL_Report launchBatchWith(
         const DecodeKernel& kernel,
         const BatchChoices& choices,

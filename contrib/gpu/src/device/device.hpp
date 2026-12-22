@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -58,6 +59,12 @@ class Stream {
         return native_;
     }
 
+    /// The immutable kernel table selected when this stream was bound.
+    const DeviceKernelTable& kernelTable() const noexcept
+    {
+        return *kernels_;
+    }
+
     /**
      * Copies every region to host memory and waits for the copies to finish.
      *
@@ -74,8 +81,7 @@ class Stream {
      * Enqueues a batch decode with @p kernel on this stream and returns
      * without waiting for the device. Empty @p descriptors_h is a no-op.
      *
-     * @p kernel must come from this device's @c chooseDecodeShards or
-     * @c utilityKernel.
+     * @p kernel comes from the kernel table used to plan the decode.
      * @p scratch_d must hold @p scratchBytes bytes laid out per
      * @c BatchChoices, and @p failure holds the failure word and the frame
      * status array, as @c DecodeKernel::launch describes. @p descriptors_h may
@@ -217,13 +223,16 @@ class Stream {
    private:
     friend class Device;
 
-    Stream(Device& device, void* native) noexcept
-            : device_{ &device }, native_{ native }
+    Stream(Device& device,
+           void* native,
+           const DeviceKernelTable& kernels) noexcept
+            : device_{ &device }, native_{ native }, kernels_{ &kernels }
     {
     }
 
     Device* device_;
     void* native_;
+    const DeviceKernelTable* kernels_;
 };
 
 /**
@@ -246,26 +255,34 @@ class Device {
     Device& operator=(Device&&)      = delete;
     virtual ~Device()                = default;
 
-    /// The runtime's default stream, which always belongs to this device.
+    /// The default stream with the device's baseline kernel table.
     Stream defaultStream() noexcept
     {
-        return Stream{ *this, nullptr };
+        return Stream{ *this, nullptr, kernels_ };
     }
 
     /**
-     * Wraps @p native, a stream of this device's runtime, in @p stream.
+     * Wraps @p native in @p stream and binds its kernel table for planning.
      *
      * @param native The runtime's native stream handle, or NULL for the
      * default stream.
      * @param stream Receives the stream on success, and is unchanged on error.
-     * @returns Success, or @c parameter_invalid if the runtime reports that
-     * @p native belongs to another device.
+     * @returns Success, @c parameter_invalid if the runtime reports that
+     * @p native is invalid or belongs to another device, or a runtime error if
+     * stream validation fails.
      */
     ZL_Report wrapStream(void* native, std::optional<Stream>& stream);
 
+    /// The baseline table for planning without a bound stream.
+    const DeviceKernelTable& kernelTable() const noexcept
+    {
+        return kernels_;
+    }
+
     /**
-     * Selects the first accepting kernel in this device's table for each run
-     * and groups runs by kernel into shards (see @c chooseDecodeShards).
+     * Selects the first accepting kernel in the baseline table for each run
+     * and groups runs by kernel. Plans for a bound stream use its table
+     * instead.
      *
      * Reads no device memory. Returned kernel pointers remain valid for the
      * lifetime of this @c Device.
@@ -295,6 +312,16 @@ class Device {
      * The default accepts every stream, for runtimes that cannot tell.
      */
     virtual ZL_Report doCheckStream(void* native);
+
+    /**
+     * Validates @p native and optionally selects an immutable kernel table
+     * that will outlive the wrapped stream and any plans built from it.
+     * @p kernels starts as the baseline table; @p native may be null.
+     * The default keeps that table and checks non-null streams.
+     */
+    virtual ZL_Report doBindStream(
+            void* native,
+            const DeviceKernelTable*& kernels);
 
     // The runtime's operations. The public method of the same name, on
     // @c Stream or on this class, checks the arguments and then calls it.
@@ -344,8 +371,7 @@ class Device {
    private:
     friend class Stream;
 
-    DecodeKernelTable decodeKernels_;
-    UtilityKernelTable utilityKernels_;
+    DeviceKernelTable kernels_;
 };
 
 } // namespace openzl::gpu

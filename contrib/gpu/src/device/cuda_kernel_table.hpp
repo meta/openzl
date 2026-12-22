@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -9,6 +10,8 @@ namespace openzl::gpu {
 
 /// The CUDA runtime's kernels for each standard codec, and its utility
 /// kernels.
-DeviceKernelTable cudaKernelTable(const CudaDeviceOptions& options = {});
+DeviceKernelTable cudaKernelTable(
+        const CudaDeviceOptions& options = {},
+        bool transposeSplitWideStores    = false);
 
 } // namespace openzl::gpu

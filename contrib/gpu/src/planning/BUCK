@@ -34,6 +34,7 @@ cpp_library(
         "../codecs/divide_by:plan_divide_by_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
         "../codecs/tokenize:plan_tokenize_output",
+        "../codecs/transpose_split:plan_transpose_split_output",
         "../codecs/zigzag:plan_zigzag_output",
         "../codecs/zigzag:zigzag",
         "../codecs/zstd:plan_zstd_output",

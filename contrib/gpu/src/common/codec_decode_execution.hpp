@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -386,6 +387,14 @@ using UtilityKernelTable = std::array<
 struct DeviceKernelTable {
     DecodeKernelTable decode{};
     UtilityKernelTable utility{};
+
+    /// The utility kernel of @p kind, or null if this table does not have it.
+    const DecodeKernel* utilityKernel(UtilityKernel kind) const
+    {
+        const std::optional<DecodeKernel>& kernel =
+                utility.at(static_cast<size_t>(kind));
+        return kernel.has_value() ? &*kernel : nullptr;
+    }
 
     /// The entry of @p kind in @c utility.
     std::optional<DecodeKernel>& operator[](UtilityKernel kind)

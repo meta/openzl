@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #pragma once
 
@@ -45,8 +46,8 @@ namespace openzl::gpu {
  *
  * Contains no device addresses, so callers can reuse it across multiple
  * launches with different device copies of the same chunks. Staged transform
- * headers referenced by @c info and the @c Device used during planning must
- * outlive this object.
+ * headers referenced by @c info and the @c DeviceKernelTable used during
+ * planning must outlive this object.
  */
 struct PlannedDecode {
     DecodePlan plan;
@@ -103,13 +104,14 @@ struct ChunkChecksums {
 };
 
 /**
- * Plans, schedules, and lays out stream storage for @p chunks on @p device.
+ * Plans, schedules, and lays out stream storage for @p chunks using @p kernels.
  *
  * Selects a kernel for every codec run and measures each shard without
  * allocating device memory. Batch scratch is sized later by
  * @c mergeDecodeShards.
  *
- * @param device Target device; must outlive the returned @c PlannedDecode.
+ * @param kernels Target kernel table; must outlive the returned @c
+ * PlannedDecode.
  * @param chunks Prepared chunks for one or more frames.
  * @param checksums Empty, or the checksums of each chunk. Each check reports
  * at its chunk's stage in core's decode order (see @c reportRankOf), so the
@@ -121,17 +123,28 @@ struct ChunkChecksums {
  * @p chunks when planning fails on a specific chunk, or @c chunks.size()
  * otherwise.
  * @returns The planned decode, @c temporaryLibraryLimitation if no kernel
- * accepts a run, the device has no kernel for a checksum, or a content check
- * has a chunk with more than one output, @c srcSize_tooSmall for a chunk
+ * accepts a run, the kernel table has no kernel for a checksum, or a content
+ * check has a chunk with more than one output, @c srcSize_tooSmall for a chunk
  * shorter than its checksums, @c logicError if @p checksums is not empty and
  * does not have one entry for each chunk, @c allocation on host OOM, or the
  * first planning, scheduling, binding, storage, or layout error.
  */
 Result<PlannedDecode> planDecodeExecution(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums = {},
         size_t* failedChunk                        = nullptr);
+
+/// Plans using the device's baseline table when no stream is bound.
+inline Result<PlannedDecode> planDecodeExecution(
+        const Device& device,
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums = {},
+        size_t* failedChunk                        = nullptr)
+{
+    return planDecodeExecution(
+            device.kernelTable(), chunks, checksums, failedChunk);
+}
 
 /// Identifies one shard within a list of planned decodes.
 struct ShardRef {
@@ -155,7 +168,8 @@ struct ShardPlacement {
  * in the same wave.
  */
 struct MergedBatch {
-    /// Kernel from the device table; lives as long as the device.
+    /// Kernel from the table used to plan the decode; that table must outlive
+    /// this batch.
     const DecodeKernel* kernel = nullptr;
     /// Contributing shards in decode order.
     std::vector<ShardRef> shards;

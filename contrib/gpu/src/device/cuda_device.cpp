@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include "contrib/gpu/src/device/cuda_device.hpp"
 
@@ -11,6 +12,8 @@
 #include <new>
 #include <vector>
 
+#include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
+#include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "openzl/common/errors_internal.h"
@@ -31,6 +34,21 @@ void clearLastError()
 {
     (void)cudaGetLastError();
 }
+
+#if CUDART_VERSION >= 12090
+bool supportsTransposeSplitWideStores(int ordinal)
+{
+    static auto& cache = *new detail::CudaCapabilityCache();
+    return cache.supports(ordinal, [](int device) {
+        const auto pending   = cudaPeekAtLastError();
+        const auto supported = queryTransposeSplitWideStores(device);
+        if (!supported.has_value() && cudaPeekAtLastError() != pending) {
+            clearLastError();
+        }
+        return supported;
+    });
+}
+#endif
 
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
@@ -394,18 +412,61 @@ ZL_Report joinOnCurrentDevice(
 class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
-            : Device(cudaKernelTable(options))
+            : Device(cudaKernelTable(options)), options_(options)
     {
     }
 
    protected:
-    ZL_Report doCheckStream(void* native) override
+    ZL_Report doBindStream(void* native, const DeviceKernelTable*& kernels)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        int ordinal = 0;
+        if (native != nullptr) {
+            ZL_ERR_IF_ERR(checkStreamDevice(
+                    static_cast<cudaStream_t>(native), ordinal));
+        }
+#if CUDART_VERSION >= 12090
+        if (native == nullptr) {
+            const auto pending = cudaPeekAtLastError();
+            if (cudaGetDevice(&ordinal) != cudaSuccess) {
+                if (cudaPeekAtLastError() != pending) {
+                    clearLastError();
+                }
+                return ZL_returnSuccess();
+            }
+        }
+        try {
+            if (supportsTransposeSplitWideStores(ordinal)) {
+                const DeviceKernelTable* wide =
+                        wideKernelsPtr_.load(std::memory_order_acquire);
+                if (wide == nullptr) {
+                    const std::lock_guard<std::mutex> lock(wideKernelsMutex_);
+                    wide = wideKernelsPtr_.load(std::memory_order_relaxed);
+                    if (wide == nullptr) {
+                        wideKernels_ =
+                                std::make_unique<const DeviceKernelTable>(
+                                        cudaKernelTable(options_, true));
+                        wide = wideKernels_.get();
+                        wideKernelsPtr_.store(wide, std::memory_order_release);
+                    }
+                }
+                kernels = wide;
+            }
+        } catch (const std::bad_alloc&) {
+            // The baseline table decodes every run, so keep it on OOM.
+        }
+#else
+        (void)kernels;
+#endif
+        return ZL_returnSuccess();
+    }
+
+    static ZL_Report checkStreamDevice(cudaStream_t stream, int& currentDevice)
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
         int streamDevice         = 0;
-        int currentDevice        = 0;
-        cudaError_t const result = cudaStreamGetDevice(
-                static_cast<cudaStream_t>(native), &streamDevice);
+        cudaError_t const result = cudaStreamGetDevice(stream, &streamDevice);
         if (result != cudaSuccess) {
             clearLastError();
             // Other failures, such as a driver older than CUDA 12.8, are not
@@ -573,6 +634,14 @@ class CudaDevice final : public Device {
     {
         return joinOnCurrentDevice(static_cast<cudaStream_t>(native), branches);
     }
+
+   private:
+    [[maybe_unused]] const CudaDeviceOptions options_;
+#if CUDART_VERSION >= 12090
+    std::mutex wideKernelsMutex_;
+    std::atomic<const DeviceKernelTable*> wideKernelsPtr_{ nullptr };
+    std::unique_ptr<const DeviceKernelTable> wideKernels_;
+#endif
 };
 
 } // namespace

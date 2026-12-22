@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include "contrib/gpu/src/execution/decode_binding.hpp"
 
@@ -9,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/device/decode_dispatch.hpp"
 #include "openzl/common/errors_internal.h"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/zl_data.h"
@@ -132,14 +134,14 @@ Result<DecodeInfo> buildInfo(
 }
 
 /**
- * For each wave, gives the info of its runs to the device in plan order,
- * and turns the shards that the device chooses into plan indexes.
+ * For each wave, describes its runs in plan order and turns the selected
+ * shards into plan indexes.
  *
- * @c Device::chooseDecodeShards returns positions in the list it received, so
+ * @c chooseDecodeShards returns positions in the list it received, so
  * @c waveRuns keeps the plan index of each position.
  */
 Result<std::vector<PlannedShard>> planShards(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const WorkSchedule& schedule,
         const DecodeInfo& info)
 {
@@ -157,7 +159,7 @@ Result<std::vector<PlannedShard>> planShards(
             waveInfo.push_back(info.codecRuns.at(index));
         }
         std::vector<DecodeShard> chosen;
-        ZL_ERR_IF_ERR(device.chooseDecodeShards(waveInfo, chosen));
+        ZL_ERR_IF_ERR(chooseDecodeShards(kernels, waveInfo, chosen));
         for (const DecodeShard& shard : chosen) {
             // NULLSAFECLANG does not see the check in ZL_ERR_IF_NULL, because
             // that macro compares copies of its operands.
@@ -427,13 +429,13 @@ Result<DecodeInfo> buildDecodeInfo(
 }
 
 Result<std::vector<PlannedShard>> planDecodeShards(
-        const Device& device,
+        const DeviceKernelTable& kernels,
         const WorkSchedule& schedule,
         const DecodeInfo& info)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     try {
-        return planShards(device, schedule, info);
+        return planShards(kernels, schedule, info);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation);
     }

@@ -346,5 +346,33 @@ TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
     EXPECT_TRUE(launched().empty());
 }
 
+TEST_F(DecodeDispatchTest, DispatchesAndLooksUpUtilitiesFromDeviceKernelTable)
+{
+    // Protects DeviceKernelTable dispatch and utility lookup without linking
+    // device:device. Fails if either symbol moves back to device:device or
+    // returns the wrong kernel.
+    DeviceKernelTable table{};
+    table.decode[kSupportedTransform]        = { kFast, kFallback };
+    table[UtilityKernel::compressedChecksum] = kFast;
+
+    const std::vector<CodecRunInfo> runs{
+        makeRun(0, kSupportedTransform, false),
+        makeRun(1, kSupportedTransform, true),
+    };
+    std::vector<DecodeShard> shards;
+    ASSERT_FALSE(ZL_isError(chooseDecodeShards(table, runs, shards)));
+    const std::vector<std::pair<std::string, std::vector<size_t>>> expected{
+        { "fast", { 0 } },
+        { "fallback", { 1 } },
+    };
+    EXPECT_EQ(describe(shards), expected);
+
+    const DecodeKernel* const compressed =
+            table.utilityKernel(UtilityKernel::compressedChecksum);
+    ASSERT_NE(compressed, nullptr);
+    EXPECT_EQ(compressed->name, std::string{ "fast" });
+    EXPECT_EQ(table.utilityKernel(UtilityKernel::contentChecksum), nullptr);
+}
+
 } // namespace
 } // namespace openzl::gpu

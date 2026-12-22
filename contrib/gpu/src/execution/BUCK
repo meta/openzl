@@ -13,7 +13,10 @@ cpp_library(
     srcs = ["decode_binding.cpp"],
     headers = relative_headers(["decode_binding.hpp"]),
     header_namespace = "",
-    deps = ["../../../..:zstronglib"],
+    deps = [
+        "../../../..:zstronglib",
+        "../device:decode_dispatch",
+    ],
     exported_deps = [
         "../allocation:arena_addresses",
         "../allocation:storage_requirements",
