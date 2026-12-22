@@ -29,9 +29,12 @@ constexpr const char* kName         = "delta_int.cuda";
 constexpr size_t kStateBytesPerTile = 2 * sizeof(uint64_t) + sizeof(uint32_t);
 constexpr size_t kMaxTiles          = 0;
 constexpr size_t kMediumRuns        = 1;
+constexpr size_t kSmallMixRuns      = 2;
+constexpr size_t kDenseExtentRuns   = 3;
 constexpr size_t kTileShift         = 0;
 constexpr size_t kLaunchTiles       = 1;
 constexpr size_t kTailRuns          = 2;
+constexpr size_t kDenseWarpExtents  = 3;
 
 template <bool Tiled>
 using Descriptor = std::conditional_t<Tiled, DeltaExtent, DeltaRange>;
@@ -98,12 +101,22 @@ ZL_Report measureRuns(
                 parameter_invalid);
         size_t n = out.numElts != 0;
         if constexpr (Tiled) {
-            n = deltaExtentCount(deltaTileCount(out.numElts, out.eltWidth));
-        } else if (exceedsBytes(out, deltaSmallRunBytes(out.eltWidth, Mode))) {
-            measure.values[kMaxTiles] = std::max<uint64_t>(
-                    measure.values[kMaxTiles],
-                    deltaTileCount(out.numElts, out.eltWidth));
-            ++measure.values[kMediumRuns];
+            const size_t tiles = deltaTileCount(out.numElts, out.eltWidth);
+            n                  = deltaExtentCount(tiles);
+            if (canUseDenseDeltaWarpExtent(out.numElts, out.eltWidth, Mode)) {
+                ++measure.values[kDenseExtentRuns];
+                measure.values[kMaxTiles] =
+                        std::max<uint64_t>(measure.values[kMaxTiles], tiles);
+            }
+        } else {
+            if (exceedsBytes(out, deltaSmallRunBytes(out.eltWidth, Mode))) {
+                measure.values[kMaxTiles] = std::max<uint64_t>(
+                        measure.values[kMaxTiles],
+                        deltaTileCount(out.numElts, out.eltWidth));
+                ++measure.values[kMediumRuns];
+            }
+            measure.values[kSmallMixRuns] +=
+                    canTileSmallDeltaMixRun(out.numElts, out.eltWidth, Mode);
         }
         ZL_ERR_IF_GT(
                 n, maxDescriptors<Tiled>() - count, temporaryLibraryLimitation);
@@ -117,6 +130,20 @@ ZL_Report measureRuns(
                         stateExtents, measure.scratch.extraBytes),
                 temporaryLibraryLimitation);
     }
+    if constexpr (!Tiled && Mode == DeltaCudaMode::widePackets) {
+        if (count != 0 && count == measure.values[kSmallMixRuns]
+            && count <= kDeltaSmallMixMaxRuns) {
+            // Another shard can supply the medium work. Reserve enough
+            // state for a promoted batch even in an all-short shard.
+            size_t promotedBytes;
+            ZL_ERR_IF(
+                    stateSizeOverflows(
+                            count * kDeltaSmallMixMaxTiles, 1, promotedBytes),
+                    temporaryLibraryLimitation);
+            measure.scratch.extraBytes =
+                    std::max(measure.scratch.extraBytes, promotedBytes);
+        }
+    }
     return ZL_returnSuccess();
 }
 
@@ -126,27 +153,45 @@ ZL_Report chooseLaunch(
         BatchChoices& choices)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    size_t count      = 0;
-    size_t maxTiles   = 0;
-    size_t mediumRuns = 0;
+    size_t count           = 0;
+    size_t maxTiles        = 0;
+    size_t mediumRuns      = 0;
+    size_t smallMixRuns    = 0;
+    size_t denseExtentRuns = 0;
     for (const auto& shard : shards) {
         ZL_ERR_IF_GT(
                 shard.scratch.numDescriptors,
                 maxDescriptors<Tiled>() - count,
                 allocation);
         count += shard.scratch.numDescriptors;
-        if constexpr (!Tiled) {
-            maxTiles = std::max<size_t>(maxTiles, shard.values[kMaxTiles]);
+        maxTiles = std::max<size_t>(maxTiles, shard.values[kMaxTiles]);
+        if constexpr (Tiled) {
+            ZL_ERR_IF_GT(
+                    shard.values[kDenseExtentRuns],
+                    shard.scratch.numDescriptors,
+                    logicError);
+            denseExtentRuns += shard.values[kDenseExtentRuns];
+        } else {
             ZL_ERR_IF_GT(
                     shard.values[kMediumRuns],
                     shard.scratch.numDescriptors,
                     logicError);
             mediumRuns += shard.values[kMediumRuns];
+            ZL_ERR_IF_GT(
+                    shard.values[kSmallMixRuns],
+                    shard.scratch.numDescriptors,
+                    logicError);
+            smallMixRuns += shard.values[kSmallMixRuns];
         }
     }
-    choices                = {};
-    choices.descriptorSize = sizeof(Descriptor<Tiled>);
-    choices.alignment      = alignof(Descriptor<Tiled>);
+    choices                     = {};
+    const bool denseWarpExtents = Tiled
+            && useDenseDeltaWarpExtents(count, denseExtentRuns, maxTiles, Mode);
+    choices.values[kDenseWarpExtents] = denseWarpExtents;
+    choices.descriptorSize =
+            denseWarpExtents ? sizeof(DeltaRange) : sizeof(Descriptor<Tiled>);
+    choices.alignment =
+            denseWarpExtents ? alignof(DeltaRange) : alignof(Descriptor<Tiled>);
     size_t bytes;
     ZL_ERR_IF(
             ZL_overflowMulST(count, choices.descriptorSize, &bytes),
@@ -159,7 +204,8 @@ ZL_Report chooseLaunch(
         const auto shift           = deltaTileShift(maxTiles);
         choices.values[kTileShift] = shift;
         choices.values[kLaunchTiles] =
-                tileSparseDeltaRuns(count, mediumRuns, shift, Mode);
+                tileSparseDeltaRuns(count, mediumRuns, shift, Mode)
+                || tileSmallDeltaMix(count, mediumRuns, smallMixRuns);
         if (!choices.values[kLaunchTiles]
             && tileDeltaTail(count, mediumRuns, Mode)) {
             choices.values[kTailRuns] = mediumRuns;
@@ -176,14 +222,17 @@ ZL_Report chooseLaunch(
     return ZL_returnSuccess();
 }
 
-template <bool Tiled>
+template <bool Tiled, DeltaCudaMode Mode>
 ZL_Report describeRuns(
         const BatchChoices& choices,
         poly::span<const BoundCodecRun> runs,
         poly::span<std::byte> descriptors_h)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    constexpr size_t stride = sizeof(Descriptor<Tiled>);
+    const bool denseWarpExtents =
+            Tiled && choices.values[kDenseWarpExtents] != 0;
+    const size_t stride =
+            denseWarpExtents ? sizeof(DeltaRange) : sizeof(Descriptor<Tiled>);
     ZL_ERR_IF_NE(choices.descriptorSize, stride, logicError);
     for (const auto& run : runs) {
         const auto range = asDeltaRange(run);
@@ -197,13 +246,23 @@ ZL_Report describeRuns(
         const size_t n = Tiled ? deltaExtentCount(deltaTileCount(
                                          range->nbElts, range->eltWidth))
                                : 1;
+        ZL_ERR_IF(
+                denseWarpExtents
+                        && (n != 1
+                            || !canUseDenseDeltaWarpExtent(
+                                    range->nbElts, range->eltWidth, Mode)),
+                logicError);
         ZL_ERR_IF_GT(n, descriptors_h.size() / stride, logicError);
         for (size_t i = 0; i < n; ++i) {
             if constexpr (Tiled) {
-                const DeltaExtent extent{
-                    *range, static_cast<uint32_t>(i * kDeltaTilesPerExtent)
-                };
-                std::memcpy(descriptors_h.data(), &extent, stride);
+                if (denseWarpExtents) {
+                    std::memcpy(descriptors_h.data(), &*range, stride);
+                } else {
+                    const DeltaExtent extent{
+                        *range, static_cast<uint32_t>(i * kDeltaTilesPerExtent)
+                    };
+                    std::memcpy(descriptors_h.data(), &extent, stride);
+                }
             } else {
                 std::memcpy(descriptors_h.data(), &*range, stride);
             }
@@ -231,16 +290,19 @@ ZL_Report launchRuns(
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
-    constexpr size_t stride = sizeof(Descriptor<Tiled>);
-    const size_t bytes      = descriptors_h.size();
-    const size_t count      = bytes / stride;
+    const bool denseWarpExtents =
+            Tiled && choices.values[kDenseWarpExtents] != 0;
+    const size_t stride =
+            denseWarpExtents ? sizeof(DeltaRange) : sizeof(Descriptor<Tiled>);
+    const size_t alignment =
+            denseWarpExtents ? alignof(DeltaRange) : alignof(Descriptor<Tiled>);
+    const size_t bytes = descriptors_h.size();
+    const size_t count = bytes / stride;
     ZL_ERR_IF(
             choices.descriptorSize != stride || bytes % stride != 0
                     || count > maxDescriptors<Tiled>() || bytes > scratchBytes
                     || scratch_d == nullptr
-                    || reinterpret_cast<uintptr_t>(scratch_d)
-                                    % alignof(Descriptor<Tiled>)
-                            != 0,
+                    || reinterpret_cast<uintptr_t>(scratch_d) % alignment != 0,
             parameter_invalid,
             "%s: invalid descriptor scratch",
             kName);
@@ -250,10 +312,27 @@ ZL_Report launchRuns(
             parameter_invalid,
             "%s: invalid tail count",
             kName);
+    bool useDenseWarps = denseWarpExtents;
+    if (denseWarpExtents) {
+        ZL_ERR_IF(
+                Mode != DeltaCudaMode::widePackets
+                        || count < deltaDenseMediumRuns(Mode),
+                parameter_invalid);
+        // Binding supplies the addresses after choose(). An offset batch
+        // keeps tiled execution without another descriptor upload.
+        for (size_t i = 0; i < count; ++i) {
+            DeltaRange run;
+            std::memcpy(&run, descriptors_h.data() + i * stride, stride);
+            if (!hasDenseDeltaWarpAlignment(run)) {
+                useDenseWarps = false;
+                break;
+            }
+        }
+    }
     const size_t tiledDescriptors = tailRuns == 0 ? count : tailRuns;
-    const bool tile =
-            Tiled || choices.values[kLaunchTiles] != 0 || tailRuns != 0;
-    const bool inlineExtents = tile
+    const bool tile               = !useDenseWarps
+            && (Tiled || choices.values[kLaunchTiles] != 0 || tailRuns != 0);
+    const bool inlineExtents = tile && !denseWarpExtents
             && inlineDeltaExtents(tiledDescriptors, tailRuns == 0 ? 0 : count);
     const size_t compactRuns = inlineExtents ? 0 : tailRuns;
     const auto tileShift = static_cast<unsigned>(choices.values[kTileShift]);
@@ -350,13 +429,24 @@ ZL_Report launchRuns(
                         WidePackets,
                         cudaStream);
             } else if constexpr (Tiled) {
-                launchDeltaExtents(
-                        static_cast<const DeltaExtent*>(scratch_d),
-                        state,
-                        static_cast<uint32_t>(count),
-                        tileShift,
-                        WidePackets,
-                        cudaStream);
+                if (denseWarpExtents) {
+                    launchDeltaTiledRuns(
+                            static_cast<const DeltaRange*>(scratch_d),
+                            state,
+                            static_cast<uint32_t>(count),
+                            tileShift,
+                            WidePackets,
+                            cudaStream,
+                            /* denseWideExtents */ true);
+                } else {
+                    launchDeltaExtents(
+                            static_cast<const DeltaExtent*>(scratch_d),
+                            state,
+                            static_cast<uint32_t>(count),
+                            tileShift,
+                            WidePackets,
+                            cudaStream);
+                }
             } else {
                 const auto* tileRuns_d =
                         static_cast<const DeltaRange*>(scratch_d);
@@ -402,7 +492,7 @@ constexpr DecodeKernel kernel(const char* name)
              .accepts  = accepts<Tiled>,
              .measure  = measureRuns<Tiled, Mode>,
              .choose   = chooseLaunch<Tiled, Mode>,
-             .describe = describeRuns<Tiled>,
+             .describe = describeRuns<Tiled, Mode>,
              .launch   = launchRuns<Tiled, Mode> };
 }
 

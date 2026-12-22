@@ -273,9 +273,10 @@ TEST(DecodeDeltaCudaTest, RoundTripsCpuEncodedWidthsAndVersions)
 }
 
 struct GraphLaunches {
-    size_t uploads = 1;
-    size_t warps   = 1;
-    size_t tiles   = 1;
+    size_t uploads       = 1;
+    size_t warps         = 1;
+    size_t tiles         = 1;
+    unsigned tileThreads = 0;
 };
 
 void expectCapturedRoundTrip(
@@ -328,6 +329,9 @@ void expectCapturedRoundTrip(
                     || kernelName.find("decodeInlineDeltaTilesKernel")
                             != std::string_view::npos) {
                 ++tiledKernels;
+                if (expected.tileThreads != 0) {
+                    EXPECT_EQ(params.blockDim.x, expected.tileThreads);
+                }
             } else {
                 ADD_FAILURE() << "Unexpected graph kernel " << name;
             }
@@ -460,6 +464,89 @@ TEST(DecodeDeltaCudaTest, TilesAnIsolatedMediumTailAmongShortRuns)
     }
     runs.emplace_back(tail, 1, 1);
     expectCapturedRoundTrip(runs);
+}
+
+TEST(DecodeDeltaCudaTest, TilesSmallMixedBatchesAcrossTheShortRunCutoff)
+{
+    constexpr size_t width  = sizeof(uint64_t);
+    constexpr auto mode     = DeltaCudaMode::widePackets;
+    constexpr size_t cutoff = deltaSmallRunBytes(width, mode);
+    test::DeltaTestRun medium{ .version = 13, .width = width };
+    test::DeltaTestRun longRun{ .version = 13, .width = width };
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(medium, 32 * 1024 / width + 1));
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(
+                    longRun, deltaMaxWarpRunBytes(width) / width + 2));
+    for (size_t bytes : { cutoff - width, cutoff, cutoff + width }) {
+        SCOPED_TRACE(bytes);
+        test::DeltaTestRun shortRun{ .version = 13, .width = width };
+        ASSERT_NO_FATAL_FAILURE(
+                test::encodeDeltaTestRun(shortRun, bytes / width + 1));
+        std::vector<DeviceRun> runs;
+        runs.reserve(76);
+        for (size_t i = 0; i < 64; ++i) {
+            runs.emplace_back(shortRun, 0, 0);
+        }
+        for (size_t i = 0; i < 8; ++i) {
+            runs.emplace_back(medium, 0, 0);
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            runs.emplace_back(longRun, 0, 0);
+        }
+        expectCapturedRoundTrip(runs, { 1, 0, 2 }, mode);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, ExtendsDenseAlignedWarpsPastTheWideRunCutoff)
+{
+    constexpr size_t width = sizeof(uint64_t);
+    constexpr auto mode    = DeltaCudaMode::widePackets;
+    constexpr size_t count = deltaDenseMediumRuns(mode);
+    test::DeltaTestRun longRun{ .version = 13, .width = width };
+    ASSERT_NO_FATAL_FAILURE(
+            test::encodeDeltaTestRun(
+                    longRun, deltaMaxWarpRunBytes(width) / width + 2));
+    for (const bool skew : { false, true }) {
+        SCOPED_TRACE(skew);
+        std::vector<DeviceRun> runs;
+        runs.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            runs.emplace_back(longRun, skew && i == 0 ? 4 : 0, 0);
+        }
+        expectCapturedRoundTrip(
+                runs,
+                skew ? GraphLaunches{ 1, 0, 1, 256 } : GraphLaunches{ 1, 1, 0 },
+                mode);
+    }
+}
+
+TEST(DecodeDeltaCudaTest, UsesLargerTilesForDenseShiftedWideExtents)
+{
+    constexpr size_t width = sizeof(uint64_t);
+    constexpr size_t payloads[]{
+        deltaMaxWarpRunBytes(width) + width,
+        kDeltaExtentBytes - width,
+        kDeltaExtentBytes,
+    };
+    constexpr size_t offsets[]{ 4, 15, 31 };
+    std::array<test::DeltaTestRun, 3> encoded;
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        encoded[i].width   = width;
+        encoded[i].version = 13;
+        ASSERT_NO_FATAL_FAILURE(
+                test::encodeDeltaTestRun(encoded[i], payloads[i] / width + 1));
+    }
+    std::vector<DeviceRun> runs;
+    runs.reserve(kDeltaDenseLongRuns);
+    for (size_t i = 0; i < kDeltaDenseLongRuns; ++i) {
+        const size_t kind = i % encoded.size();
+        runs.emplace_back(encoded[kind], offsets[kind], 0);
+    }
+    expectCapturedRoundTrip(
+            runs,
+            { 1, 0, 1, CUDART_VERSION >= 13000 ? 512u : 256u },
+            DeltaCudaMode::widePackets);
 }
 
 void expectMixedRunGraph(
@@ -669,6 +756,26 @@ void expectDeltaShapes(poly::span<const DeltaShape> shapes)
         runs.emplace_back(data.back(), shape.srcOffset, shape.dstOffset);
     }
     expectBatchRoundTrip(runs);
+}
+
+TEST(DecodeDeltaCudaTest, TilesShiftedPacketsAtExactPayloadEnds)
+{
+    for (const size_t width : test::kDeltaTestWidths) {
+        SCOPED_TRACE(width);
+        std::vector<DeltaShape> shapes;
+        for (const size_t srcOffset : { 0, 1, 4, 8, 15, 16, 31 }) {
+            for (const size_t tail : { width,
+                                       1024 - width,
+                                       size_t{ 1024 },
+                                       1024 + width,
+                                       kDeltaTileBytes - width,
+                                       kDeltaTileBytes }) {
+                const size_t deltas = deltaMaxWarpRunBytes(width) + tail;
+                shapes.push_back({ width, deltas / width + 1, srcOffset, 0 });
+            }
+        }
+        expectDeltaShapes(shapes);
+    }
 }
 
 TEST(DecodeDeltaCudaTest, ScansAlignedPacketsAndTilesAtEveryWidth)

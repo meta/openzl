@@ -251,7 +251,12 @@ void run(const Options& options)
     std::vector<DeltaExtent> extents;
     size_t maxRegularTiles   = 0;
     size_t mediumRuns        = 0;
+    size_t smallMixRuns      = 0;
+    size_t denseExtentRuns   = 0;
+    size_t maxDenseTiles     = 0;
+    bool denseExtentsAligned = true;
     const auto mode          = deltaCudaModeOnCurrentDevice();
+    const bool widePackets   = mode == DeltaCudaMode::widePackets;
     const auto smallRunBytes = deltaSmallRunBytes(options.width, mode);
     const auto maxWarpBytes  = deltaMaxWarpRunBytes(options.width);
     ranges.reserve(chunks.size());
@@ -267,6 +272,8 @@ void run(const Options& options)
         const size_t bytes = (chunk.numElts - 1) * options.width;
         if (bytes <= maxWarpBytes) {
             ranges.push_back(range);
+            smallMixRuns +=
+                    canTileSmallDeltaMixRun(chunk.numElts, options.width, mode);
             if (bytes > smallRunBytes) {
                 ++mediumRuns;
                 maxRegularTiles = std::max(
@@ -275,6 +282,13 @@ void run(const Options& options)
             }
         } else {
             const size_t tiles = deltaTileCount(chunk.numElts, options.width);
+            if (canUseDenseDeltaWarpExtent(
+                        chunk.numElts, options.width, mode)) {
+                ++denseExtentRuns;
+                maxDenseTiles       = std::max(maxDenseTiles, tiles);
+                denseExtentsAligned = denseExtentsAligned
+                        && hasDenseDeltaWarpAlignment(range);
+            }
             const size_t count = deltaExtentCount(tiles);
             if (count
                 > size_t(INT32_MAX) / kDeltaTilesPerExtent - extents.size()) {
@@ -287,13 +301,25 @@ void run(const Options& options)
             }
         }
     }
+    std::vector<DeltaRange> denseExtents;
+    if (useDenseDeltaWarpExtents(
+                extents.size(), denseExtentRuns, maxDenseTiles, mode)) {
+        denseExtents.reserve(extents.size());
+        for (const auto& extent : extents) {
+            denseExtents.push_back(extent.run);
+        }
+        extents.clear();
+    }
     const auto ranges_d         = upload(ranges);
     const auto extents_d        = upload(extents);
+    const auto denseExtents_d   = upload(denseExtents);
+    const auto denseCount       = static_cast<uint32_t>(denseExtents.size());
     const auto count            = static_cast<uint32_t>(ranges.size());
     const auto numExtents       = static_cast<uint32_t>(extents.size());
     const unsigned regularShift = deltaTileShift(maxRegularTiles);
     const size_t regularTiles =
             tileSparseDeltaRuns(count, mediumRuns, regularShift, mode)
+                    || tileSmallDeltaMix(count, mediumRuns, smallMixRuns)
             ? size_t{ count } << regularShift
             : 0;
     const auto tailRuns = static_cast<uint32_t>(
@@ -315,11 +341,17 @@ void run(const Options& options)
             deviceAlloc<DeltaRange>(compactTail ? tailRuns : size_t{ 0 });
     const size_t tailTiles   = size_t{ tailRuns } << regularShift;
     const size_t extentTiles = size_t{ numExtents } << kDeltaExtentTileShift;
-    const size_t numTiles = std::max({ regularTiles, tailTiles, extentTiles });
+    const size_t denseTiles  = denseExtentsAligned
+             ? 0
+             : size_t{ denseCount } << kDeltaExtentTileShift;
+    const size_t denseBlocks = denseExtentsAligned ? 0
+                                                   : size_t{ denseCount }
+                    << deltaDenseExtentTileShift(denseCount, widePackets);
+    const size_t numTiles =
+            std::max({ regularTiles, tailTiles, extentTiles, denseTiles });
     const auto aggregates_d = deviceAlloc<uint64_t>(numTiles);
     const auto inclusives_d = deviceAlloc<uint64_t>(numTiles);
     const auto flags_d      = deviceAlloc<uint32_t>(numTiles + 1 + compactTail);
-    const bool widePackets  = mode == DeltaCudaMode::widePackets;
     const CudaStream stream;
     const auto resetOutput = [&] {
         ZL_CUDA_CHECK(cudaMemsetAsync(
@@ -375,7 +407,19 @@ void run(const Options& options)
                     widePackets,
                     stream.get());
         }
-        if (numExtents != 0) {
+        if (denseTiles != 0) {
+            launchDeltaTiledRuns(
+                    denseExtents_d.get(),
+                    resetTileState(denseTiles),
+                    denseCount,
+                    kDeltaExtentTileShift,
+                    widePackets,
+                    stream.get(),
+                    /* denseWideExtents */ true);
+        } else if (denseCount != 0) {
+            launchDeltaRuns(
+                    denseExtents_d.get(), denseCount, mode, stream.get());
+        } else if (numExtents != 0) {
             launchDeltaExtents(
                     extents_d.get(),
                     resetTileState(extentTiles),
@@ -444,8 +488,9 @@ void run(const Options& options)
                 chunks.size(),
                 options.inputBytes,
                 batch.outputBytes,
-                regularTiles == 0 ? count - tailRuns : 0,
-                regularTiles + tailTiles + extentTiles);
+                (denseExtentsAligned ? denseCount : 0)
+                        + (regularTiles == 0 ? count - tailRuns : 0),
+                regularTiles + tailTiles + extentTiles + denseBlocks);
         if (!options.profile) {
             std::printf(
                     " median_us=%.3f decoded_TBps=%.3f", medianUs, decodedTBps);

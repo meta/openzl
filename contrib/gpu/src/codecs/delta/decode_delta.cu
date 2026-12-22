@@ -24,7 +24,6 @@ constexpr unsigned kThreads         = 128;
 constexpr unsigned kWarps           = kThreads / kWarp;
 constexpr unsigned kTilePacketBytes = 32;
 constexpr unsigned kTileThreads     = kDeltaTileBytes / kTilePacketBytes;
-constexpr unsigned kTileWarps       = kTileThreads / kWarp;
 
 template <typename Value>
 using DeltaSum = std::conditional_t<sizeof(Value) == 8, uint64_t, uint32_t>;
@@ -595,6 +594,40 @@ __global__ __launch_bounds__(kThreads) void decodeDeltaKernel(
     }
 }
 
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+__device__ __forceinline__ ulonglong4_32a
+loadShiftedTilePacket(const uint4* src_d, unsigned skew)
+{
+    const uint4 lo       = __ldg(src_d);
+    const uint4 mid      = __ldg(src_d + 1);
+    const uint4 hi       = __ldg(src_d + 2);
+    const uint32_t raw[] = { lo.x,  lo.y,  lo.z, lo.w, mid.x, mid.y,
+                             mid.z, mid.w, hi.x, hi.y, hi.z,  hi.w };
+    const unsigned shift = (skew & 3u) * 8;
+    // Keep the overlapping words in registers with constant word indices.
+    const auto slide = [&](auto wordOffset) {
+        constexpr unsigned kFirst = decltype(wordOffset)::value;
+        uint32_t words[8];
+#    pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            words[j] = __funnelshift_r(
+                    raw[kFirst + j], raw[kFirst + j + 1], shift);
+        }
+        return pack(words);
+    };
+    switch (skew / sizeof(uint32_t)) {
+        case 0:
+            return slide(std::integral_constant<unsigned, 0>{});
+        case 1:
+            return slide(std::integral_constant<unsigned, 1>{});
+        case 2:
+            return slide(std::integral_constant<unsigned, 2>{});
+        default:
+            return slide(std::integral_constant<unsigned, 3>{});
+    }
+}
+#endif
+
 template <typename Value, typename Packet>
 __device__ __forceinline__ Packet loadTilePacket(
         const uint8_t* src_d,
@@ -640,9 +673,27 @@ __device__ __forceinline__ Packet loadTilePacket(
         }
     }
 
+    const bool aligned = skew % alignof(Value) == 0;
+#if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+    if constexpr (
+            std::is_same_v<Packet, ulonglong4_32a>
+            && sizeof(Value) == sizeof(uint64_t)) {
+        const unsigned offset = elt * sizeof(Value);
+        const unsigned skew16 = skew % sizeof(uint4);
+        // Use three aligned 16-byte loads to avoid bytewise u64 loads.
+        // Every loaded byte must be inside this tile's delta span.
+        if (skew >= sizeof(uint32_t) && !aligned && offset >= skew16
+            && offset + 3 * sizeof(uint4) - skew16
+                    <= deltaCount * sizeof(Value)) {
+            return loadShiftedTilePacket(
+                    reinterpret_cast<const uint4*>(src_d + offset - skew16),
+                    skew16);
+        }
+    }
+#endif
+
     // A partial packet, or one too close to either input boundary to realign.
     uint32_t words[kWords]{};
-    const bool aligned = skew % alignof(Value) == 0;
 #pragma unroll
     for (unsigned v = 0; v < kElts; ++v) {
         if (elt + v < deltaCount) {
@@ -719,8 +770,9 @@ struct DeltaLookBackOps {
     }
 };
 
+template <unsigned Threads>
 struct TileShared {
-    uint64_t warps[kTileWarps];
+    uint64_t warps[Threads / kWarp];
     uint64_t carry;
     uint32_t index;
 };
@@ -796,16 +848,17 @@ __device__ __forceinline__ uint32_t chainNarrowTile(
 }
 #endif
 
-template <typename Value, typename Packet>
+template <typename Value, typename Packet, unsigned Threads>
 __device__ __forceinline__ void decodeTile(
         const DeltaRange& run,
         uint32_t indexInRun,
         DeltaTileState state,
-        TileShared& shared)
+        TileShared<Threads>& shared)
 {
-    using Sum              = DeltaSum<Value>;
-    constexpr size_t kElts = kDeltaTileBytes / sizeof(Value);
-    const size_t first     = size_t{ indexInRun } * kElts;
+    using Sum                     = DeltaSum<Value>;
+    constexpr size_t kElts        = Threads * sizeof(Packet) / sizeof(Value);
+    constexpr unsigned kTileWarps = Threads / kWarp;
+    const size_t first            = size_t{ indexInRun } * kElts;
     const auto count = static_cast<unsigned>(min(kElts, run.nbElts - first));
     // Output j is the prefix before delta j. The last output has no delta.
     const unsigned deltaCount = count - (first + count == run.nbElts);
@@ -896,12 +949,12 @@ __device__ __forceinline__ void decodeTile(
     storeTilePacket<Value>(dst_d, count, scanPacket<Value>(input, startSum));
 }
 
-template <bool WidePackets, typename Descriptor>
+template <bool WidePackets, typename Descriptor, unsigned Threads>
 __device__ __forceinline__ void decodeExtents(
         const Descriptor* descriptors_d,
         DeltaTileState state,
         unsigned tileShift,
-        TileShared& shared)
+        TileShared<Threads>& shared)
 {
 #if __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
     using Packet =
@@ -925,12 +978,13 @@ __device__ __forceinline__ void decodeExtents(
     }();
     uint32_t indexInRun = shared.index & ((1u << tileShift) - 1);
     if constexpr (std::is_same_v<Descriptor, DeltaExtent>) {
+        static_assert(Threads == kTileThreads);
         indexInRun += descriptor.firstTile;
     }
     // Only a run's last extent can have unused slots. No look-back reads
     // past the first tile of its own run, so those slots never publish.
     if (indexInRun != 0
-        && uint64_t{ indexInRun } * kDeltaTileBytes
+        && uint64_t{ indexInRun } * (Threads * kTilePacketBytes)
                 >= (run.nbElts - 1) * run.eltWidth) {
         return;
     }
@@ -956,9 +1010,23 @@ __global__ __launch_bounds__(kTileThreads) void decodeDeltaTilesKernel(
         DeltaTileState state,
         unsigned tileShift)
 {
-    __shared__ TileShared shared;
+    __shared__ TileShared<kTileThreads> shared;
     decodeExtents<WidePackets>(descriptors_d, state, tileShift, shared);
 }
+
+#if CUDART_VERSION >= 13000
+constexpr unsigned kLargeTileThreads = 2 * kTileThreads;
+
+__global__
+__launch_bounds__(kLargeTileThreads) void decodeDeltaTilesKernelLarge(
+        const DeltaRange* runs_d,
+        DeltaTileState state,
+        unsigned tileShift)
+{
+    __shared__ TileShared<kLargeTileThreads> shared;
+    decodeExtents<true>(runs_d, state, tileShift, shared);
+}
+#endif
 
 template <bool WidePackets>
 __global__ __launch_bounds__(kTileThreads) void decodeInlineDeltaTilesKernel(
@@ -966,7 +1034,7 @@ __global__ __launch_bounds__(kTileThreads) void decodeInlineDeltaTilesKernel(
         DeltaTileState state,
         unsigned tileShift)
 {
-    __shared__ TileShared shared;
+    __shared__ TileShared<kTileThreads> shared;
     decodeExtents<WidePackets>(inlineExtents.extents, state, tileShift, shared);
 }
 
@@ -1037,8 +1105,27 @@ void launchDeltaTiledRuns(
         uint32_t count,
         unsigned tileShift,
         bool widePackets,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        [[maybe_unused]] bool denseWideExtents)
 {
+#if CUDART_VERSION >= 13000
+    const unsigned denseShift = deltaDenseExtentTileShift(count, widePackets);
+    if (denseWideExtents && tileShift == kDeltaExtentTileShift
+        && denseShift < tileShift) {
+        // Each dense single extent keeps the same input coverage but uses
+        // fewer blocks and look-back prefixes. State was sized for 8 KiB.
+        ZL_CUDA_CHECK(launchKernel(
+                decodeDeltaTilesKernelLarge,
+                count << denseShift,
+                kLargeTileThreads,
+                0,
+                stream,
+                runs_d,
+                state,
+                denseShift));
+        return;
+    }
+#endif
     launchTiledDescriptors(
             runs_d, state, count, tileShift, widePackets, stream);
 }
