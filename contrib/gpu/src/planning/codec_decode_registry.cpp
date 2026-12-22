@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 
+#include "contrib/gpu/src/codecs/bitpack/plan_bitpack_output.hpp"
 #include "contrib/gpu/src/codecs/bitunpack/plan_bitunpack_output.hpp"
 #include "contrib/gpu/src/codecs/constant/plan_constant_output.hpp"
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
@@ -73,6 +74,8 @@ constexpr auto kRegistry = [] {
     registry[ZL_StandardTransformID_tokenize_numeric] = {
         kTokenizeMinFormatVersion, planTokenizeOutputs
     };
+    registry[ZL_StandardTransformID_bitpack_serial] = { 3, planBitpackOutputs };
+    registry[ZL_StandardTransformID_bitpack_int]    = { 3, planBitpackOutputs };
     return registry;
 }();
 
