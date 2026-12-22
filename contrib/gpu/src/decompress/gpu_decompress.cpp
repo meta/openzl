@@ -1948,6 +1948,24 @@ constexpr size_t kFramesPerParseTask = 64;
 
 } // namespace
 
+Result<ParsedFrames> parseHostFrame(poly::span<const std::byte> frame_h)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ParsedFrames parsed;
+    openzl::DCtx dctx;
+    parsed.frames.emplace_back();
+    ZL_ERR_IF_ERR(parseFrame(
+            dctx,
+            nullptr,
+            frame_h,
+            0,
+            ChecksumChecks{},
+            parsed.frames.back(),
+            parsed.chunks));
+    parsed.headersDecoded = true;
+    return parsed;
+}
+
 ZL_Report parseFrames(
         const Stream& stream,
         poly::span<const ZL_GPU_Frame> frames,

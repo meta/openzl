@@ -101,6 +101,9 @@ endif()
 if (OPENZL_BUILD_TESTS)
     set(gpu_test_sources ${gpu_all_sources})
     list(FILTER gpu_test_sources INCLUDE REGEX "/tests/")
+    # Buck-only: an NVRTC test embeds headers with #embed and links NVRTC,
+    # which this build provides for neither test binary.
+    list(FILTER gpu_test_sources EXCLUDE REGEX "NvrtcTest\\.cpp$")
     # A file in tests/ without a TEST of its own is a helper, such as a frame
     # factory, and joins both test binaries unless it needs CUDA.
     set(gpu_core_test_sources)
