@@ -19,6 +19,7 @@
 #include "openzl/common/errors_internal.h"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/FrameInfo.hpp"
+#include "openzl/cpp/codecs/Sentinel.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/decompress/dctx2.h"
 #include "openzl/openzl.hpp"
@@ -149,9 +150,11 @@ std::string makeUnsupportedFrame()
         values[i] = static_cast<int32_t>(i % 31);
     }
     Compressor compressor;
+    // SentinelByte has no GPU planner.
     return testkit::makeFrameWithGraph(
             compressor,
-            graphs::Bitpack{}(),
+            nodes::SentinelByte{}(
+                    compressor, graphs::Store{}(), graphs::Store{}()),
             Input::refNumeric<int32_t>(values.data(), values.size()));
 }
 

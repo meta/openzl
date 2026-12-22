@@ -36,6 +36,7 @@
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/codecs/Conversion.hpp"
 #include "openzl/cpp/codecs/DivideBy.hpp"
+#include "openzl/cpp/codecs/Sentinel.hpp"
 #include "openzl/openzl.hpp"
 #include "openzl/shared/varint.h"
 #include "openzl/zl_decompress.h"
@@ -821,7 +822,8 @@ TEST(DecodeDivideByCudaTest,
 {
     // End-to-end mixed batch combining:
     //  0: valid divide_by u32 frame (must decode on GPU)
-    //  1: unsupported Bitpack frame (must request CPU fallback, NOT broken)
+    //  1: unsupported SentinelByte frame (must request CPU fallback, NOT
+    //     broken)
     //  2: divide_by frame with header mutated to divisor == 0 (broken at
     //     planning -> corruption, cpuFallback_h == 0)
     //  3: divide_by frame with overflowing quotient + content checksum on,
@@ -836,17 +838,21 @@ TEST(DecodeDivideByCudaTest,
     const std::string good32 =
             test::encodeDivideBySerialFrame<uint32_t>(v32, 13);
 
-    // Unsupported codec frame (Bitpack on serial->numeric).
-    std::vector<uint32_t> bpVals(1024);
-    for (size_t i = 0; i < bpVals.size(); ++i) {
-        bpVals[i] = static_cast<uint32_t>(i % 15);
+    // Unsupported codec frame (SentinelByte on serial->numeric).
+    std::vector<uint32_t> sentinelVals(1024);
+    for (size_t i = 0; i < sentinelVals.size(); ++i) {
+        sentinelVals[i] = static_cast<uint32_t>(i % 300);
     }
-    Compressor bpComp;
-    bpComp.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    Compressor sentinelComp;
+    sentinelComp.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const GraphID sentinelGraph = nodes::SentinelByte{}(
+            sentinelComp, graphs::Store{}(), graphs::Store{}());
     const std::string unsupported = testkit::makeFrameWithGraph(
-            bpComp,
-            nodes::ConvertSerialToNumLE32{}(bpComp, graphs::Bitpack{}()),
-            Input::refSerial(bpVals.data(), bpVals.size() * sizeof(uint32_t)));
+            sentinelComp,
+            nodes::ConvertSerialToNumLE32{}(sentinelComp, sentinelGraph),
+            Input::refSerial(
+                    sentinelVals.data(),
+                    sentinelVals.size() * sizeof(uint32_t)));
 
     // Frame 2: valid divide_by u8 frame (checksums off) whose 1-byte varint
     // header (divisor = 73) is mutated to 0.
@@ -922,7 +928,7 @@ TEST(DecodeDivideByCudaTest,
     const std::vector<BatchItem> items{
         { good32, bytesOf(v32).size(), 0, 0, bytesOf(v32) },
         { unsupported,
-          bpVals.size() * sizeof(uint32_t),
+          sentinelVals.size() * sizeof(uint32_t),
           ZL_ErrorCode_temporaryLibraryLimitation,
           ZL_ErrorCode_temporaryLibraryLimitation,
           {} },
