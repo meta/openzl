@@ -32,6 +32,12 @@ struct TrainParams {
     bool noAceSuccessors{ false };
     bool noClustering{ false };
     bool dictTraining{ false };
+    /// Maximum size in bytes of each trained dictionary. Defaults to each
+    /// trainer's built-in cap.
+    poly::optional<size_t> maxDictSize;
+    /// Target ratio of total training bytes to dictionary size (0 disables
+    /// input-size downscaling). Defaults to each trainer's built-in heuristic.
+    poly::optional<size_t> dictSampleToDictRatio;
     poly::optional<size_t> maxTimeSecs;
     poly::optional<size_t> maxFileSizeMb;
     poly::optional<size_t> maxTotalSizeMb;

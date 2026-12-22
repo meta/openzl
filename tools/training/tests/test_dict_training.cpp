@@ -296,6 +296,155 @@ TEST(ZstdDictTrainer, FindDictNodesFindsMultipleZstdNodes)
     EXPECT_EQ(nodesToTrain[1].nodeName, "zl.trainable.zstd#1");
 }
 
+TEST(ZstdDictTrainer, InvalidConfigThrows)
+{
+    ZstdDictTrainerConfig badMin{};
+    badMin.minDictSize = ZDICT_DICTSIZE_MIN - 1;
+    EXPECT_THROW(ZstdDictTrainer{ badMin }, Exception);
+
+    ZstdDictTrainerConfig badMax{};
+    badMax.minDictSize = 1024;
+    badMax.maxDictSize = 512;
+    EXPECT_THROW(ZstdDictTrainer{ badMax }, Exception);
+}
+
+TEST(ZstdDictTrainer, TrainDictReturnsNulloptOnEmptyInputs)
+{
+    ZstdDictTrainer trainer;
+    Compressor compressor;
+    ZL_LocalParams localParams{};
+
+    std::vector<MultiInput> emptyInputs;
+    EXPECT_FALSE(trainer.trainDict(emptyInputs, compressor, localParams)
+                         .has_value());
+
+    // Inputs containing only empty byte spans should also decline cleanly.
+    std::vector<std::string> emptySamples = { "", "", "" };
+    auto zeroByteInputs                   = toMultiInputs(emptySamples);
+    EXPECT_FALSE(trainer.trainDict(zeroByteInputs, compressor, localParams)
+                         .has_value());
+}
+
+TEST(ZstdDictTrainer, TrainDictReturnsNulloptOnInsufficientData)
+{
+    ZstdDictTrainer trainer;
+    Compressor compressor;
+    ZL_LocalParams localParams{};
+
+    // Total bytes below ZDICT_DICTSIZE_MIN.
+    std::vector<std::string> tinySamples = { "abc", "def", "ghi" };
+    auto tinyInputs                      = toMultiInputs(tinySamples);
+    EXPECT_FALSE(
+            trainer.trainDict(tinyInputs, compressor, localParams).has_value());
+
+    // Above ZDICT_DICTSIZE_MIN bytes, but a single tiny sample that COVER and
+    // fastCover cannot build a dictionary from.
+    std::vector<std::string> singleSample = { std::string(300, 'x') };
+    auto singleInputs                     = toMultiInputs(singleSample);
+    EXPECT_FALSE(trainer.trainDict(singleInputs, compressor, localParams)
+                         .has_value());
+}
+
+TEST(ZstdDictTrainer, TrainDictRespectsCustomConfig)
+{
+    // Build 50 samples of 4096 B (204,800 B total -> default totalSize / 100
+    // caps dict size at 2048 B) containing >8 KiB of distinct recurring motifs
+    // so COVER benefits from a larger dictionary budget when permitted.
+    std::vector<std::string> templates;
+    templates.reserve(128);
+    for (size_t t = 0; t < 128; ++t) {
+        std::string motif = "TEMPLATE_" + std::to_string(t) + "_SCHEMA_KEY_";
+        uint32_t x        = static_cast<uint32_t>(t * 2654435761u + 17u);
+        while (motif.size() < 96) {
+            x = x * 1664525u + 1013904223u;
+            motif.push_back(static_cast<char>('a' + ((x >> 16) % 26)));
+        }
+        motif += ";\n";
+        templates.push_back(std::move(motif));
+    }
+    std::vector<std::string> sampleData;
+    sampleData.reserve(50);
+    for (size_t i = 0; i < 50; ++i) {
+        std::string sample;
+        sample.reserve(4096);
+        size_t idx = (i * 7) % templates.size();
+        while (sample.size() < 4096) {
+            sample += templates[idx];
+            idx = (idx + 3) % templates.size();
+        }
+        sample.resize(4096);
+        sampleData.push_back(std::move(sample));
+    }
+    auto inputs = toMultiInputs(sampleData);
+
+    Compressor compressor;
+    compressor.setParameter(CParam::CompressionLevel, 3);
+    ZL_LocalParams localParams{};
+
+    ZstdDictTrainerConfig smallCap{};
+    smallCap.maxDictSize       = 1024;
+    smallCap.sampleToDictRatio = 0;
+    ZstdDictTrainer smallTrainer(smallCap);
+    auto smallDictOpt = smallTrainer.trainDict(inputs, compressor, localParams);
+    ASSERT_TRUE(smallDictOpt.has_value());
+    ZL_TrainedZstdContentParsed smallParsed{};
+    ASSERT_TRUE(ZL_TrainedZstdContent_parse(
+            smallDictOpt->data(), smallDictOpt->size(), &smallParsed));
+    EXPECT_GT(smallParsed.rawDictSize, 0u);
+    EXPECT_LE(smallParsed.rawDictSize, 1024u);
+
+    // Lower sampleToDictRatio allows exceeding the default totalSize / 100 cap.
+    ZstdDictTrainerConfig largerCap{};
+    largerCap.maxDictSize       = 16384;
+    largerCap.sampleToDictRatio = 10;
+    ZstdDictTrainer largerTrainer(largerCap);
+    auto largerDictOpt =
+            largerTrainer.trainDict(inputs, compressor, localParams);
+    ASSERT_TRUE(largerDictOpt.has_value());
+    ZL_TrainedZstdContentParsed largerParsed{};
+    ASSERT_TRUE(ZL_TrainedZstdContent_parse(
+            largerDictOpt->data(), largerDictOpt->size(), &largerParsed));
+    EXPECT_GT(largerParsed.rawDictSize, 2048u);
+    EXPECT_LE(largerParsed.rawDictSize, 16384u);
+}
+
+TEST(ZstdDictTrainer, TrainDictsForCandidateSkipsDeclinedNodeAndRespectsParams)
+{
+    // Segment 0 is 4 bytes (too small to train a dict: 50 * 4 = 200 B < 256 B);
+    // Segment 1 is 4096 bytes of structured data (trainable).
+    auto payloadData = generateSampleData(50, 4096);
+    std::vector<std::string> combined;
+    combined.reserve(payloadData.size());
+    for (const auto& payload : payloadData) {
+        combined.push_back("HDR!" + payload);
+    }
+    auto inputs = toMultiInputs(combined);
+
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    ZL_GraphID g0 = openzl::unwrap(
+            ZL_Compressor_buildTrainableZstdGraph(compressor.get()));
+    ZL_GraphID g1 = openzl::unwrap(
+            ZL_Compressor_buildTrainableZstdGraph(compressor.get()));
+    const size_t segmentSizes[2]   = { 4, 0 };
+    const ZL_GraphID successors[2] = { g0, g1 };
+    ZL_GraphID head                = ZL_Compressor_registerSplitGraph(
+            compressor.get(), ZL_Type_serial, segmentSizes, successors, 2);
+    compressor.selectStartingGraph(head);
+
+    TrainParams params{};
+    params.threads               = 1;
+    params.maxDictSize           = 1024;
+    params.dictSampleToDictRatio = 0;
+
+    auto candidate = trainDictsForCandidate(inputs, compressor, params);
+    // Node 0 declined cleanly instead of throwing; node 1 trained a dict.
+    ASSERT_EQ(candidate.dicts.size(), 1u);
+    EXPECT_LE(
+            candidate.dicts[0].packedDict.size(),
+            ZL_DICT_HEADER_SIZE + ZL_TRAINED_ZSTD_CONTENT_HEADER_SIZE + 1024u);
+}
+
 // -------------------------------------------------------
 // Unit tests for TrainedCandidate integration helpers
 // -------------------------------------------------------
