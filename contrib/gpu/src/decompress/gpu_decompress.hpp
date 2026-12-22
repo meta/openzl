@@ -286,6 +286,18 @@ struct ChecksumChecks {
 };
 
 /**
+ * Parses @p frame_h, one frame in host memory without a trailer, as
+ * @c parseFrames parses a frame with a host copy: it decodes the frame header
+ * and walks the chunk headers. The frame's host range points into
+ * @p frame_h.
+ *
+ * @returns The frame and its chunks, or the error of the walk, before
+ * @c parseFrames maps it to the status of the frame.
+ * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+ */
+Result<ParsedFrames> parseHostFrame(poly::span<const std::byte> frame_h);
+
+/**
  * Parses each of @p frames and appends it to @p parsed, in order. Waits for
  * the device if a frame has only a device copy.
  *

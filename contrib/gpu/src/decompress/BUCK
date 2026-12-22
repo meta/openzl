@@ -16,14 +16,20 @@ oncall("data_compression")
 cpp_library(
     # @autodeps-skip
     name = "decompress",
-    srcs = ["gpu_decompress.cpp"],
+    srcs = [
+        "gpu_decompress.cpp",
+        "jump_table.cpp",
+    ],
     headers = relative_headers([
         "gpu_decompress.h",
         "gpu_decompress.hpp",
+        "gpu_jump_table.h",
+        "jump_table.hpp",
     ])
     | {
         "gpu_decompress.h": "gpu_decompress.h",
         "gpu_decompress.hpp": "gpu_decompress.hpp",
+        "gpu_jump_table.h": "gpu_jump_table.h",
     },
     header_namespace = "",
     deps = [
@@ -34,6 +40,7 @@ cpp_library(
         "../../../..:zstronglib",
         "../../../../cpp:openzl_cpp",
         "../common:executor",
+        "../common:jump_table_format",
         "../common:result",
         "../device:device",
         "../planning:decode_planner",
@@ -102,6 +109,20 @@ cpp_unittest(
         "../../testkit:thread_pool_executor",
         "../codecs/zstd:zstd_test_frames",
         "../common:failure_report",
+        "fbsource//third-party/googletest:gtest",
+        ":decompress",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "jump_table_test",
+    srcs = ["tests/JumpTableTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../testkit:host_frame",
+        "../../testkit:host_memory_device",
+        "../../testkit:testkit",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
     ],

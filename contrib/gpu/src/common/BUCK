@@ -197,6 +197,43 @@ cpp_unittest(
     ],
 )
 
+# The jump table wire format, shared by host and device code.
+cpp_library(
+    name = "jump_table_format",
+    headers = relative_headers(["jump_table_format.hpp"]),
+    header_namespace = "",
+)
+
+# The test compiles with NVRTC and launches nothing. It runs on the GPU
+# platform, whose CUDA toolkit gives the libraries that nvrtc-lazy loads.
+cpp_unittest(
+    # @autodeps-skip
+    name = "jump_table_format_nvrtc_test",
+    srcs = ["tests/JumpTableFormatNvrtcTest.cpp"],
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":jump_table_format",
+    ],
+    external_deps = [
+        ("cuda", None, "nvrtc-builtins-lazy"),
+        ("cuda", None, "nvrtc-lazy"),
+    ],
+)
+
 cpp_library(
     name = "result",
     headers = relative_headers(["result.hpp"]),
