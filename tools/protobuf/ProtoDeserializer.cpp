@@ -3,6 +3,7 @@
 #include <google/protobuf/message.h>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/Output.hpp"
 #include "tools/protobuf/StringReader.h"
@@ -45,11 +46,6 @@ class StringStreamReader {
     size_t pos_ = 0;
 };
 
-struct ReadState {
-    std::vector<std::unique_ptr<StringReader>> readers;
-    std::unique_ptr<StringStreamReader> stringReader;
-};
-
 struct ValidateOutput {
     template <InputType Type>
     void operator()(const Output& output)
@@ -68,24 +64,80 @@ struct ValidateOutput {
     }
 };
 
+struct ValueColumnReader {
+    InputType type;
+    std::unique_ptr<StringReader> reader;
+    std::unique_ptr<StringStreamReader> stringReader;
+};
+
+struct ReadState {
+    StringReader fieldIds;
+    StringReader fieldLengths;
+    const std::vector<Output>& outputs;
+    std::vector<ValueColumnReader> columns;
+    std::unordered_map<FieldPath, size_t, FieldPathHash> pathToColumn;
+
+    ReadState(
+            std::string_view fieldIdView,
+            std::string_view fieldLengthView,
+            const std::vector<Output>& outs)
+            : fieldIds(fieldIdView),
+              fieldLengths(fieldLengthView),
+              outputs(outs)
+    {
+    }
+
+    ValueColumnReader& getOrCreateColumn(const FieldPath& path, InputType type)
+    {
+        auto [it, inserted] = pathToColumn.emplace(path, columns.size());
+        if (inserted) {
+            const size_t outputIdx = kFirstValueStreamIdx + columns.size();
+            if (outputIdx >= outputs.size()) {
+                throw std::runtime_error(
+                        "Protobuf frame has fewer value streams than referenced fields");
+            }
+            const Output& output = outputs[outputIdx];
+            call(type, ValidateOutput{}, output);
+
+            std::string_view view(
+                    static_cast<const char*>(output.ptr()),
+                    output.contentSize());
+            ValueColumnReader col;
+            col.type = type;
+            if (output.type() == Type::String) {
+                col.stringReader = std::make_unique<StringStreamReader>(
+                        view, output.stringLens(), output.numElts());
+            } else {
+                col.reader = std::make_unique<StringReader>(view);
+            }
+            columns.push_back(std::move(col));
+        } else if (columns[it->second].type != type) {
+            throw std::runtime_error(
+                    "Conflicting InputType encountered for identical field path");
+        }
+        return columns[it->second];
+    }
+};
+
 /**
- * Read a primitive value from the given state based on its corresponding
- * InputType.
+ * Read a primitive value from the given column reader.
  */
 template <InputType Type>
-size_t read(typename InputTraits<Type>::type& val, ReadState& state)
+size_t readValue(
+        typename InputTraits<Type>::type& val,
+        ValueColumnReader& column)
 {
     using T = typename InputTraits<Type>::type;
     if constexpr (std::is_same_v<T, std::string>) {
-        return state.stringReader->readNext(val);
+        return column.stringReader->readNext(val);
     } else {
-        state.readers.at((int)Type)->readLE(val);
+        column.reader->readLE(val);
         return sizeof(T);
     }
 }
 
 /**
- * Read a primitive field from the given state based on the input type.
+ * Read a primitive field from its path-specific column stream.
  */
 struct ReadField {
     template <InputType Type>
@@ -93,25 +145,27 @@ struct ReadField {
             const Reflection* ref,
             Message& message,
             const FieldDescriptor* field,
+            const FieldPath& path,
             ReadState& state)
     {
         using T      = typename InputTraits<Type>::type;
+        auto& column = state.getOrCreateColumn(path, Type);
         size_t total = 0;
         if (!field->is_repeated()) {
             T val;
-            total += read<Type>(val, state);
+            total += readValue<Type>(val, column);
             (ref->*InputTraits<Type>::Set)(&message, field, std::move(val));
         } else {
             uint32_t len;
-            total += read<InputType::FIELD_LENGTH>(len, state);
+            state.fieldLengths.readLE(len);
+            total += sizeof(uint32_t);
             auto repeated = ref->GetMutableRepeatedFieldRef<T>(&message, field);
             for (size_t i = 0; i < len; ++i) {
                 T val;
-                total += read<Type>(val, state);
+                total += readValue<Type>(val, column);
                 repeated.Add(std::move(val));
             }
         }
-
         return total;
     }
 };
@@ -120,22 +174,22 @@ struct ReadField {
  * Populate a message from the given state and return the total number of
  * bytes read.
  */
-size_t readMessage(Message& message, ReadState& state)
+size_t
+readMessage(Message& message, ReadState& state, FieldPathTracker& tracker)
 {
-    // Get the field descriptors for the message
     const auto ref  = message.GetReflection();
     const auto desc = message.GetDescriptor();
 
-    uint32_t total = 0;
-    // Read the message fields until the kStop sentinel in FIELD_ID.
+    size_t total = 0;
     while (true) {
         uint32_t field_id;
-        total += read<InputType::FIELD_ID>(field_id, state);
+        state.fieldIds.readLE(field_id);
+        total += sizeof(uint32_t);
         if (field_id == kStop) {
             return total;
         }
 
-        auto field = desc->FindFieldByNumber(field_id);
+        auto field = desc->FindFieldByNumber(static_cast<int>(field_id));
         if (field == nullptr) {
             std::ostringstream msg;
             msg << "Unknown field id " << field_id << " in " << desc->name();
@@ -144,30 +198,33 @@ size_t readMessage(Message& message, ReadState& state)
 
         auto field_type = field->cpp_type();
         if (field_type != FieldDescriptor::CPPTYPE_MESSAGE) {
+            const FieldPath leaf = tracker.leafPath(field_id);
             total +=
                     call(CPPTypeToInputType[field_type],
                          ReadField{},
                          ref,
                          message,
                          field,
+                         leaf,
                          state);
             continue;
         }
 
         // Handle nested messages
+        FieldPathTracker::Scope scope(tracker, field_id, field->message_type());
         if (!field->is_repeated()) {
             Message* nested = ref->MutableMessage(&message, field);
-            total += readMessage(*nested, state);
+            total += readMessage(*nested, state, tracker);
         } else {
             uint32_t len;
-            total += read<InputType::FIELD_LENGTH>(len, state);
+            state.fieldLengths.readLE(len);
+            total += sizeof(uint32_t);
             for (size_t i = 0; i < len; i++) {
                 auto nested = ref->AddMessage(&message, field);
-                total += readMessage(*nested, state);
+                total += readMessage(*nested, state, tracker);
             }
         }
     }
-    return total;
 }
 } // namespace
 
@@ -176,28 +233,31 @@ void ProtoDeserializer::deserialize(
         Message& message)
 {
     const auto outputs = dctx_.decompress(serialized);
-    if (outputs.size() != kNumInputs) {
+    if (outputs.size() < kFirstValueStreamIdx) {
         throw std::runtime_error(
                 "Unexpected number of streams in protobuf frame");
     }
 
-    ReadState state;
-    state.readers.resize(outputs.size());
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        const Output& output = outputs[i];
-        call(static_cast<InputType>(i), ValidateOutput{}, output);
-        std::string_view view(
-                static_cast<const char*>(output.ptr()), output.contentSize());
-        if (output.type() == Type::String) {
-            state.stringReader = std::make_unique<StringStreamReader>(
-                    view, output.stringLens(), output.numElts());
-        } else {
-            state.readers.at(i) = std::make_unique<StringReader>(view);
-        }
-    }
+    const Output& fieldIdOut     = outputs[kFieldIdStreamIdx];
+    const Output& fieldLengthOut = outputs[kFieldLengthStreamIdx];
+    call(InputType::FIELD_ID, ValidateOutput{}, fieldIdOut);
+    call(InputType::FIELD_LENGTH, ValidateOutput{}, fieldLengthOut);
 
-    auto size = readMessage(message, state);
+    std::string_view fieldIdView(
+            static_cast<const char*>(fieldIdOut.ptr()),
+            fieldIdOut.contentSize());
+    std::string_view fieldLengthView(
+            static_cast<const char*>(fieldLengthOut.ptr()),
+            fieldLengthOut.contentSize());
+
+    ReadState state(fieldIdView, fieldLengthView, outputs);
+    FieldPathTracker tracker(message.GetDescriptor());
+    auto size = readMessage(message, state, tracker);
     (void)size;
+    if (kFirstValueStreamIdx + state.columns.size() != outputs.size()) {
+        throw std::runtime_error(
+                "Protobuf frame has unreferenced trailing value streams");
+    }
 };
 
 } // namespace protobuf

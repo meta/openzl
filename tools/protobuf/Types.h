@@ -1,9 +1,12 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #pragma once
+#include <google/protobuf/descriptor.h>
 #include <google/protobuf/reflection.h>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <vector>
 #include "openzl/zl_data.h"
 
 namespace openzl {
@@ -201,5 +204,118 @@ struct InputTraits<InputType::STRING> {
     static constexpr GetFn<type> Get    = &Reflection::GetString;
     static constexpr SetFn<type> Set    = &Reflection::SetString;
 };
+
+constexpr size_t kFieldIdStreamIdx     = 0;
+constexpr size_t kFieldLengthStreamIdx = 1;
+constexpr size_t kFirstValueStreamIdx  = 2;
+
+using FieldPath = std::vector<uint32_t>;
+
+inline uint64_t hashFieldPath64(const FieldPath& path) noexcept
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t fieldNum : path) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            h ^= static_cast<uint8_t>((fieldNum >> shift) & 0xFFu);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+struct FieldPathHash {
+    size_t operator()(const FieldPath& path) const noexcept
+    {
+        return static_cast<size_t>(hashFieldPath64(path));
+    }
+};
+
+/**
+ * Computes a deterministic non-negative clustering tag for a field path.
+ * Tags 0 and 1 are reserved for the FIELD_ID and FIELD_LENGTH metadata streams.
+ */
+inline int fieldPathClusteringTag(const FieldPath& path) noexcept
+{
+    constexpr uint64_t kReserved = kFirstValueStreamIdx;
+    constexpr uint64_t kRange =
+            static_cast<uint64_t>(std::numeric_limits<int>::max()) - kReserved;
+    return static_cast<int>(kReserved + (hashFieldPath64(path) % kRange));
+}
+
+/**
+ * Tracks the canonical field-number path during DFS message traversal,
+ * collapsing cycles on recursive message descriptors so recursive schemas
+ * produce a bounded set of column paths.
+ */
+class FieldPathTracker {
+   public:
+    explicit FieldPathTracker(const google::protobuf::Descriptor* rootDesc)
+    {
+        descStack_.push_back(rootDesc);
+    }
+
+    class Scope {
+       public:
+        Scope(FieldPathTracker& tracker,
+              uint32_t fieldNumber,
+              const google::protobuf::Descriptor* childDesc)
+                : tracker_(tracker)
+        {
+            for (size_t i = 0; i < tracker_.descStack_.size(); ++i) {
+                if (tracker_.descStack_[i] == childDesc) {
+                    collapsed_ = true;
+                    savedDescs_.assign(
+                            tracker_.descStack_.begin() + i + 1,
+                            tracker_.descStack_.end());
+                    savedPath_.assign(
+                            tracker_.path_.begin() + i, tracker_.path_.end());
+                    tracker_.descStack_.resize(i + 1);
+                    tracker_.path_.resize(i);
+                    return;
+                }
+            }
+            tracker_.descStack_.push_back(childDesc);
+            tracker_.path_.push_back(fieldNumber);
+        }
+
+        ~Scope()
+        {
+            if (collapsed_) {
+                tracker_.descStack_.insert(
+                        tracker_.descStack_.end(),
+                        savedDescs_.begin(),
+                        savedDescs_.end());
+                tracker_.path_.insert(
+                        tracker_.path_.end(),
+                        savedPath_.begin(),
+                        savedPath_.end());
+            } else {
+                tracker_.descStack_.pop_back();
+                tracker_.path_.pop_back();
+            }
+        }
+
+        Scope(const Scope&)            = delete;
+        Scope& operator=(const Scope&) = delete;
+
+       private:
+        FieldPathTracker& tracker_;
+        bool collapsed_ = false;
+        std::vector<const google::protobuf::Descriptor*> savedDescs_;
+        FieldPath savedPath_;
+    };
+
+    FieldPath leafPath(uint32_t fieldNumber) const
+    {
+        FieldPath path = path_;
+        path.push_back(fieldNumber);
+        return path;
+    }
+
+   private:
+    std::vector<const google::protobuf::Descriptor*> descStack_;
+    FieldPath path_;
+};
+
 } // namespace protobuf
 } // namespace openzl
