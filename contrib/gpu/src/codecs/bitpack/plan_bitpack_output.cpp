@@ -14,8 +14,22 @@
 #include "openzl/zl_data.h"
 
 namespace openzl::gpu {
+namespace {
 
-ZL_Report planBitpackIntOutputs(
+struct BitpackIntPlanLayout {
+    static constexpr ZL_StandardTransformID kTransform =
+            ZL_StandardTransformID_bitpack_int;
+    static constexpr ZL_Type kOutputType = ZL_Type_numeric;
+};
+
+struct BitpackSerialPlanLayout {
+    static constexpr ZL_StandardTransformID kTransform =
+            ZL_StandardTransformID_bitpack_serial;
+    static constexpr ZL_Type kOutputType = ZL_Type_serial;
+};
+
+template <typename Layout>
+ZL_Report planBitpackOutputs(
         const CodecDecodePlanningContext& codec,
         poly::span<const StreamPlanningInput> inputs,
         poly::span<CodecDecodeOutputPlan> outputs,
@@ -23,12 +37,9 @@ ZL_Report planBitpackIntOutputs(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(opCtx);
 
-    // The registry dispatches this planner only for bitpack_int.
+    // The registry dispatches this planner only for Layout::kTransform.
     ZL_ERR_IF_NE(codec.transform.trt, trt_standard, logicError);
-    ZL_ERR_IF_NE(
-            codec.transform.trid,
-            ZL_StandardTransformID_bitpack_int,
-            logicError);
+    ZL_ERR_IF_NE(codec.transform.trid, Layout::kTransform, logicError);
     ZL_ERR_IF_LT(
             codec.frameFormatVersion,
             kBitpackMinFormatVersion,
@@ -44,12 +55,17 @@ ZL_Report planBitpackIntOutputs(
 
     ZL_BitpackHeader header{};
     size_t outputBytes = 0;
-    ZL_ERR_IF_ERR(parseBitpackIntHeader(
-            codec.codecHeader_h, packedSize, header, outputBytes, opCtx));
+    ZL_ERR_IF_ERR(parseBitpackHeader(
+            codec.codecHeader_h,
+            packedSize,
+            Layout::kOutputType,
+            header,
+            outputBytes,
+            opCtx));
 
     outputs.front() = {
         .shape = {
-                .type     = ZL_Type_numeric,
+                .type     = Layout::kOutputType,
                 .numElts  = header.numElts,
                 .eltWidth = header.eltWidth,
         },
@@ -60,6 +76,28 @@ ZL_Report planBitpackIntOutputs(
         .alias = std::nullopt,
     };
     return ZL_returnValue(1);
+}
+
+} // namespace
+
+ZL_Report planBitpackIntOutputs(
+        const CodecDecodePlanningContext& codec,
+        poly::span<const StreamPlanningInput> inputs,
+        poly::span<CodecDecodeOutputPlan> outputs,
+        ZL_OperationContext* opCtx)
+{
+    return planBitpackOutputs<BitpackIntPlanLayout>(
+            codec, inputs, outputs, opCtx);
+}
+
+ZL_Report planBitpackSerialOutputs(
+        const CodecDecodePlanningContext& codec,
+        poly::span<const StreamPlanningInput> inputs,
+        poly::span<CodecDecodeOutputPlan> outputs,
+        ZL_OperationContext* opCtx)
+{
+    return planBitpackOutputs<BitpackSerialPlanLayout>(
+            codec, inputs, outputs, opCtx);
 }
 
 } // namespace openzl::gpu

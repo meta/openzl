@@ -59,6 +59,9 @@ constexpr auto kRegistry = [] {
     };
     registry[ZL_StandardTransformID_bitpack_int] = { kBitpackMinFormatVersion,
                                                      planBitpackIntOutputs };
+    registry[ZL_StandardTransformID_bitpack_serial] = {
+        kBitpackMinFormatVersion, planBitpackSerialOutputs
+    };
     registry[ZL_StandardTransformID_transpose_split] = {
         kTransposeSplitMinFormatVersion, planTransposeSplitOutputs
     };

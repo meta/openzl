@@ -16,4 +16,13 @@ namespace openzl::gpu {
  */
 poly::span<const DecodeKernel> bitpackIntCudaKernels();
 
+/**
+ * Returns the CUDA runtime's `bitpack_serial` decode kernels.
+ *
+ * `bitpack_serial.cuda` shares the bitpack slice kernel for 1-byte serial
+ * outputs across bit counts 1..8 and accepts inputs and outputs at any byte
+ * offset.
+ */
+poly::span<const DecodeKernel> bitpackSerialCudaKernels();
+
 } // namespace openzl::gpu

@@ -328,5 +328,72 @@ TEST(DecodeBitpackBindingTest, PeelsAndDecodesBitstreamsOnHostAcrossSkews)
     }
 }
 
+TEST(DecodeBitpackBindingTest, DescribesBitpackSerialAndRejectsNonUnitWidth)
+{
+    for (int bits = 1; bits <= 8; ++bits) {
+        BitpackIntRunFixture fixture{ 1, bits, 19 };
+        fixture.run.info.transform.trid = ZL_StandardTransformID_bitpack_serial;
+        fixture.outputInfo[0].shape.type = ZL_Type_serial;
+
+        std::vector<uint8_t> paddedIn(fixture.packed.size() + 3);
+        std::vector<uint8_t> paddedOut(fixture.output.size() + 3);
+        fixture.inputs[0].data_d  = paddedIn.data() + 1;
+        fixture.outputs[0].data_d = paddedOut.data() + 1;
+
+        EXPECT_TRUE(isBitpackSerialCodecRun(fixture.run.info));
+        EXPECT_FALSE(isBitpackIntCodecRun(fixture.run.info));
+        const std::optional<BitpackRange> range =
+                asBitpackSerialCodecRun(fixture.run);
+        ASSERT_TRUE(range.has_value()) << "bits=" << bits;
+        EXPECT_EQ(range->src_d, paddedIn.data() + 1);
+        EXPECT_EQ(range->srcEnd_d, paddedIn.data() + 1 + fixture.packed.size());
+        EXPECT_EQ(range->dst_d, paddedOut.data() + 1);
+        EXPECT_EQ(range->nbBits, static_cast<uint32_t>(bits));
+        EXPECT_EQ(range->eltWidth, 1u);
+        EXPECT_EQ(range->nbElts, 19u);
+    }
+
+    // Empty serial run accepts null pointers.
+    {
+        BitpackIntRunFixture empty{ 1, 5, 0 };
+        empty.run.info.transform.trid  = ZL_StandardTransformID_bitpack_serial;
+        empty.outputInfo[0].shape.type = ZL_Type_serial;
+        empty.inputs[0].data_d         = nullptr;
+        empty.outputs[0].data_d        = nullptr;
+        const std::optional<BitpackRange> range =
+                asBitpackSerialCodecRun(empty.run);
+        ASSERT_TRUE(range.has_value());
+        EXPECT_EQ(range->nbElts, 0u);
+    }
+
+    // Rejects header element width > 1, numeric output type, bitpack_int
+    // transform, and format version < 3.
+    {
+        BitpackIntRunFixture wide{ 2, 8, 16 };
+        wide.run.info.transform.trid  = ZL_StandardTransformID_bitpack_serial;
+        wide.outputInfo[0].shape.type = ZL_Type_serial;
+        EXPECT_FALSE(isBitpackSerialCodecRun(wide.run.info));
+        EXPECT_FALSE(asBitpackSerialCodecRun(wide.run).has_value());
+    }
+    {
+        BitpackIntRunFixture numOut{ 1, 5, 16 };
+        numOut.run.info.transform.trid = ZL_StandardTransformID_bitpack_serial;
+        EXPECT_FALSE(isBitpackSerialCodecRun(numOut.run.info));
+        EXPECT_FALSE(asBitpackSerialCodecRun(numOut.run).has_value());
+    }
+    {
+        BitpackIntRunFixture wrongId{ 1, 5, 16 };
+        wrongId.outputInfo[0].shape.type = ZL_Type_serial;
+        EXPECT_FALSE(isBitpackSerialCodecRun(wrongId.run.info));
+    }
+    {
+        BitpackIntRunFixture oldVer{ 1, 5, 16 };
+        oldVer.run.info.transform.trid = ZL_StandardTransformID_bitpack_serial;
+        oldVer.run.info.frameFormatVersion = 2;
+        oldVer.outputInfo[0].shape.type    = ZL_Type_serial;
+        EXPECT_FALSE(isBitpackSerialCodecRun(oldVer.run.info));
+    }
+}
+
 } // namespace
 } // namespace openzl::gpu

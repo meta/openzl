@@ -9,23 +9,26 @@
 #include "openzl/common/errors_internal.h"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/shared/overflow.h"
+#include "openzl/zl_data.h"
 #include "openzl/zl_errors.h"
 #include "openzl/zl_opaque_types.h"
 
 namespace openzl::gpu {
 
 /**
- * Parses a bitpack_int codec header for a packed input of @p packedSize bytes
- * and verifies core's exact-fill and output byte-size invariants.
+ * Parses a bitpack codec header for a packed input of @p packedSize bytes and
+ * verifies core's exact-fill and output byte-size invariants.
  *
- * Matches core's @c DI_bitpack_numeric: returns @c header_unknown for header
- * sizes outside `[1, 2]`, @c integerOverflow if `packedSize * 8` or
+ * Matches core's @c DI_bitpack_typed: returns @c header_unknown for header
+ * sizes outside `[1, 2]` or a @c ZL_Type_serial output whose header declares
+ * `eltWidth != 1`, @c integerOverflow if `packedSize * 8` or
  * `numElts * eltWidth` overflows `size_t`, and @c corruption for invalid bit
  * counts, excess omitted elements, or packed bytes not filled by `numElts`.
  */
-inline ZL_Report parseBitpackIntHeader(
+inline ZL_Report parseBitpackHeader(
         poly::span<const std::byte> header_h,
         size_t packedSize,
+        ZL_Type outputType,
         ZL_BitpackHeader& parsed,
         size_t& outputBytes,
         ZL_OperationContext* opCtx = nullptr)
@@ -40,6 +43,13 @@ inline ZL_Report parseBitpackIntHeader(
     ZL_BitpackHeader header{};
     ZL_ERR_IF_ERR(ZL_BitpackHeader_parse(
             &header, header_h.data(), header_h.size(), packedSize));
+    if (outputType == ZL_Type_serial) {
+        ZL_ERR_IF_NE(
+                header.eltWidth,
+                1,
+                header_unknown,
+                "Serialized bitpack output must have width 1");
+    }
 
     // Core verifies after decode that the decoded elements consume packedSize.
     // Because packedSize <= SIZE_MAX / 8 and numElts <= packedSize * 8 /

@@ -132,8 +132,13 @@ class NumericBatch {
             std::vector<NumericRun> runs,
             size_t packedSkew,
             size_t outputSkew,
-            bool varyPackedSkew)
-            : runs_{ std::move(runs) }, placed_(runs_.size())
+            bool varyPackedSkew,
+            ZL_StandardTransformID transform =
+                    ZL_StandardTransformID_bitpack_int,
+            ZL_Type outputType = ZL_Type_numeric)
+            : runs_{ std::move(runs) },
+              placed_(runs_.size()),
+              transform_{ transform }
     {
         size_t packedBytes = 16;
         size_t outputBytes = 16;
@@ -167,7 +172,7 @@ class NumericBatch {
                           .availableStorage = { packed, 0 },
             };
             d.outputInfo = {
-                .shape       = { ZL_Type_numeric, n, run.eltWidth },
+                .shape       = { outputType, n, run.eltWidth },
                 .storageSize = { outBytes, 0 },
             };
             d.input  = { .data_d = n != 0 ? packed_d_.get() + d.packedAt
@@ -175,8 +180,7 @@ class NumericBatch {
             d.output = { .data_d = n != 0 ? outputs_d_.get() + d.outputAt
                                           : nullptr };
             bound_.push_back(
-                    { .info    = { .transform          = { trt_standard,
-                                                           ZL_StandardTransformID_bitpack_int },
+                    { .info    = { .transform = { trt_standard, transform_ },
                                    .frameFormatVersion = ZL_MAX_FORMAT_VERSION,
                                    .codecHeader_h      = run.header,
                                    .inputs             = { &d.inputInfo, 1 },
@@ -191,7 +195,10 @@ class NumericBatch {
 
     void expectDecodesAsCore() const
     {
-        const poly::span<const DecodeKernel> kernels = bitpackIntCudaKernels();
+        const poly::span<const DecodeKernel> kernels =
+                transform_ == ZL_StandardTransformID_bitpack_serial
+                ? bitpackSerialCudaKernels()
+                : bitpackIntCudaKernels();
         ASSERT_EQ(kernels.size(), 1u);
         for (const BoundCodecRun& run : bound_) {
             ASSERT_TRUE(kernels[0].accepts(run.info));
@@ -240,6 +247,7 @@ class NumericBatch {
 
     std::vector<NumericRun> runs_;
     std::vector<DeviceRun> placed_;
+    ZL_StandardTransformID transform_;
     std::vector<BoundCodecRun> bound_;
     DevicePtr<uint8_t> packed_d_;
     DevicePtr<uint8_t> outputs_d_;
@@ -411,6 +419,41 @@ TEST(DecodeBitpackCudaTest, RejectsOverflowingSliceCountsAndInvalidScratch)
                     sizeof(BitpackRange),
                     stream.get()),
             cudaErrorInvalidValue);
+}
+
+std::vector<NumericRun> makeAllSerialRuns()
+{
+    std::mt19937_64 rng{ 27 };
+    std::vector<NumericRun> runs;
+    for (int nbBits = 1; nbBits <= 8; ++nbBits) {
+        for (const size_t n : { size_t{ 0 },
+                                size_t{ 1 },
+                                size_t{ 7 },
+                                size_t{ 8 },
+                                size_t{ 9 },
+                                size_t{ 100003 } }) {
+            runs.push_back(encodeNumeric(1, nbBits, n, rng, true));
+        }
+    }
+    return runs;
+}
+
+TEST(DecodeBitpackCudaTest, DecodesEverySerialBitCountAsCoreDoes)
+{
+    const NumericBatch batch{
+        makeAllSerialRuns(), 0, 0, false, ZL_StandardTransformID_bitpack_serial,
+        ZL_Type_serial
+    };
+    batch.expectDecodesAsCore();
+}
+
+TEST(DecodeBitpackCudaTest, DecodesMisalignedSerialRunsAsCoreDoes)
+{
+    const NumericBatch batch{
+        makeAllSerialRuns(), 1, 1, true, ZL_StandardTransformID_bitpack_serial,
+        ZL_Type_serial
+    };
+    batch.expectDecodesAsCore();
 }
 
 } // namespace

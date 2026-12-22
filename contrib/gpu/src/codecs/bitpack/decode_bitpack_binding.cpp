@@ -17,6 +17,18 @@
 namespace openzl::gpu {
 namespace {
 
+struct BitpackIntBindingLayout {
+    static constexpr ZL_StandardTransformID kTransform =
+            ZL_StandardTransformID_bitpack_int;
+    static constexpr ZL_Type kOutputType = ZL_Type_numeric;
+};
+
+struct BitpackSerialBindingLayout {
+    static constexpr ZL_StandardTransformID kTransform =
+            ZL_StandardTransformID_bitpack_serial;
+    static constexpr ZL_Type kOutputType = ZL_Type_serial;
+};
+
 struct ParsedBitpackRun {
     size_t packedSize = 0;
     size_t numElts    = 0;
@@ -24,11 +36,12 @@ struct ParsedBitpackRun {
     uint32_t eltWidth = 0;
 };
 
-std::optional<ParsedBitpackRun> parseBitpackIntRun(
+template <typename Layout>
+std::optional<ParsedBitpackRun> parseBitpackRun(
         const CodecRunInfo& run) noexcept
 {
     if (run.transform.trt != trt_standard
-        || run.transform.trid != ZL_StandardTransformID_bitpack_int
+        || run.transform.trid != Layout::kTransform
         || run.frameFormatVersion < kBitpackMinFormatVersion
         || run.inputs.size() != 1 || run.outputs.size() != 1) {
         return std::nullopt;
@@ -41,11 +54,15 @@ std::optional<ParsedBitpackRun> parseBitpackIntRun(
     }
     ZL_BitpackHeader header{};
     size_t outputBytes = 0;
-    if (ZL_isError(parseBitpackIntHeader(
-                run.codecHeader_h, input.shape.numElts, header, outputBytes))) {
+    if (ZL_isError(parseBitpackHeader(
+                run.codecHeader_h,
+                input.shape.numElts,
+                Layout::kOutputType,
+                header,
+                outputBytes))) {
         return std::nullopt;
     }
-    if (output.shape.type != ZL_Type_numeric
+    if (output.shape.type != Layout::kOutputType
         || output.shape.eltWidth != header.eltWidth
         || output.shape.numElts != header.numElts
         || output.storageSize.dataBytes < outputBytes) {
@@ -59,20 +76,14 @@ std::optional<ParsedBitpackRun> parseBitpackIntRun(
     };
 }
 
-} // namespace
-
-bool isBitpackIntCodecRun(const CodecRunInfo& run) noexcept
-{
-    return parseBitpackIntRun(run).has_value();
-}
-
-std::optional<BitpackRange> asBitpackIntCodecRun(
-        const BoundCodecRun& run) noexcept
+template <typename Layout>
+std::optional<BitpackRange> asBitpackRun(const BoundCodecRun& run) noexcept
 {
     if (run.inputs.size() != 1 || run.outputs.size() != 1) {
         return std::nullopt;
     }
-    const std::optional<ParsedBitpackRun> parsed = parseBitpackIntRun(run.info);
+    const std::optional<ParsedBitpackRun> parsed =
+            parseBitpackRun<Layout>(run.info);
     if (!parsed.has_value()) {
         return std::nullopt;
     }
@@ -91,6 +102,30 @@ std::optional<BitpackRange> asBitpackIntCodecRun(
         .reserved  = 0,
         .nbElts    = parsed->numElts,
     };
+}
+
+} // namespace
+
+bool isBitpackIntCodecRun(const CodecRunInfo& run) noexcept
+{
+    return parseBitpackRun<BitpackIntBindingLayout>(run).has_value();
+}
+
+std::optional<BitpackRange> asBitpackIntCodecRun(
+        const BoundCodecRun& run) noexcept
+{
+    return asBitpackRun<BitpackIntBindingLayout>(run);
+}
+
+bool isBitpackSerialCodecRun(const CodecRunInfo& run) noexcept
+{
+    return parseBitpackRun<BitpackSerialBindingLayout>(run).has_value();
+}
+
+std::optional<BitpackRange> asBitpackSerialCodecRun(
+        const BoundCodecRun& run) noexcept
+{
+    return asBitpackRun<BitpackSerialBindingLayout>(run);
 }
 
 } // namespace openzl::gpu

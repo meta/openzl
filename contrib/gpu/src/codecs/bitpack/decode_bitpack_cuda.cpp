@@ -20,10 +20,39 @@
 namespace openzl::gpu {
 namespace {
 
-constexpr const char* kBitpackIntName = "bitpack_int.cuda";
-constexpr size_t kMinSliceElts        = 2048;
-constexpr size_t kMaxSliceElts        = kBitpackDefaultMaxSliceElts;
-constexpr size_t kTargetSlices        = 512;
+constexpr size_t kMinSliceElts = 2048;
+constexpr size_t kMaxSliceElts = kBitpackDefaultMaxSliceElts;
+constexpr size_t kTargetSlices = 512;
+
+struct BitpackIntKernelSpec {
+    static constexpr const char* kName = "bitpack_int.cuda";
+
+    static bool accepts(const CodecRunInfo& run) noexcept
+    {
+        return isBitpackIntCodecRun(run);
+    }
+
+    static std::optional<BitpackRange> asRange(
+            const BoundCodecRun& run) noexcept
+    {
+        return asBitpackIntCodecRun(run);
+    }
+};
+
+struct BitpackSerialKernelSpec {
+    static constexpr const char* kName = "bitpack_serial.cuda";
+
+    static bool accepts(const CodecRunInfo& run) noexcept
+    {
+        return isBitpackSerialCodecRun(run);
+    }
+
+    static std::optional<BitpackRange> asRange(
+            const BoundCodecRun& run) noexcept
+    {
+        return asBitpackSerialCodecRun(run);
+    }
+};
 
 constexpr size_t ceilDivSize(size_t num, size_t denom) noexcept
 {
@@ -43,7 +72,7 @@ size_t sliceEltsForShard(size_t totalElts) noexcept
     return std::clamp(target, kMinSliceElts, kMaxSliceElts);
 }
 
-ZL_Report measureBitpackIntRuns(
+ZL_Report measureBitpackRuns(
         poly::span<const CodecRunInfo> runs,
         ShardMeasure& measure)
 {
@@ -94,7 +123,8 @@ ZL_Report chooseBitpackLaunch(
     return ZL_returnSuccess();
 }
 
-ZL_Report describeBitpackIntRuns(
+template <typename Spec>
+ZL_Report describeBitpackRuns(
         const BatchChoices&,
         poly::span<const BoundCodecRun> runs,
         poly::span<std::byte> descriptors_h)
@@ -109,19 +139,19 @@ ZL_Report describeBitpackIntRuns(
     const size_t sliceElts = sliceEltsForShard(totalElts);
     size_t offset          = 0;
     for (const BoundCodecRun& run : runs) {
-        const std::optional<BitpackRange> range = asBitpackIntCodecRun(run);
+        const std::optional<BitpackRange> range = Spec::asRange(run);
         ZL_ERR_IF(
                 !range.has_value(),
                 parameter_invalid,
                 "%s: bound run is invalid or has a null address",
-                kBitpackIntName);
+                Spec::kName);
         for (BitpackRange rest = *range; rest.nbElts > 0;) {
             ZL_ERR_IF_LT(
                     descriptors_h.size() - offset,
                     sizeof(BitpackRange),
                     logicError,
                     "%s: the runs have more slices than measured",
-                    kBitpackIntName);
+                    Spec::kName);
             const BitpackRange slice = rest.peel(sliceElts);
             std::copy_n(
                     reinterpret_cast<const std::byte*>(&slice),
@@ -135,11 +165,12 @@ ZL_Report describeBitpackIntRuns(
             descriptors_h.size(),
             logicError,
             "%s: the runs have fewer slices than measured",
-            kBitpackIntName);
+            Spec::kName);
     return ZL_returnSuccess();
 }
 
-ZL_Report launchBitpackIntSlices(
+template <typename Spec>
+ZL_Report launchBitpackSlices(
         const BatchChoices&,
         poly::span<const std::byte> descriptors_h,
         void* scratch_d,
@@ -153,7 +184,7 @@ ZL_Report launchBitpackIntSlices(
             0,
             logicError,
             "%s: descriptor buffer size is not a multiple of descriptor size",
-            kBitpackIntName);
+            Spec::kName);
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
@@ -166,7 +197,7 @@ ZL_Report launchBitpackIntSlices(
                             != 0u,
             logicError,
             "%s: scratch is null, undersized, or misaligned",
-            kBitpackIntName);
+            Spec::kName);
     const cudaError_t err = bitpackDecodeSlices(
             reinterpret_cast<const BitpackRange*>(descriptors_h.data()),
             static_cast<uint32_t>(numSlices),
@@ -178,9 +209,22 @@ ZL_Report launchBitpackIntSlices(
             cudaSuccess,
             transform_executionFailure,
             "%s: %s",
-            kBitpackIntName,
+            Spec::kName,
             cudaGetErrorString(err));
     return ZL_returnSuccess();
+}
+
+template <typename Spec>
+constexpr DecodeKernel makeBitpackKernel()
+{
+    return {
+        .name     = Spec::kName,
+        .accepts  = Spec::accepts,
+        .measure  = measureBitpackRuns,
+        .choose   = chooseBitpackLaunch,
+        .describe = describeBitpackRuns<Spec>,
+        .launch   = launchBitpackSlices<Spec>,
+    };
 }
 
 } // namespace
@@ -188,12 +232,15 @@ ZL_Report launchBitpackIntSlices(
 poly::span<const DecodeKernel> bitpackIntCudaKernels()
 {
     static constexpr DecodeKernel kKernels[] = {
-        { .name     = kBitpackIntName,
-          .accepts  = isBitpackIntCodecRun,
-          .measure  = measureBitpackIntRuns,
-          .choose   = chooseBitpackLaunch,
-          .describe = describeBitpackIntRuns,
-          .launch   = launchBitpackIntSlices },
+        makeBitpackKernel<BitpackIntKernelSpec>(),
+    };
+    return { kKernels, 1 };
+}
+
+poly::span<const DecodeKernel> bitpackSerialCudaKernels()
+{
+    static constexpr DecodeKernel kKernels[] = {
+        makeBitpackKernel<BitpackSerialKernelSpec>(),
     };
     return { kKernels, 1 };
 }

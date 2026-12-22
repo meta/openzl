@@ -42,6 +42,9 @@ DeviceKernelTable cudaKernelTable(
     setKernels(
             table[ZL_StandardTransformID_bitpack_int], bitpackIntCudaKernels());
     setKernels(
+            table[ZL_StandardTransformID_bitpack_serial],
+            bitpackSerialCudaKernels());
+    setKernels(
             table[ZL_StandardTransformID_transpose_split],
             transposeSplitCudaKernels(transposeSplitWideStores));
     setKernels(table[ZL_StandardTransformID_zigzag], zigzagCudaKernels());
