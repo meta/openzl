@@ -72,6 +72,7 @@ cpp_library(
         "../checksum:cuda_checksum",
         "../codecs/bitunpack:decode_bitunpack_cuda",
         "../codecs/divide_by:decode_divide_by_cuda",
+        "../codecs/flatpack:decode_flatpack_cuda",
         "../codecs/float_deconstruct:decode_float_deconstruct_cuda",
         "../codecs/tokenize:decode_tokenize_cuda",
         "../codecs/transpose_split:decode_transpose_split_cuda",

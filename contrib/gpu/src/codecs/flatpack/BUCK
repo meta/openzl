@@ -1,0 +1,160 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_flatpack_output",
+    srcs = ["plan_flatpack_output.cpp"],
+    headers = relative_headers([
+        "flatpack_format.hpp",
+        "plan_flatpack_output.hpp",
+    ]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_flatpack_binding",
+    srcs = ["decode_flatpack_binding.cpp"],
+    headers = relative_headers(["decode_flatpack_binding.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":plan_flatpack_output",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_flatpack",
+    srcs = [
+        "decode_flatpack.cu",
+        "decode_flatpack_staged.cu",
+    ],
+    headers = relative_headers([
+        "decode_flatpack.cuh",
+        "decode_flatpack_device.cuh",
+    ]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../common:cuda_error",
+        "../../common:cuda_launch",
+        "../../common:failure_word",
+    ],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        ":decode_flatpack_binding",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_flatpack_cuda",
+    srcs = ["decode_flatpack_cuda.cpp"],
+    headers = relative_headers(["decode_flatpack_cuda.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_error",
+        ":decode_flatpack",
+        ":decode_flatpack_binding",
+    ],
+    exported_deps = [
+        "../../../../../cpp:openzl_cpp",
+        "../../common:codec_decode_execution",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "flatpack_test_data",
+    headers = relative_headers(["tests/flatpack_test_data.hpp"]),
+    header_namespace = "",
+    exported_deps = ["../../../../..:zstronglib"],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_flatpack_output_test",
+    srcs = ["tests/PlanFlatpackOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../planning:codec_decode_registry",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_flatpack_binding",
+        ":flatpack_test_data",
+        ":plan_flatpack_output",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_flatpack_cuda_test",
+    srcs = ["tests/DecodeFlatpackCudaTest.cu"],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../common:cuda_raii",
+        "../../common:failure_report",
+        "../../device:decode_dispatch",
+        "fbsource//third-party/googletest:gtest",
+        ":decode_flatpack_binding",
+        ":decode_flatpack_cuda",
+        ":flatpack_test_data",
+        ":plan_flatpack_output",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_binary(
+    # @autodeps-skip
+    name = "bench_decode_flatpack",
+    srcs = ["bench/bench_decode_flatpack.cu"],
+    keep_gpu_sections = True,
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        "../../bench:gpu_bench",
+        "../../common:cuda_raii",
+        ":decode_flatpack",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
