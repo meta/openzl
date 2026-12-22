@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
 #include <gtest/gtest.h>
 
@@ -821,7 +822,7 @@ TEST(DecodeDivideByCudaTest,
 {
     // End-to-end mixed batch combining:
     //  0: valid divide_by u32 frame (must decode on GPU)
-    //  1: unsupported Bitpack frame (must request CPU fallback, NOT broken)
+    //  1: unsupported LZ frame (must request CPU fallback, NOT broken)
     //  2: divide_by frame with header mutated to divisor == 0 (broken at
     //     planning -> corruption, cpuFallback_h == 0)
     //  3: divide_by frame with overflowing quotient + content checksum on,
@@ -836,17 +837,21 @@ TEST(DecodeDivideByCudaTest,
     const std::string good32 =
             test::encodeDivideBySerialFrame<uint32_t>(v32, 13);
 
-    // Unsupported codec frame (Bitpack on serial->numeric).
-    std::vector<uint32_t> bpVals(1024);
-    for (size_t i = 0; i < bpVals.size(); ++i) {
-        bpVals[i] = static_cast<uint32_t>(i % 15);
+    // Keep serial output so this frame reaches the unsupported LZ planner.
+    std::string lzInput(4096, '\0');
+    for (size_t i = 0; i < lzInput.size(); ++i) {
+        lzInput[i] = static_cast<char>(i % 15);
     }
-    Compressor bpComp;
-    bpComp.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    Compressor lzComp;
+    lzComp.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const auto lz = lzComp.buildStaticGraph(
+            nodes::Lz::node,
+            { graphs::Store{}(),
+              graphs::Store{}(),
+              graphs::Store{}(),
+              graphs::Store{}() });
     const std::string unsupported = testkit::makeFrameWithGraph(
-            bpComp,
-            nodes::ConvertSerialToNumLE32{}(bpComp, graphs::Bitpack{}()),
-            Input::refSerial(bpVals.data(), bpVals.size() * sizeof(uint32_t)));
+            lzComp, lz, Input::refSerial(lzInput.data(), lzInput.size()));
 
     // Frame 2: valid divide_by u8 frame (checksums off) whose 1-byte varint
     // header (divisor = 73) is mutated to 0.
@@ -922,7 +927,7 @@ TEST(DecodeDivideByCudaTest,
     const std::vector<BatchItem> items{
         { good32, bytesOf(v32).size(), 0, 0, bytesOf(v32) },
         { unsupported,
-          bpVals.size() * sizeof(uint32_t),
+          lzInput.size(),
           ZL_ErrorCode_temporaryLibraryLimitation,
           ZL_ErrorCode_temporaryLibraryLimitation,
           {} },

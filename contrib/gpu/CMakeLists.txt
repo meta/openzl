@@ -79,6 +79,13 @@ if (OPENZL_GPU_CUDA)
         )
         target_link_libraries(bench_decode_transpose_split PRIVATE openzl_gpu_cuda)
     endif()
+
+    add_executable(bench_decode_bitpack EXCLUDE_FROM_ALL
+        src/codecs/bitpack/bench/bench_decode_bitpack.cu
+        src/codecs/bitpack/tests/bitpack_test_frames.cpp
+    )
+    target_link_libraries(bench_decode_bitpack PRIVATE openzl_gpu_cuda)
+    apply_openzl_compile_options_to_target(bench_decode_bitpack)
 endif()
 
 # The Nimble frame benchmark makes its frames with testkit, which links the
