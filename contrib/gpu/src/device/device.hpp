@@ -5,10 +5,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/jump_table_format.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/zl_errors.h"
 
@@ -31,6 +33,16 @@ struct DeviceToDeviceCopy {
 struct HostToDeviceCopy {
     std::byte* dst_d;
     poly::span<const std::byte> src_h;
+};
+
+/** The gathered jump tables of a batch of frames, in host memory. */
+struct GatheredJumpTables {
+    /// Owns the memory of @c slots_h and @c data_h.
+    std::shared_ptr<const std::byte[]> storage_h;
+    /// One slot per frame of the gather, in the same order.
+    poly::span<const jump_table::GatherSlot> slots_h;
+    /// The gathered bytes, at each frame's base.
+    poly::span<const std::byte> data_h;
 };
 
 class Device;
@@ -153,6 +165,53 @@ class Stream {
      * may still be running.
      */
     ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy> copies) const;
+
+    /**
+     * Whether the runtime of this stream can gather jump tables.
+     *
+     * @returns 1 if it can, 0 if it cannot, or the runtime's error if it
+     * cannot tell.
+     */
+    ZL_Report canGatherJumpTables() const;
+
+    /**
+     * Copies bytes of each of @p frames into host memory, in one round trip,
+     * at the frame's base of the gathered data. @p mode says what it copies
+     * (see @c jump_table::GatherMode): the jump table and the headers that
+     * its chunk directory locates, or the frame's ranges of @p ranges. In a
+     * gather of heads, a frame whose bytes do not fit in its capacity gets
+     * @c jump_table::GatherStatus::Overflow and the capacity that it needs.
+     *
+     * @param frames In host memory. Each frame must stay valid until this
+     * function returns. The frames' capacities must not overlap, because the
+     * frames gather at the same time.
+     * @param ranges @c jump_table::GatherMode::Ranges: the ranges of the
+     * frames, in host memory. Empty for @c jump_table::GatherMode::Heads.
+     * @param dataSize Bytes of gathered data. Each frame's base plus capacity
+     * must not exceed it. A runtime can limit it: the CUDA runtime stages a
+     * gather in at most 4 GiB of pinned host memory.
+     * @param gathered Receives one slot per frame on success.
+     * @returns Success, @c parameter_invalid if the mode is unknown, if a
+     * frame of more than 0 bytes has no address, if a frame's capacity lies
+     * outside @p dataSize, if there are more than @c UINT32_MAX frames, if a
+     * gather of heads has ranges, or in @c jump_table::GatherMode::Ranges if
+     * a frame's ranges lie outside @p ranges or outside the frame, or do not
+     * fit in its capacity,
+     * @c temporaryLibraryLimitation if the runtime cannot gather,
+     * @c allocation if the runtime cannot get host memory for the result, or
+     * an error if the runtime fails. On success no work that it enqueued is
+     * still running. On an error after the launch, the runtime may not be
+     * able to wait (for example, while another thread captures CUDA work in
+     * global mode), so the frames must stay valid until the work on this
+     * stream completes.
+     * @throws std::bad_alloc if an allocation fails.
+     */
+    ZL_Report gatherJumpTables(
+            jump_table::GatherMode mode,
+            poly::span<const jump_table::GatherFrame> frames,
+            poly::span<const jump_table::GatherRange> ranges,
+            uint64_t dataSize,
+            GatheredJumpTables& gathered) const;
 
     /**
      * Writes the planning outcome of each frame to the frame status array of
@@ -337,6 +396,16 @@ class Device {
     virtual ZL_Report doCopyHostToDevice(
             poly::span<const HostToDeviceCopy> copies,
             void* native) = 0;
+    // A runtime that gathers jump tables overrides both. The default cannot
+    // gather.
+    virtual ZL_Report doCanGatherJumpTables() const;
+    virtual ZL_Report doGatherJumpTables(
+            jump_table::GatherMode mode,
+            poly::span<const jump_table::GatherFrame> frames,
+            poly::span<const jump_table::GatherRange> ranges,
+            uint64_t dataSize,
+            GatheredJumpTables& gathered,
+            void* native);
     virtual ZL_Report doInitializeDecodeStatuses(
             const FailureOutputs& failure,
             poly::span<const uint32_t> frameStatuses_h,

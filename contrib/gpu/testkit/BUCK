@@ -202,6 +202,8 @@ cpp_unittest(
     srcs = ["tests/HostMemoryDeviceTest.cpp"],
     network_access = network_access_utils.none(),
     deps = [
+        "../src/common:jump_table_format",
+        "../src/device:device",
         "fbsource//third-party/googletest:gtest",
         ":host_memory_device",
     ],

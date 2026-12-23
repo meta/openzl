@@ -125,9 +125,77 @@ struct HostChecksumKernel {
     };
 };
 
+namespace jt = jump_table;
+
+/// Copies the trailer and the heads of @p frame to its base of @p data_h, and
+/// returns its slot, as the CUDA gather kernel does.
+jt::GatherSlot gatherHeads(const jt::GatherFrame& frame, std::byte* data_h)
+{
+    const jt::HeadsGather gather =
+            jt::planHeadsGather(frame.src_d, frame.srcSize);
+    if (gather.status == jt::GatherStatus::Ok && gather.size > frame.capacity) {
+        return {
+            static_cast<uint32_t>(jt::GatherStatus::Overflow), 0, gather.size, 0
+        };
+    }
+    if (gather.status != jt::GatherStatus::Ok) {
+        return { static_cast<uint32_t>(gather.status), 0, 0, 0 };
+    }
+    std::byte* const out = data_h + frame.base;
+    uint64_t pos =
+            jt::kLeadInSize + uint64_t{ gather.recordsSize } + jt::kTailSize;
+    std::memcpy(out, frame.src_d + gather.trailerOffset, pos);
+    std::memcpy(out + pos, frame.src_d, gather.frameHeadSize);
+    pos += gather.frameHeadSize;
+    // planHeadsGather checked every chunk.
+    for (uint64_t i = 0; i < gather.directory.numChunks(); ++i) {
+        jt::DirectoryChunk chunk{};
+        gather.directory.chunk(i, chunk);
+        const uint64_t headersSize =
+                chunk.formalHeaderSize + chunk.transformHeadersSize;
+        std::memcpy(out + pos, frame.src_d + chunk.offset, headersSize);
+        pos += headersSize;
+    }
+    out[pos] = static_cast<std::byte>(frame.src_d[gather.frameSize - 1]);
+    return { static_cast<uint32_t>(jt::GatherStatus::Ok),
+             gather.recordsSize,
+             gather.size,
+             gather.frameSize };
+}
+
+/// Copies the ranges of @p frame to its base of @p data_h, and returns its
+/// slot, as the CUDA gather kernel does. @c Stream::gatherJumpTables checked
+/// the ranges.
+jt::GatherSlot gatherRanges(
+        const jt::GatherFrame& frame,
+        poly::span<const jt::GatherRange> ranges,
+        std::byte* data_h)
+{
+    uint64_t pos = 0;
+    for (const jt::GatherRange& range : ranges.subspan(
+                 static_cast<size_t>(frame.firstRange),
+                 static_cast<size_t>(frame.numRanges))) {
+        // A frame of 0 bytes can have no address.
+        if (range.size == 0) {
+            continue;
+        }
+        std::memcpy(
+                data_h + frame.base + pos,
+                frame.src_d + range.offset,
+                range.size);
+        pos += range.size;
+    }
+    return { static_cast<uint32_t>(jt::GatherStatus::Ok), 0, pos, 0 };
+}
+
 class HostMemoryDevice final : public Device {
    public:
-    HostMemoryDevice() : Device(kernelTable()) {}
+    HostMemoryDevice(size_t* roundTrips, size_t* bytesToHost)
+            : Device(kernelTable()),
+              roundTrips_(roundTrips),
+              bytesToHost_(bytesToHost)
+    {
+    }
 
     static DeviceKernelTable kernelTable()
     {
@@ -168,9 +236,11 @@ class HostMemoryDevice final : public Device {
             poly::span<const DeviceToHostCopy> copies,
             void*) override
     {
+        countRoundTrip();
         for (const DeviceToHostCopy& copy : copies) {
             if (!copy.dst_h.empty()) {
                 std::memcpy(copy.dst_h.data(), copy.src_d, copy.dst_h.size());
+                countBytesToHost(copy.dst_h.size());
             }
         }
         return ZL_returnSuccess();
@@ -222,6 +292,64 @@ class HostMemoryDevice final : public Device {
         }
         return ZL_returnSuccess();
     }
+
+    ZL_Report doCanGatherJumpTables() const override
+    {
+        return ZL_returnValue(1);
+    }
+
+    ZL_Report doGatherJumpTables(
+            jt::GatherMode mode,
+            poly::span<const jt::GatherFrame> frames,
+            poly::span<const jt::GatherRange> ranges,
+            uint64_t dataSize,
+            GatheredJumpTables& gathered,
+            void*) override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        countRoundTrip();
+        ZL_ERR_IF_GT(
+                frames.size(), SIZE_MAX / sizeof(jt::GatherSlot), allocation);
+        const size_t slotBytes = frames.size() * sizeof(jt::GatherSlot);
+        ZL_ERR_IF_GT(dataSize, SIZE_MAX - slotBytes, allocation);
+        std::shared_ptr<std::byte[]> storage_h{
+            new std::byte[slotBytes + static_cast<size_t>(dataSize)]
+        };
+        auto* const slots_h =
+                reinterpret_cast<jt::GatherSlot*>(storage_h.get());
+        std::byte* const data_h = storage_h.get() + slotBytes;
+        for (size_t f = 0; f < frames.size(); ++f) {
+            slots_h[f] = mode == jt::GatherMode::Heads
+                    ? gatherHeads(frames[f], data_h)
+                    : gatherRanges(frames[f], ranges, data_h);
+            if (slots_h[f].status
+                == static_cast<uint32_t>(jt::GatherStatus::Ok)) {
+                countBytesToHost(static_cast<size_t>(slots_h[f].size));
+            }
+        }
+        gathered.slots_h   = { slots_h, frames.size() };
+        gathered.data_h    = { data_h, static_cast<size_t>(dataSize) };
+        gathered.storage_h = std::move(storage_h);
+        return ZL_returnSuccess();
+    }
+
+   private:
+    void countRoundTrip()
+    {
+        if (roundTrips_ != nullptr) {
+            ++*roundTrips_;
+        }
+    }
+
+    void countBytesToHost(size_t size)
+    {
+        if (bytesToHost_ != nullptr) {
+            *bytesToHost_ += size;
+        }
+    }
+
+    size_t* roundTrips_;
+    size_t* bytesToHost_;
 };
 
 } // namespace
@@ -238,9 +366,12 @@ const DecodeKernel& hostChecksumKernel(ZL_ErrorCode code)
             : HostChecksumKernel<ZL_ErrorCode_compressedChecksumWrong>::kKernel;
 }
 
-std::unique_ptr<Device> makeHostMemoryDevice()
+std::unique_ptr<Device> makeHostMemoryDevice(
+        size_t* roundTrips,
+        size_t* bytesToHost)
 {
-    return std::unique_ptr<Device>{ new (std::nothrow) HostMemoryDevice{} };
+    return std::unique_ptr<Device>{ new (std::nothrow) HostMemoryDevice{
+            roundTrips, bytesToHost } };
 }
 
 } // namespace openzl::gpu::testkit

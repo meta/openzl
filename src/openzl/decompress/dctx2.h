@@ -209,8 +209,9 @@ DCTX_prepareFrameChunk(
  * Stream references are bound against @p chunkRef, whose contents are not
  * accessed. Payload and checksum validation are left to the caller.
  * @p dctx must first be initialized.
- * @returns Success, or an errors if the stream layout exceeds @p chunkSize
- * or an error from decoding the header.
+ * @returns The size of the formal chunk header that the header decodes to,
+ * or an error if the stream layout exceeds @p chunkSize, or an error from
+ * decoding the header.
  */
 ZL_Report DCTX_prepareFrameChunkFromHeader(
         ZL_DCtx* dctx,

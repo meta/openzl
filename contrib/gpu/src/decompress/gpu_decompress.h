@@ -217,7 +217,9 @@ ZL_Report ZL_GPU_DCtx_resetParameters(ZL_GPU_DCtx* dctx);
  * At least one copy must be non-NULL, and two copies must hold the same bytes.
  * The decoder plans from the host copy when there is one, so it reads nothing
  * back from the device. It decodes from the device copy. Without one, it
- * copies the host copy to device memory from the provider of the context.
+ * copies the host copy to device memory from the provider of the context. A
+ * frame can end with a trailer, such as a jump table (see `gpu_jump_table.h`),
+ * which the decoder removes.
  *
  * Without a host copy, the decoder copies the whole frame to the host to plan
  * it, and waits once for all such frames of a call. This is temporary: a
@@ -229,7 +231,7 @@ typedef struct {
     const void* src_d;
     /// Host copy of the frame, pageable or pinned, or NULL.
     const void* src_h;
-    /// Size of the frame, in bytes.
+    /// Size of the frame and its trailer, if it has one, in bytes.
     size_t srcSize;
 } ZL_GPU_Frame;
 

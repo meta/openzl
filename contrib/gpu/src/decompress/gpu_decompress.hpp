@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "contrib/gpu/src/common/executor.hpp"
@@ -56,8 +57,8 @@ struct ParsedFrame {
     /// The bytes of the frame in host memory that planning can read, sorted by
     /// offset and disjoint. A host copy of the whole frame is one range at
     /// offset 0: the caller's host frame, or the full copy that
-    /// @c parseFrames makes of a device frame. Temporary: a device frame will
-    /// hold only the ranges that its jump table lists.
+    /// @c parseFrames makes of a device frame. A frame from its jump table
+    /// (see @c appendFetchedFrame) holds the ranges that the fetch gathered.
     std::vector<HostRange> ranges_h;
     /// 0 for a frame that parsed, which has at least one chunk. Otherwise the
     /// @c ZL_ErrorCode that rejected the frame, which then has no header, no
@@ -69,6 +70,20 @@ struct ParsedFrame {
     /// Whether the frame header says that each chunk holds the checksum of
     /// its decoded output, before the compressed checksum if there is one.
     bool hasContentChecksum = false;
+    /// Whether the header size and the chunks come from the frame's jump
+    /// table, and the host ranges from the fetch that the table guided (see
+    /// @c fetchJumpTables). Planning checks the table against the frame's
+    /// bytes. A table that does not match the frame, or host ranges that miss
+    /// bytes that planning reads, reject the frame with
+    /// @c temporaryLibraryLimitation, so the CPU decoder decides whether the
+    /// frame is broken (see @c ZL_GPU_Frame).
+    bool fromJumpTable = false;
+    /// Number of bytes of trailer, such as a jump table, right after the
+    /// frame in its host copy. A frame without a device copy uploads them with
+    /// the frame, so frames that are back to back in host memory stay back to
+    /// back on the device and share one copy. The decode reads only
+    /// @c frameSize bytes.
+    size_t trailerSize = 0;
 };
 
 /**
@@ -105,10 +120,19 @@ struct ParsedFrames {
 /** One chunk prepared for GPU decode planning. */
 struct PreparedGPUChunk {
     GPUChunk chunk;
-    /// Start of the chunk in the host range of its frame that holds it. The
-    /// stored streams of @c dctx point into it.
+    /// Start of the chunk in the host range that holds it, or in the device
+    /// copy when no single host range holds it. The plan records the stored
+    /// streams of @c dctx as offsets from it. Planning never reads through it.
     const std::byte* chunkStart = nullptr;
-    openzl::DCtx dctx;
+    /// The core context that prepares the chunk. Planning lends the contexts
+    /// that the pool holds to the chunks of the tasks that it prepares, and
+    /// creates a context only when it reaches a chunk without one. A table
+    /// that lists more chunks than the frame holds so creates contexts only
+    /// for the chunks that planning reaches.
+    std::optional<openzl::DCtx> dctx;
+    /// Whether @c dctx is a context that the pool lent and that planning has
+    /// not reached yet (see @c DCtxPool::giveBack).
+    bool lentUnreached = false;
     /// Concatenated private transform headers of the chunk.
     std::vector<std::byte> transformHeaders_h;
     /// Planning bytes of the stored streams, for the codec planners that read
@@ -125,8 +149,12 @@ struct PreparedGPUChunk {
  * than planning a small chunk. Core clears a context's chunk state at the
  * start of each chunk, so a context can serve any chunk of any frame.
  *
- * The pool keeps every context that it takes back, so it holds as many
- * contexts as the largest batch so far.
+ * Planning creates a context only for a chunk that it reaches. A task that
+ * fails before it reaches all of its chunks also returns the contexts lent to
+ * the chunks that it did not reach. The pool keeps those only to refill
+ * itself to its size when the call began lending, so a call leaves the pool
+ * at the larger of that size and the contexts that the call reached, and
+ * failed frames do not grow the pool from call to call.
  */
 class DCtxPool {
    public:
@@ -134,8 +162,23 @@ class DCtxPool {
     /// reset), or a new one if it holds none.
     openzl::DCtx take();
 
+    /// Records the number of contexts that the pool holds when a call starts
+    /// to lend them, the number to which @c giveBack refills the pool with
+    /// contexts that planning did not reach.
+    void beginLending() noexcept
+    {
+        lendingStart_ = dctxs_.size();
+    }
+
+    /// Moves contexts that the pool holds into the chunks of @p chunks that
+    /// hold none, in order, while the pool holds any. The contexts are not
+    /// reset yet: planning resets each context when it reaches its chunk.
+    void lend(poly::span<PreparedGPUChunk> chunks);
+
     /// Takes back the context of each of @p chunks, which must not be used
-    /// after this call.
+    /// after this call: every context that planning reached, and the contexts
+    /// lent to chunks that planning did not reach while the pool holds fewer
+    /// contexts than when the call began lending. It frees the others.
     void giveBack(poly::span<PreparedGPUChunk> chunks);
 
     /// Takes back @p dctxs, which must not be used after this call.
@@ -149,6 +192,8 @@ class DCtxPool {
 
    private:
     std::vector<openzl::DCtx> dctxs_;
+    /// The size of the pool when the current call began lending.
+    size_t lendingStart_ = 0;
 };
 
 /**
@@ -247,19 +292,27 @@ Result<std::vector<PlanningTask>> planningTasksOf(const ParsedFrames& frames);
  * bytes of each stored stream that a codec planner reads, such as zstd's frame
  * header. It reads no device memory.
  *
- * Each DCTX parses its chunk in the host range that holds it, so its stored
- * streams point into that range. The plan records them as offsets.
+ * Each DCTX takes its chunk's address from @c PreparedGPUChunk::chunkStart.
+ * The plan records its stored streams as offsets from that address.
  *
- * @param pool Gives the DCTX of each chunk, and takes them back on an error.
+ * For a frame from its jump table, it also checks the table against the
+ * frame: the frame header size, each chunk's header size and size, and the
+ * end-of-frame marker.
+ *
+ * @param pool Gives the DCTX of each chunk when planning reaches the chunk,
+ * and takes every DCTX back on an error.
  * @param executor Prepares the planning tasks of @p frames at the same time
  * when it is parallel. The result and the error do not depend on it.
  * @returns One prepared chunk per entry of @c frames.chunks, in the same
  * order, or the error of the first task that fails. @c parameter_invalid if a
  * frame has no host range, if a host range has no address or is out of order or
  * outside its frame, if a header or chunk is outside its frame, if no single
- * host range holds a chunk or other bytes inside the frame that planning
- * reads, or if chunks are not in increasing frame index order. @c corruption
- * if a frame ends before bytes that planning reads.
+ * host range holds a chunk of a frame without a device copy or other bytes
+ * inside a frame that does not come from its jump table, or if chunks are not
+ * in increasing frame index order. @c corruption if a frame ends before bytes
+ * that planning reads. @c temporaryLibraryLimitation if a jump table does not
+ * match its frame, or if the host ranges of a frame from its jump table miss
+ * bytes that planning reads.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  */
 Result<std::vector<PreparedGPUChunk>> prepareChunksForPlanning(

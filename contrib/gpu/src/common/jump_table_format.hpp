@@ -526,4 +526,202 @@ class ChunkDirectory {
     uint64_t markerOffset_ = 0;
 };
 
+/**
+ * The bytes that core's frame-header parser reads at least, also for a
+ * shorter header: core's @c FRAME_HEADER_SIZE_MIN. A gather copies them, so
+ * the host can check the frame header.
+ */
+inline constexpr uint64_t kFrameHeadMinSize = 9;
+
+/** What a gather copies from each frame. */
+enum class GatherMode : uint32_t {
+    /**
+     * The trailer and the bytes that its chunk directory locates, back to
+     * back: the trailer (lead-in, records, and tail), the frame head, the
+     * headers of each chunk (its formal header and its transform headers, as
+     * the directory sizes them), in chunk order, and the end-of-frame marker.
+     * The frame head is the first max(frame header size,
+     * @c kFrameHeadMinSize) bytes of the frame, but at most the frame (see
+     * @c planHeadsGather).
+     */
+    Heads = 0,
+    /// The frame's ranges of the gather's range list, back to back, in their
+    /// order.
+    Ranges = 1,
+};
+
+/** One range of a frame, for a gather in @c GatherMode::Ranges. */
+struct GatherRange {
+    /// Offset from the start of the frame.
+    uint64_t offset;
+    uint64_t size;
+};
+
+/**
+ * One frame of a gather. The host fills it, and the runtime gives it to its
+ * gather kernel.
+ */
+struct GatherFrame {
+    /// The frame in device memory.
+    const uint8_t* src_d;
+    /// Size of the frame and its trailer.
+    uint64_t srcSize;
+    /// Offset of the frame's gathered bytes in the gather's data.
+    uint64_t base;
+    /// Bytes of the gather's data that the frame can use at @c base.
+    uint64_t capacity;
+    /// @c GatherMode::Ranges: the index of the frame's first range in the
+    /// gather's range list, and the number of its ranges.
+    uint64_t firstRange;
+    uint64_t numRanges;
+};
+
+/** How the gather of one frame ended. */
+enum class GatherStatus : uint32_t {
+    Ok = 0,
+    /// The frame has no table that a gather can use: it has no trailer (see
+    /// @c findJumpTable), or the first record of its trailer is no chunk
+    /// directory (see @c locateHeads).
+    NoTable = 1,
+    /// The trailer is not removable (see @c TrailerStatus::NotRemovable), its
+    /// first record or the chunk directory is malformed, or a range lies
+    /// outside the frame.
+    Corrupt = 2,
+    /// The bytes to copy do not fit in the frame's capacity.
+    Overflow = 3,
+    /// The trailer has an unknown version or nonzero reserved bytes (see
+    /// @c TrailerStatus).
+    Unsupported = 4,
+};
+
+/**
+ * The gather result of one frame. On @c GatherStatus::Ok, the @c size bytes at
+ * the frame's base hold what the mode copies (see @c GatherMode). On
+ * @c GatherStatus::Overflow, @c size is the capacity that the frame needs.
+ */
+struct GatherSlot {
+    uint32_t status;
+    /// @c GatherMode::Heads: the records size of the trailer.
+    uint64_t recordsSize;
+    uint64_t size;
+    /// @c GatherMode::Heads: the bytes of the frame before its trailer.
+    uint64_t frameSize;
+};
+
+/** What a gather in @c GatherMode::Heads copies from one frame. */
+struct HeadsGather {
+    GatherStatus status;
+    uint64_t recordsSize;
+    /// Offset of the trailer in the source, where its lead-in starts.
+    uint64_t trailerOffset;
+    /// Bytes of the frame before its trailer.
+    uint64_t frameSize;
+    /// Bytes of the frame head to copy.
+    uint64_t frameHeadSize;
+    /// The chunk directory, in the source. @c locateHeads opens it, and
+    /// @c planHeadsGather checks every chunk.
+    ChunkDirectory directory;
+    /// Bytes to copy.
+    uint64_t size;
+};
+
+/**
+ * Finds the trailer and the chunk directory of the frame at @p src, the first
+ * step of @c planHeadsGather. It applies the removal rule (see
+ * @c findJumpTable) and reads only the first record: tags strictly increase,
+ * so a chunk directory is the first record if the trailer has one. On
+ * @c GatherStatus::Ok, the directory is open, and @c size counts the trailer
+ * and the frame head but no chunk headers yet. The host checks the framing of
+ * every record, and the checksum, from the gathered bytes.
+ */
+ZL_GPU_JT_HOST_DEVICE inline HeadsGather locateHeads(
+        const uint8_t* src,
+        uint64_t srcSize)
+{
+    HeadsGather gather{};
+    gather.status                  = GatherStatus::NoTable;
+    const TrailerLocation location = findJumpTable(src, srcSize);
+    if (location.status == TrailerStatus::None) {
+        return gather;
+    }
+    if (location.status == TrailerStatus::Unsupported) {
+        gather.status = GatherStatus::Unsupported;
+        return gather;
+    }
+    if (location.status != TrailerStatus::Found) {
+        gather.status = GatherStatus::Corrupt;
+        return gather;
+    }
+    RecordReader reader{ src + location.recordsOffset,
+                         location.tail.recordsSize };
+    Record first{};
+    const RecordStep step = reader.next(first);
+    if (step == RecordStep::End
+        || (step == RecordStep::Record
+            && first.tag != static_cast<uint64_t>(Tag::ChunkDirectory))) {
+        return gather;
+    }
+    gather.status = GatherStatus::Corrupt;
+    ChunkDirectory directory;
+    if (step != RecordStep::Record
+        || !directory.open(first.payload, first.size, location.frameSize)) {
+        return gather;
+    }
+    const uint64_t headSize = directory.frameHeaderSize() > kFrameHeadMinSize
+            ? directory.frameHeaderSize()
+            : kFrameHeadMinSize;
+    gather.status           = GatherStatus::Ok;
+    gather.frameHeadSize =
+            headSize < location.frameSize ? headSize : location.frameSize;
+    gather.recordsSize   = location.tail.recordsSize;
+    gather.trailerOffset = location.frameSize;
+    gather.frameSize     = location.frameSize;
+    gather.directory     = directory;
+    gather.size          = kLeadInSize + location.tail.recordsSize + kTailSize
+            + gather.frameHeadSize;
+    return gather;
+}
+
+/**
+ * Finds what a gather in @c GatherMode::Heads copies from the frame at
+ * @p src: @c locateHeads, then a check of every chunk of the directory, which
+ * keeps each chunk's headers inside the chunk and each chunk inside the frame.
+ * A chunk that fails its check makes the frame @c GatherStatus::Corrupt. The
+ * CUDA gather kernel makes the same checks, one entry per lane.
+ */
+ZL_GPU_JT_HOST_DEVICE inline HeadsGather planHeadsGather(
+        const uint8_t* src,
+        uint64_t srcSize)
+{
+    HeadsGather gather = locateHeads(src, srcSize);
+    if (gather.status != GatherStatus::Ok) {
+        return gather;
+    }
+    uint64_t headersBytes = 0;
+    for (uint64_t i = 0; i < gather.directory.numChunks(); ++i) {
+        DirectoryChunk chunk{};
+        if (!gather.directory.chunk(i, chunk)) {
+            gather.status = GatherStatus::Corrupt;
+            return gather;
+        }
+        // The chunks lie apart inside the frame, so the sum stays below the
+        // frame size.
+        headersBytes += chunk.formalHeaderSize + chunk.transformHeadersSize;
+    }
+    // The marker is the last byte of the frame.
+    gather.size += headersBytes + 1;
+    return gather;
+}
+
+/**
+ * Checks @p range of a frame of @p srcSize bytes, for a gather in
+ * @c GatherMode::Ranges, which copies only ranges inside the source.
+ */
+ZL_GPU_JT_HOST_DEVICE inline bool rangeFits(
+        const GatherRange& range,
+        uint64_t srcSize)
+{
+    return range.offset <= srcSize && range.size <= srcSize - range.offset;
+}
+
 } // namespace openzl::gpu::jump_table

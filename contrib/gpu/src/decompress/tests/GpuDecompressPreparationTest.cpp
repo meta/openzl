@@ -104,11 +104,11 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
                 parsed.chunks[i].chunkHeaderSize);
         EXPECT_EQ(
                 ZL_DCtx_getParameter(
-                        prepared.dctx.get(), ZL_DParam_enableCodecFusion),
+                        prepared.dctx->get(), ZL_DParam_enableCodecFusion),
                 ZL_TernaryParam_disable);
 
         const DFH_Struct* const frameHeader =
-                DCtx_getFrameHeader(prepared.dctx.get());
+                DCtx_getFrameHeader(prepared.dctx->get());
         ASSERT_NE(frameHeader, nullptr);
         EXPECT_EQ(VECTOR_SIZE(frameHeader->nodes), codecsPerChunk[i].size());
 
@@ -133,10 +133,10 @@ TEST(GPUDecompressPreparationTest, BuildsContextsWithoutReadingPayload)
         const uintptr_t chunkEnd = chunkBegin + prepared.chunk.chunkSize;
         size_t boundStreamCount  = 0;
         for (size_t streamIdx = 0;
-             streamIdx < ZL_DCtx_getNumStreams(prepared.dctx.get());
+             streamIdx < ZL_DCtx_getNumStreams(prepared.dctx->get());
              ++streamIdx) {
             const ZL_Data* const stream = ZL_DCtx_getConstStream(
-                    prepared.dctx.get(), static_cast<ZL_IDType>(streamIdx));
+                    prepared.dctx->get(), static_cast<ZL_IDType>(streamIdx));
             if (stream == nullptr || ZL_Data_rPtr(stream) == nullptr) {
                 continue;
             }

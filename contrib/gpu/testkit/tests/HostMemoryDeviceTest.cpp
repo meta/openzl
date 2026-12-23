@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/common/jump_table_format.hpp"
+#include "contrib/gpu/src/device/device.hpp"
 #include "contrib/gpu/testkit/host_memory_device.h"
 #include "openzl/common/wire_format.h"
 
@@ -196,6 +198,170 @@ TEST(HostMemoryDeviceTest, RejectsBadAllocationAndCopyArguments)
             ZL_ErrorCode_parameter_invalid);
 
     EXPECT_EQ(ptr_d, &sentinel);
+}
+
+TEST(HostMemoryDeviceTest, GathersAFrameWithoutBytesAsAFrameWithoutATable)
+{
+    // A frame of 0 bytes can have no address. This fails if the gather reads
+    // through the null address or reports a table.
+    const std::unique_ptr<Device> device = makeHostMemoryDevice();
+    ASSERT_NE(device, nullptr);
+    const jump_table::GatherFrame frames[] = { { .src_d      = nullptr,
+                                                 .srcSize    = 0,
+                                                 .base       = 0,
+                                                 .capacity   = 0,
+                                                 .firstRange = 0,
+                                                 .numRanges  = 0 } };
+    GatheredJumpTables gathered;
+
+    ZL_Report const result = device->defaultStream().gatherJumpTables(
+            jump_table::GatherMode::Heads, frames, {}, 0, gathered);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    ASSERT_EQ(gathered.slots_h.size(), 1u);
+    EXPECT_EQ(
+            gathered.slots_h[0].status,
+            static_cast<uint32_t>(jump_table::GatherStatus::NoTable));
+    EXPECT_EQ(gathered.slots_h[0].size, 0u);
+}
+
+TEST(HostMemoryDeviceTest, RejectsAGatherWhoseCapacityLiesOutsideItsData)
+{
+    // The stream checks each frame's place in the gathered data before the
+    // runtime writes there. This fails if the runtime runs the gather, or if
+    // the gather succeeds.
+    size_t roundTrips                    = 0;
+    const std::unique_ptr<Device> device = makeHostMemoryDevice(&roundTrips);
+    ASSERT_NE(device, nullptr);
+    const std::vector<std::byte> src(16);
+    const jump_table::GatherFrame frames[] = {
+        { .src_d      = reinterpret_cast<const uint8_t*>(src.data()),
+          .srcSize    = src.size(),
+          .base       = 8,
+          .capacity   = 16,
+          .firstRange = 0,
+          .numRanges  = 0 }
+    };
+    GatheredJumpTables gathered;
+
+    ZL_Report const result = device->defaultStream().gatherJumpTables(
+            jump_table::GatherMode::Heads, frames, {}, 16, gathered);
+
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(roundTrips, 0u);
+}
+
+TEST(HostMemoryDeviceTest, GathersTheRangesOfEachFrameBackToBack)
+{
+    // A gather of ranges copies each frame's ranges, in their order, to the
+    // frame's base, in one round trip, as the CUDA kernel does. This fails if
+    // a range lands at another place, a frame takes another frame's ranges,
+    // or the slot gives another size.
+    size_t roundTrips                    = 0;
+    const std::unique_ptr<Device> device = makeHostMemoryDevice(&roundTrips);
+    ASSERT_NE(device, nullptr);
+    const std::vector<uint8_t> first       = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const std::vector<uint8_t> second      = { 20, 21, 22, 23, 24, 25 };
+    const jump_table::GatherRange ranges[] = {
+        { .offset = 6, .size = 3 },
+        { .offset = 1, .size = 2 },
+        { .offset = 4, .size = 2 },
+    };
+    const jump_table::GatherFrame frames[] = {
+        { .src_d      = first.data(),
+          .srcSize    = first.size(),
+          .base       = 0,
+          .capacity   = 5,
+          .firstRange = 0,
+          .numRanges  = 2 },
+        { .src_d      = second.data(),
+          .srcSize    = second.size(),
+          .base       = 5,
+          .capacity   = 2,
+          .firstRange = 2,
+          .numRanges  = 1 },
+    };
+    GatheredJumpTables gathered;
+
+    ZL_Report const result = device->defaultStream().gatherJumpTables(
+            jump_table::GatherMode::Ranges, frames, ranges, 7, gathered);
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(roundTrips, 1u);
+    ASSERT_EQ(gathered.slots_h.size(), 2u);
+    EXPECT_EQ(gathered.slots_h[0].size, 5u);
+    EXPECT_EQ(gathered.slots_h[1].size, 2u);
+    const std::vector<uint8_t> expected = { 6, 7, 8, 1, 2, 24, 25 };
+    EXPECT_EQ(
+            std::vector<uint8_t>(
+                    reinterpret_cast<const uint8_t*>(gathered.data_h.data()),
+                    reinterpret_cast<const uint8_t*>(gathered.data_h.data())
+                            + 7),
+            expected);
+}
+
+TEST(HostMemoryDeviceTest, RejectsRangesOutsideTheirFrameOrCapacity)
+{
+    // The stream checks each range before the runtime copies it. This fails
+    // if the runtime runs a gather whose range lies past its frame or its
+    // capacity, or whose range list misses a frame's ranges, or a gather of
+    // heads that takes ranges.
+    size_t roundTrips                    = 0;
+    const std::unique_ptr<Device> device = makeHostMemoryDevice(&roundTrips);
+    ASSERT_NE(device, nullptr);
+    const std::vector<uint8_t> src(8);
+    const auto frameOf = [&](uint64_t capacity, uint64_t numRanges) {
+        return jump_table::GatherFrame{ .src_d      = src.data(),
+                                        .srcSize    = src.size(),
+                                        .base       = 0,
+                                        .capacity   = capacity,
+                                        .firstRange = 0,
+                                        .numRanges  = numRanges };
+    };
+    const jump_table::GatherRange pastTheFrame[] = { { .offset = 6,
+                                                       .size   = 3 } };
+    const jump_table::GatherRange fits[] = { { .offset = 0, .size = 4 } };
+    GatheredJumpTables gathered;
+    const Stream stream                               = device->defaultStream();
+    const jump_table::GatherFrame pastTheFrameFrame[] = { frameOf(8, 1) };
+    const jump_table::GatherFrame smallFrame[]        = { frameOf(3, 1) };
+    const jump_table::GatherFrame missingFrame[]      = { frameOf(8, 2) };
+
+    EXPECT_EQ(
+            ZL_errorCode(stream.gatherJumpTables(
+                    jump_table::GatherMode::Ranges,
+                    pastTheFrameFrame,
+                    pastTheFrame,
+                    8,
+                    gathered)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(
+            ZL_errorCode(stream.gatherJumpTables(
+                    jump_table::GatherMode::Ranges,
+                    smallFrame,
+                    fits,
+                    8,
+                    gathered)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(
+            ZL_errorCode(stream.gatherJumpTables(
+                    jump_table::GatherMode::Ranges,
+                    missingFrame,
+                    fits,
+                    8,
+                    gathered)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(
+            ZL_errorCode(stream.gatherJumpTables(
+                    jump_table::GatherMode::Heads,
+                    smallFrame,
+                    fits,
+                    8,
+                    gathered)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(roundTrips, 0u);
 }
 
 } // namespace

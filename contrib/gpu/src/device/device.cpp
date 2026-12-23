@@ -96,6 +96,64 @@ ZL_Report Stream::copyHostToDevice(
     return device().doCopyHostToDevice(copies, native_);
 }
 
+ZL_Report Stream::canGatherJumpTables() const
+{
+    return device().doCanGatherJumpTables();
+}
+
+ZL_Report Stream::gatherJumpTables(
+        jump_table::GatherMode mode,
+        poly::span<const jump_table::GatherFrame> frames,
+        poly::span<const jump_table::GatherRange> ranges,
+        uint64_t dataSize,
+        GatheredJumpTables& gathered) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_GT(frames.size(), UINT32_MAX, parameter_invalid);
+    ZL_ERR_IF(
+            mode != jump_table::GatherMode::Heads
+                    && mode != jump_table::GatherMode::Ranges,
+            parameter_invalid,
+            "Unknown gather mode %u",
+            static_cast<unsigned>(mode));
+    const bool rangesMode = mode == jump_table::GatherMode::Ranges;
+    ZL_ERR_IF(
+            !rangesMode && !ranges.empty(),
+            parameter_invalid,
+            "A gather of heads takes no ranges");
+    for (const jump_table::GatherFrame& frame : frames) {
+        ZL_ERR_IF(
+                frame.src_d == nullptr && frame.srcSize > 0,
+                parameter_invalid,
+                "A frame of the gather has no address");
+        ZL_ERR_IF(
+                frame.base > dataSize || frame.capacity > dataSize - frame.base,
+                parameter_invalid,
+                "A frame's capacity lies outside the gathered data");
+        if (!rangesMode) {
+            continue;
+        }
+        ZL_ERR_IF(
+                frame.firstRange > ranges.size()
+                        || frame.numRanges > ranges.size() - frame.firstRange,
+                parameter_invalid,
+                "A frame's ranges lie outside the range list");
+        uint64_t size = 0;
+        for (const jump_table::GatherRange& range : ranges.subspan(
+                     static_cast<size_t>(frame.firstRange),
+                     static_cast<size_t>(frame.numRanges))) {
+            ZL_ERR_IF(
+                    !jump_table::rangeFits(range, frame.srcSize)
+                            || range.size > frame.capacity - size,
+                    parameter_invalid,
+                    "A range lies outside its frame or its capacity");
+            size += range.size;
+        }
+    }
+    return device().doGatherJumpTables(
+            mode, frames, ranges, dataSize, gathered, native_);
+}
+
 ZL_Report Stream::initializeDecodeStatuses(
         const FailureOutputs& failure,
         poly::span<const uint32_t> frameStatuses_h,
@@ -182,6 +240,24 @@ ZL_Report Device::chooseDecodeShards(
 const DecodeKernel* Device::utilityKernel(UtilityKernel kind) const
 {
     return kernelTable().utilityKernel(kind);
+}
+
+ZL_Report Device::doCanGatherJumpTables() const
+{
+    return ZL_returnValue(0);
+}
+
+ZL_Report Device::doGatherJumpTables(
+        jump_table::GatherMode,
+        poly::span<const jump_table::GatherFrame>,
+        poly::span<const jump_table::GatherRange>,
+        uint64_t,
+        GatheredJumpTables&,
+        void*)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR(temporaryLibraryLimitation,
+           "This runtime cannot gather jump tables");
 }
 
 ZL_Report Device::doCheckStream(void*)
