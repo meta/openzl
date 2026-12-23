@@ -12,6 +12,12 @@ enum EnumSchema {
     ONE  = 1;
 }
 
+message RecursiveNode
+{
+    optional int32 value            = 1;
+    repeated RecursiveNode children = 2;
+}
+
 message TestSchema
 {
     // Scalar
@@ -41,4 +47,5 @@ message TestSchema
     repeated int32 repeated_int32         = 18;
     repeated NestedSchema repeated_nested = 19;
     repeated EnumSchema repeated_enum     = 20;
+    repeated string repeated_string       = 21;
 }
