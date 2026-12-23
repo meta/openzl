@@ -19,12 +19,14 @@ cpp_library(
     srcs = [
         "gpu_decompress.cpp",
         "jump_table.cpp",
+        "jump_table_fetch.cpp",
     ],
     headers = relative_headers([
         "gpu_decompress.h",
         "gpu_decompress.hpp",
         "gpu_jump_table.h",
         "jump_table.hpp",
+        "jump_table_fetch.hpp",
     ])
     | {
         "gpu_decompress.h": "gpu_decompress.h",
@@ -125,6 +127,35 @@ cpp_unittest(
         "../../testkit:testkit",
         "fbsource//third-party/googletest:gtest",
         ":decompress",
+    ],
+)
+
+# A frame whose planning reads the start of stored streams apart from each
+# other.
+cpp_library(
+    # @autodeps-skip
+    name = "two_stream_zstd_frame",
+    headers = relative_headers(["tests/two_stream_zstd_frame.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../..:zstronglib",
+        "../../../../cpp:openzl_cpp",
+        "../../testkit:testkit",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "jump_table_fetch_test",
+    srcs = ["tests/JumpTableFetchTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../testkit:host_frame",
+        "../../testkit:host_memory_device",
+        "../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+        ":decompress",
+        ":two_stream_zstd_frame",
     ],
 )
 

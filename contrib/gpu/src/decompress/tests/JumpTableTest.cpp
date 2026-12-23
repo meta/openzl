@@ -1020,6 +1020,173 @@ TEST(JumpTableTest, CoreDecodesTheFrameWithoutItsTrailer)
     EXPECT_TRUE(testkit::decompressedEquals(src.substr(0, frameSize), input));
 }
 
+jt::HeadsGather headsOf(const std::vector<std::byte>& src)
+{
+    return jt::planHeadsGather(
+            reinterpret_cast<const uint8_t*>(src.data()), src.size());
+}
+
+TEST(JumpTableTest, HeadsGatherCopiesTheHeadersOfEveryChunk)
+{
+    // The kernel claims the trailer, the frame head, the formal header and
+    // the transform headers of each chunk, and the end-of-frame marker. The
+    // chunks of this frame have transform headers. This fails if the plan
+    // leaves out the transform headers or the marker, or copies more of a
+    // chunk.
+    const std::string frame              = makeTwoChunkFrame(twoChunkValues());
+    const JumpTable table                = tableOf(frame);
+    const std::vector<std::byte> trailer = encoded(table);
+    size_t expected                      = trailer.size()
+            + std::max<size_t>(table.frameHeaderSize, jt::kFrameHeadMinSize)
+            + 1;
+    for (const JumpTable::Chunk& chunk : table.chunks) {
+        expected += chunk.formalHeaderSize + chunk.transformHeadersSize;
+    }
+
+    // The gather points into the source, which must outlive it.
+    const std::vector<std::byte> src = withTrailer(frame, trailer);
+    const jt::HeadsGather gather     = headsOf(src);
+
+    EXPECT_EQ(gather.status, jt::GatherStatus::Ok);
+    EXPECT_EQ(gather.size, expected);
+}
+
+TEST(JumpTableTest, HeadsGatherFindsNoTableWithoutAChunkDirectory)
+{
+    // The gather plan decides what the CUDA kernel and the host-memory device
+    // copy. This fails if the plan copies bytes of a frame without a trailer,
+    // or of a trailer without a chunk directory.
+    const std::string frame = makeTwoChunkFrame(twoChunkValues());
+    const std::vector<std::byte> src(
+            bytesOf(frame).begin(), bytesOf(frame).end());
+
+    EXPECT_EQ(headsOf(src).status, jt::GatherStatus::NoTable);
+    EXPECT_EQ(headsOf({}).status, jt::GatherStatus::NoTable);
+    EXPECT_EQ(
+            headsOf(withTrailer(frame, trailerOf(unknownRecord()))).status,
+            jt::GatherStatus::NoTable);
+}
+
+TEST(JumpTableTest, HeadsGatherSkipsATrailerThatTheHostCannotRead)
+{
+    // The gather plan copies nothing of a trailer of another version, with a
+    // nonzero reserved byte, or that is not removable. This fails if the plan
+    // copies such a trailer, or reports it as absent.
+    const std::string frame              = makeTwoChunkFrame(twoChunkValues());
+    const std::vector<std::byte> trailer = encoded(tableOf(frame));
+    const std::vector<std::byte> records = recordsOf(trailer);
+    std::vector<std::byte> notRemovable  = withTrailer(frame, trailer);
+    notRemovable[frame.size() - 1]       = std::byte{ 1 };
+
+    EXPECT_EQ(
+            headsOf(withTrailer(frame, trailerOf(records, jt::kVersion + 1)))
+                    .status,
+            jt::GatherStatus::Unsupported);
+    EXPECT_EQ(
+            headsOf(withTrailer(
+                            frame,
+                            trailerOf(records, jt::kVersion, { 0, 1, 0 })))
+                    .status,
+            jt::GatherStatus::Unsupported);
+    EXPECT_EQ(headsOf(notRemovable).status, jt::GatherStatus::Corrupt);
+}
+
+TEST(JumpTableTest, HeadsGatherReadsOnlyTheFirstRecord)
+{
+    // Tags strictly increase, so a chunk directory is the first record if the
+    // trailer has one. The kernel reads only that record and leaves the
+    // framing of the later records to the host, which reads the gathered
+    // copy. This fails if the kernel walks a second record, takes a first
+    // record of another tag as the directory, or accepts a malformed first
+    // record or a chunk count that differs from the entries.
+    const std::string frame = makeTwoChunkFrame(twoChunkValues());
+    const JumpTable table   = tableOf(frame);
+    const std::vector<std::byte> directory = directoryOf(table);
+    std::vector<std::byte> pastTheEnd      = unknownRecord();
+    pastTheEnd.pop_back();
+    const std::vector<std::byte> badCount = recordOf(
+            static_cast<uint64_t>(jt::Tag::ChunkDirectory),
+            encodeChunkDirectoryEntries(
+                    3, entriesOf(table), table.frameSize - 1));
+
+    // A second record that the host rejects, and the host's own walk.
+    for (const std::vector<std::byte>& records :
+         { concat(directory, directory), concat(directory, pastTheEnd) }) {
+        const std::vector<std::byte> src =
+                withTrailer(frame, trailerOf(records));
+        EXPECT_EQ(headsOf(src).status, jt::GatherStatus::Ok);
+        EXPECT_EQ(readError(src), ZL_ErrorCode_temporaryLibraryLimitation);
+    }
+    // A first record of another tag: the trailer has no chunk directory.
+    EXPECT_EQ(
+            headsOf(withTrailer(
+                            frame,
+                            trailerOf(concat(unknownRecord(1), directory))))
+                    .status,
+            jt::GatherStatus::NoTable);
+    for (const std::vector<std::byte>& records :
+         { concat(recordOf(0, {}), directory),
+           std::vector<std::byte>(directory.begin(), directory.begin() + 15),
+           badCount }) {
+        EXPECT_EQ(
+                headsOf(withTrailer(frame, trailerOf(records))).status,
+                jt::GatherStatus::Corrupt);
+    }
+}
+
+TEST(JumpTableTest, HeadsGatherRejectsAHeadOutsideTheFrame)
+{
+    // The kernel reads the headers of each chunk from device memory at the
+    // offsets that the directory gives. This fails if a chunk that runs past
+    // the end-of-frame marker, or headers larger than their chunk, get a
+    // copy.
+    const std::string frame = makeTwoChunkFrame(twoChunkValues());
+    std::vector<ChunkDirectoryEntry> pastTheEnd  = entriesOf(tableOf(frame));
+    pastTheEnd.back().offset                     = frame.size();
+    std::vector<ChunkDirectoryEntry> largeHeader = entriesOf(tableOf(frame));
+    largeHeader.back().headersSize = frame.size() - largeHeader.back().offset;
+
+    for (const std::vector<ChunkDirectoryEntry>& entries :
+         { pastTheEnd, largeHeader }) {
+        EXPECT_EQ(
+                headsOf(withTrailer(
+                                frame,
+                                directoryTrailerOf(
+                                        payloadOf(entries, frame.size() - 1))))
+                        .status,
+                jt::GatherStatus::Corrupt);
+    }
+}
+
+TEST(JumpTableTest, HeadsGatherRejectsSizesAndOffsetsAboveU32)
+{
+    // The kernel reads the u64 fields of the trailer from device memory. This
+    // fails if it truncates one to 32 bits, or sizes a copy by a records
+    // size, a payload size, a chunk count, or an offset above 2^32.
+    const std::string frame = makeTwoChunkFrame(twoChunkValues());
+    const std::vector<std::byte> good =
+            withTrailer(frame, encoded(tableOf(frame)));
+    const uint64_t above = uint64_t{ 1 } << 32;
+    const size_t leadIn  = frame.size();
+    const size_t record  = leadIn + 12;
+    const size_t payload = record + 16;
+    for (const std::vector<size_t>& offsets :
+         std::vector<std::vector<size_t>>{ { leadIn + 4, good.size() - 20 },
+                                           { record + 8 },
+                                           { payload },
+                                           { payload + 8 + 24 },
+                                           { payload + 8 + 2 * 24 } }) {
+        std::vector<std::byte> src = good;
+        for (const size_t offset : offsets) {
+            ZL_writeLE64(
+                    src.data() + offset,
+                    ZL_readLE64(src.data() + offset) + above);
+        }
+        EXPECT_EQ(headsOf(src).status, jt::GatherStatus::Corrupt)
+                << "field at " << offsets.front();
+    }
+}
+
 TEST(JumpTableTest, CApiWritesTheTableThatItSizes)
 {
     // A caller sizes the buffer with one call and writes with the other. This

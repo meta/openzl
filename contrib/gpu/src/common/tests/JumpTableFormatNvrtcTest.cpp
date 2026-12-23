@@ -44,8 +44,8 @@ namespace std { using ::size_t; }
 )";
 
 // A kernel that calls every device helper of the header: the format gate,
-// the removal rule, the framing of the records, and the chunk directory
-// decoder.
+// the removal rule, the framing of the records, the chunk directory decoder,
+// and the plan of a gather.
 constexpr const char* kSource = R"(
 #include "contrib/gpu/src/common/jump_table_format.hpp"
 
@@ -79,6 +79,13 @@ extern "C" __global__ void findTrailers(
         frameSizes[i] += chunks.frameHeaderSize() + chunk.size
                 + chunk.formalHeaderSize + chunk.transformHeadersSize;
     }
+    const jt::HeadsGather gather = jt::planHeadsGather(srcs[i], srcSizes[i]);
+    statuses[i] += static_cast<uint32_t>(gather.status) << 8;
+    statuses[i] += static_cast<uint32_t>(
+                           jt::locateHeads(srcs[i], srcSizes[i]).status)
+            << 16;
+    const jt::GatherRange range{ 0, srcSizes[i] };
+    statuses[i] += jt::rangeFits(range, srcSizes[i]) ? 1U << 24 : 0U;
 }
 )";
 

@@ -3,6 +3,7 @@
 #include "contrib/gpu/src/decompress/jump_table.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -278,21 +279,21 @@ Result<std::vector<std::byte>> encodeJumpTable(const JumpTable& table)
     appendRecord(records, jt::Tag::ChunkDirectory, directory);
     const uint64_t recordsSize = records.size();
 
-    std::vector<std::byte> trailer(
-            jt::kLeadInSize + records.size() + jt::kTailSize);
-    auto* const leadIn = reinterpret_cast<uint8_t*>(trailer.data());
-    ZL_writeLE32(leadIn + jt::kLeadInMagicOffset, jt::kMagic);
-    ZL_writeLE64(leadIn + jt::kLeadInRecordsSizeOffset, recordsSize);
-    std::copy(
-            records.begin(), records.end(), trailer.begin() + jt::kLeadInSize);
-    auto* const tail = leadIn + jt::kLeadInSize + records.size();
-    ZL_writeLE64(tail + jt::kTailRecordsSizeOffset, recordsSize);
-    tail[jt::kTailVersionOffset] = jt::kVersion;
-    for (size_t i = 0; i < jt::kReservedSize; ++i) {
-        tail[jt::kTailReservedOffset + i] = 0;
-    }
-    ZL_writeLE32(tail + jt::kTailChecksumOffset, checksumOf(records));
-    ZL_writeLE32(tail + jt::kTailMagicOffset, jt::kMagic);
+    std::array<std::byte, jt::kLeadInSize> leadIn{};
+    ZL_writeLE32(leadIn.data() + jt::kLeadInMagicOffset, jt::kMagic);
+    ZL_writeLE64(leadIn.data() + jt::kLeadInRecordsSizeOffset, recordsSize);
+    // The reserved bytes stay 0.
+    std::array<std::byte, jt::kTailSize> tail{};
+    ZL_writeLE64(tail.data() + jt::kTailRecordsSizeOffset, recordsSize);
+    tail[jt::kTailVersionOffset] = std::byte{ jt::kVersion };
+    ZL_writeLE32(tail.data() + jt::kTailChecksumOffset, checksumOf(records));
+    ZL_writeLE32(tail.data() + jt::kTailMagicOffset, jt::kMagic);
+
+    std::vector<std::byte> trailer;
+    trailer.reserve(jt::kLeadInSize + records.size() + jt::kTailSize);
+    trailer.insert(trailer.end(), leadIn.begin(), leadIn.end());
+    trailer.insert(trailer.end(), records.begin(), records.end());
+    trailer.insert(trailer.end(), tail.begin(), tail.end());
     return trailer;
 }
 

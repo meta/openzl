@@ -25,6 +25,7 @@ cpp_library(
         "../../../..:zstronglib",
         "../../../../cpp:openzl_cpp",
         "../common:codec_decode_execution",
+        "../common:jump_table_format",
     ],
 )
 

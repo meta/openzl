@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 
 #include "contrib/gpu/src/checksum/checksum_check.hpp"
@@ -23,9 +24,21 @@ namespace openzl::gpu::testkit {
  * every run. Tests that check decoded bytes run on a GPU and compare with
  * core. Its utility kernels are the @c hostChecksumKernel of each checksum.
  *
- * @returns The device, or nullptr if allocation fails.
+ * It gathers jump tables, their heads, and ranges of frames on the host with
+ * the same steps for each frame as the CUDA gather kernel.
+ *
+ * @param roundTrips If not null, counts the calls of
+ * @c Stream::copyToHostAndSynchronize and @c Stream::gatherJumpTables, so a
+ * test can check how many host round trips a call takes.
+ * @param bytesToHost If not null, counts the bytes that those calls deliver
+ * to host memory: each copy, and each frame that a gather copies. A test can
+ * so check that a frame did not come to the host whole.
+ * @returns The device, or nullptr if allocation fails. The counts are not
+ * thread-safe, so a device with a count must serve one thread at a time.
  */
-std::unique_ptr<Device> makeHostMemoryDevice();
+std::unique_ptr<Device> makeHostMemoryDevice(
+        size_t* roundTrips  = nullptr,
+        size_t* bytesToHost = nullptr);
 
 /**
  * The utility kernel of the checks that report @p code, for a test device

@@ -1960,7 +1960,7 @@ ZL_Report DCTX_prepareFrameChunkFromHeader(
 
     dctx->nbOutputs = nbOutputs;
     ZL_ERR_IF_ERR(streamsResult);
-    return ZL_returnSuccess();
+    return ZL_returnValue(decodedChunkHeaderSize);
 }
 // -------------------------------------
 // Main decompression functions
