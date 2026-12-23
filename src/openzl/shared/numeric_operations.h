@@ -3,9 +3,11 @@
 #ifndef ZSTRONG_COMMON_NUMERIC_OPERATIONS_H
 #define ZSTRONG_COMMON_NUMERIC_OPERATIONS_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 
 ZL_BEGIN_C_DECLS
 
