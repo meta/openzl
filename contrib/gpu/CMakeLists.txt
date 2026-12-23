@@ -78,6 +78,10 @@ if (OPENZL_GPU_CUDA)
             src/codecs/transpose_split/bench/bench_decode_transpose_split.cu
         )
         target_link_libraries(bench_decode_transpose_split PRIVATE openzl_gpu_cuda)
+        add_executable(bench_decode_split_n
+            src/codecs/split_n/bench/bench_decode_split_n.cu
+        )
+        target_link_libraries(bench_decode_split_n PRIVATE openzl_gpu_cuda)
     endif()
 endif()
 

@@ -1,0 +1,118 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+
+load("@fbcode_macros//build_defs:cpp_binary.bzl", "cpp_binary")
+load("@fbcode_macros//build_defs:cpp_library.bzl", "cpp_library")
+load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
+load("../../../../../defs.bzl", "relative_headers")
+
+oncall("data_compression")
+
+cpp_library(
+    # @autodeps-skip
+    name = "plan_split_n_output",
+    srcs = ["plan_split_n_output.cpp"],
+    headers = relative_headers(["plan_split_n_output.hpp", "split_n_layout.hpp"]),
+    header_namespace = "",
+    deps = ["../../../../..:zstronglib"],
+    exported_deps = ["../../common:codec_decode_planning"],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_split_n_binding",
+    srcs = ["decode_split_n_binding.cpp"],
+    headers = relative_headers(["decode_split_n_binding.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../../..:zstronglib",
+        ":plan_split_n_output",
+        "../../common:codec_decode_execution",
+    ],
+)
+
+cpp_library(
+    # @autodeps-skip
+    name = "decode_split_n_cuda",
+    srcs = ["decode_split_n_cuda.cu"],
+    headers = relative_headers(["decode_split_n_cuda.hpp", "split_n_copy.cuh"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_split_n_binding",
+        "../../common:cuda_launch",
+    ],
+    exported_deps = ["../../common:codec_decode_execution"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_binary(
+    # @autodeps-skip
+    name = "bench_decode_split_n",
+    srcs = ["bench/bench_decode_split_n.cu"],
+    keep_gpu_sections = True,
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_split_n_cuda",
+        "../../bench:gpu_bench",
+        "../../common:cuda_raii",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "plan_split_n_output_test",
+    srcs = ["tests/PlanSplitNOutputTest.cpp"],
+    network_access = network_access_utils.none(),
+    deps = [
+        "../../../../..:zstronglib",
+        ":decode_split_n_binding",
+        ":plan_split_n_output",
+        "../../common:codec_decode_execution",
+        "../../planning:codec_decode_registry",
+        "fbsource//third-party/googletest:gtest",
+    ],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "decode_split_n_cuda_test",
+    srcs = [
+        "tests/DecodeSplitNCudaTest.cu",
+        "tests/SplitNEndToEndTest.cu",
+    ],
+    keep_gpu_sections = True,
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../../../../..:zstronglib",
+        "../../../../../cpp:openzl_cpp",
+        ":decode_split_n_cuda",
+        "../../common:cuda_raii",
+        "../../decompress:decompress_on_gpu",
+        "../../../testkit:testkit",
+        "fbsource//third-party/googletest:gtest",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
