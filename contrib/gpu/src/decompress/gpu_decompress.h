@@ -188,10 +188,11 @@ void ZL_GPU_DCtx_refMemoryProvider(
  * `ZL_TernaryParam_enable` or 0, the default, so both run by default, as in
  * core. A check also needs a frame that stores its checksum. As in core, the
  * parameters return to their defaults after a call of
- * `ZL_GPU_DCtx_decompress` that returns success, unless
- * `ZL_DParam_stickyParameters` is 1. A frame that fails in planning or on the
- * device does not keep the parameters; a call error does. The context stores
- * `ZL_DParam_enableCodecFusion`, which has no effect on the GPU.
+ * `ZL_GPU_DCtx_decompress` or `ZL_GPU_DCtx_decompressPrepared` that returns
+ * success, unless `ZL_DParam_stickyParameters` is 1. A frame that fails in
+ * planning or on the device does not keep the parameters; a call error does.
+ * The context stores `ZL_DParam_enableCodecFusion`, which has no effect on the
+ * GPU.
  *
  * @return Success, or an error for a parameter that core does not know.
  */
@@ -221,10 +222,28 @@ ZL_Report ZL_GPU_DCtx_resetParameters(ZL_GPU_DCtx* dctx);
  * frame can end with a trailer, such as a jump table (see `gpu_jump_table.h`),
  * which the decoder removes.
  *
- * Without a host copy, the decoder copies the whole frame to the host to plan
- * it, and waits once for all such frames of a call. This is temporary: a
- * later version plans such a frame from a jump table at the end of the frame,
- * and requires the table.
+ * Without a host copy, the decoder plans the frame from the chunk directory of
+ * its jump table. It copies to the host only the table, the start of the
+ * frame (its header, and at least the bytes that core's header parser reads),
+ * the formal header and the transform headers of each chunk, the first and
+ * last bytes of each stored stream that a codec planner reads, and the
+ * end-of-frame marker. It waits once for the tables and the headers of all
+ * such frames of a call, once more for the frames whose headers do not fit
+ * its first estimate, and once more for the stored stream bytes, if any frame
+ * has some. A frame of one chunk can also have a table, from a writer that
+ * gives it one. If the decoder cannot use the table, the frame goes to the CPU
+ * decoder, and the other frames still decode. The code says why:
+ * - `formatVersion_unsupported`: the trailer has an unknown version or
+ *   nonzero reserved bytes.
+ * - `temporaryLibraryLimitation`: every other reason, such as a frame without
+ *   a table, a trailer that is not removable, a device that cannot gather, a
+ *   table that does not match the frame, or a byte that planning reads and
+ *   the decoder did not copy.
+ *
+ * The trailer never makes a frame broken: the CPU decoder decides whether the
+ * frame is broken. Core does not know the trailer, so the caller passes the
+ * CPU decoder the frame without it (see
+ * `ZL_GPU_getFrameSizeWithoutJumpTable`).
  */
 typedef struct {
     /// Device copy of the frame, or NULL.
@@ -374,9 +393,10 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *   (`formatVersion_unsupported`), a codec without a GPU kernel, a custom
  *   transform, a launch limit of a kernel, and a frame with more than one
  *   output or with an output that is not serial
- *   (`temporaryLibraryLimitation`). Entry i of
- *   `frameStatuses_d` and of `cpuFallback_h` holds the code. The word is not
- *   set.
+ *   (`temporaryLibraryLimitation`). A frame with only a device copy also
+ *   needs the CPU if the decoder cannot use its jump table (see
+ *   `ZL_GPU_Frame`). Entry i of `frameStatuses_d` and of `cpuFallback_h`
+ *   holds the code. The word is not set.
  * - Broken: every decoder rejects frame i with its buffer: its frame header,
  *   chunk list, or decode graph is corrupt (`header_unknown`, `corruption`,
  *   `srcSize_tooSmall`, `srcSize_tooLarge`, `nodeRegen_countIncorrect`,
@@ -403,6 +423,10 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  *   with a wrong checksum, because core checks the buffers at the start of a
  *   frame. A frame that the parser or a planner rejects reports that failure
  *   also if its buffer is too small, where core reports `dstCapacity_tooSmall`.
+ *   The host hashes only the chunks that it holds whole. So a frame with only
+ *   a device copy keeps the code of the parser or the planner, where core can
+ *   report `compressedChecksumWrong` first, unless the bytes that its jump
+ *   table lists hold the whole chunk.
  *   The code alone gives the outcome of a frame that the call does not plan:
  *   a code of this list means broken, and every other code means that the
  *   frame needs the CPU.
@@ -493,7 +517,10 @@ static inline uint32_t ZL_GPU_failureFrameIndex(uint64_t failure)
  * decodes the frames. For the exception of the
  * per-call provider, see `ZL_GPU_MemoryProvider_createPerCall`. An error of the
  * device runtime, such as a failed copy or launch, is also an error of the
- * call.
+ * call. The gather of the frames with only a device copy stages its bytes in
+ * host memory, and also returns `allocation` if the runtime cannot get that
+ * memory, such as more than the 4 GiB that the CUDA runtime stages for one
+ * gather.
  */
 ZL_Report ZL_GPU_DCtx_decompress(
         ZL_GPU_DCtx* dctx,
@@ -501,6 +528,76 @@ ZL_Report ZL_GPU_DCtx_decompress(
         const size_t* dstCapacities,
         size_t* dstSizes,
         const ZL_GPU_Frame* frames,
+        size_t numFrames,
+        const ZL_GPU_DecodeStatus* status,
+        void* stream);
+
+/**
+ * Plans the decode of @p numFrames frames, as the first half of
+ * `ZL_GPU_DCtx_decompress`, and reports the outcome and the decompressed size
+ * of each frame, so the caller can size the outputs.
+ *
+ * The frames with only a device copy take the gather that `ZL_GPU_Frame`
+ * describes, and the call waits for it on @p stream. The plan checks the
+ * checksums that the context's parameters select now (see
+ * `ZL_GPU_DCtx_setParameter`), also if they change before
+ * `ZL_GPU_DCtx_decompressPrepared`. The context keeps the plan until
+ * `ZL_GPU_DCtx_decompressPrepared` or the next call of this function. After a
+ * successful call, every copy of every frame must stay valid and unchanged
+ * until the work of `ZL_GPU_DCtx_decompressPrepared` completes, or until the
+ * context drops the plan. After an error, every copy must stay valid and
+ * unchanged until the work on @p stream completes: the call can fail to wait
+ * for the gather, which then still reads the device copies.
+ *
+ * @param decompressedSizes Receives the decompressed size of each planned
+ * frame, and 0 for a frame that the call does not plan, or NULL.
+ * @param frameStatuses_h Receives 0 for each planned frame, and for each other
+ * frame the code that rejected it, as `ZL_GPU_DCtx_decompress` describes the
+ * codes of frames that need the CPU and of broken frames, or NULL.
+ * @returns The number of frames that planning accepted, or an error of the
+ * whole call, as `ZL_GPU_DCtx_decompress` returns them. On error, the context
+ * keeps no plan.
+ */
+ZL_Report ZL_GPU_DCtx_prepareFrames(
+        ZL_GPU_DCtx* dctx,
+        size_t* decompressedSizes,
+        uint32_t* frameStatuses_h,
+        const ZL_GPU_Frame* frames,
+        size_t numFrames,
+        void* stream);
+
+/**
+ * Enqueues the decode that `ZL_GPU_DCtx_prepareFrames` planned, as the second
+ * half of `ZL_GPU_DCtx_decompress`, with the same status outputs and the same
+ * outcomes for each frame. If an output buffer is too small for its frame, or
+ * if @p stream selects other kernels than the stream of
+ * `ZL_GPU_DCtx_prepareFrames` (for example a stream of a GPU of another
+ * architecture), it plans the frames again with the buffers, from the bytes
+ * that `ZL_GPU_DCtx_prepareFrames` copied.
+ *
+ * An error that the call finds before it enqueues work, such as
+ * `parameter_invalid`, an error of the new plan for a buffer that is too
+ * small, or `allocation` from the provider, keeps the plan of
+ * `ZL_GPU_DCtx_prepareFrames`, so a call with other buffers starts from it
+ * again. Once the call submits its first operation to @p stream, it uses up
+ * the plan, also if the runtime rejects that operation, because a step of
+ * several operations can fail after the runtime queued the first ones, and
+ * also if a later step fails. The call reads
+ * `ZL_DParam_stickyParameters` when it runs, as `ZL_GPU_DCtx_decompress`
+ * does.
+ *
+ * @param numFrames The number of prepared frames.
+ * @returns The number of frames that planning accepted, or an error of the
+ * whole call: `parameter_invalid` if no frames are prepared, if @p numFrames is
+ * not the number of prepared frames, if the context references another device
+ * than when it prepared them, or for the argument errors of
+ * `ZL_GPU_DCtx_decompress`.
+ */
+ZL_Report ZL_GPU_DCtx_decompressPrepared(
+        ZL_GPU_DCtx* dctx,
+        void* const* dsts_d,
+        const size_t* dstCapacities,
+        size_t* dstSizes,
         size_t numFrames,
         const ZL_GPU_DecodeStatus* status,
         void* stream);

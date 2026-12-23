@@ -23,14 +23,18 @@
 #include "contrib/gpu/src/codecs/zstd/tests/zstd_test_frames.h"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
+#include "contrib/gpu/src/decompress/jump_table.hpp"
 #include "contrib/gpu/src/decompress/tests/corrupt_frames.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
+#include "contrib/gpu/src/decompress/tests/two_stream_zstd_frame.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/graph_builders.h"
+#include "contrib/gpu/testkit/jump_table_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/common/wire_format.h"
 #include "openzl/cpp/codecs/Zstd.hpp"
@@ -1183,7 +1187,9 @@ TEST(GpuDecompressEndToEndTest, ReportsEachChecksumThatAChangedChunkFails)
     // device copy or the upload of a host copy, and the content check hashes
     // the decoded output. Each frame gets the code of the CPU decoder, which
     // also checks both checksums by default, the compressed one first, and a
-    // frame without checksums decodes the changed bytes, as on the CPU.
+    // frame without checksums decodes the changed bytes, as on the CPU. The
+    // frames with only a device copy carry a jump table, and the checks read
+    // the frame, not the table.
     std::string values(200000, '\0');
     std::mt19937 rng{ 5 };
     for (char& c : values) {
@@ -1265,16 +1271,20 @@ TEST(GpuDecompressEndToEndTest, ReportsEachChecksumThatAChangedChunkFails)
         std::vector<ZL_GPU_Frame> sources;
         std::vector<void*> dsts_d;
         for (const std::string& frame : frames) {
-            srcs.push_back(deviceAlloc<std::byte>(frame.size()));
+            // A frame with only a device copy plans from its jump table, so
+            // the device checks run on the jump-table path too.
+            const std::string src =
+                    hostCopies ? frame : testkit::withJumpTable(frame);
+            srcs.push_back(deviceAlloc<std::byte>(src.size()));
             ZL_CUDA_CHECK(cudaMemcpy(
                     srcs.back().get(),
-                    frame.data(),
-                    frame.size(),
+                    src.data(),
+                    src.size(),
                     cudaMemcpyHostToDevice));
             sources.push_back(
                     { .src_d   = hostCopies ? nullptr : srcs.back().get(),
                       .src_h   = hostCopies ? frame.data() : nullptr,
-                      .srcSize = frame.size() });
+                      .srcSize = src.size() });
             dsts.push_back(deviceAlloc<std::byte>(values.size()));
             dsts_d.push_back(dsts.back().get());
         }
@@ -2242,6 +2252,116 @@ TEST(GpuDecompressEndToEndTest, ReportsEachCorruptZstdFrame)
                                     data.back().data(), data.back().size())));
         }
         testkit::expectEachCorruptFrameReported(frames, data, { 1, 3 });
+    }
+}
+
+TEST(GpuDecompressEndToEndTest, DecodesAMixedBatchOfJumpTablesAsTheCpuDoes)
+{
+    // Each frame has only a device copy: with the writer's jump table, with a
+    // table whose formal header sizes core does not decode, without a table,
+    // or with a trailer whose checksum fails. Each chunk stores two zstd
+    // streams, so planning reads bytes apart from each other and the batch
+    // takes the gather of stored stream bytes. Only the frames with the
+    // writer's table decode on the GPU, and every other frame goes to the CPU
+    // with temporaryLibraryLimitation. This fails if a frame decodes to other
+    // bytes than the CPU decoder gives, if a frame without a usable table is
+    // broken, decodes, or changes the sentinel in its output, or if it
+    // changes the result of another frame of the call.
+    const std::string frame = test::makeTwoStreamZstdFrame();
+    Result<JumpTable> built = buildJumpTable(
+            { reinterpret_cast<const std::byte*>(frame.data()), frame.size() });
+    ASSERT_FALSE(built.isError());
+    const JumpTable complete = std::move(built).value();
+    const ZL_Report size = ZL_getDecompressedSize(frame.data(), frame.size());
+    ASSERT_FALSE(ZL_isError(size));
+    std::string cpuOutput(ZL_validResult(size), '\0');
+    ASSERT_FALSE(ZL_isError(ZL_decompress(
+            cpuOutput.data(), cpuOutput.size(), frame.data(), frame.size())));
+    const auto withTable = [&](const JumpTable& table) {
+        Result<std::vector<std::byte>> trailer = encodeJumpTable(table);
+        if (trailer.isError()) {
+            throw std::runtime_error("The writer cannot encode the table");
+        }
+        return frame
+                + std::string(
+                        reinterpret_cast<const char*>(trailer.value().data()),
+                        trailer.value().size());
+    };
+    JumpTable longFormal = complete;
+    longFormal.chunks.at(1).formalHeaderSize += 1;
+    JumpTable shortFormal = complete;
+    shortFormal.chunks.at(0).formalHeaderSize -= 1;
+    std::string badChecksum = testkit::withJumpTable(frame);
+    // The checksum is at byte 12 of the 20-byte tail.
+    badChecksum[badChecksum.size() - 8] ^= 1;
+    const uint32_t cpu = ZL_ErrorCode_temporaryLibraryLimitation;
+    const std::vector<std::string> srcs = {
+        testkit::withJumpTable(frame), withTable(longFormal),
+        testkit::withJumpTable(frame), frame,
+        withTable(shortFormal),        badChecksum,
+    };
+    const std::vector<uint32_t> expected = { 0, cpu, 0, cpu, cpu, cpu };
+    const CudaStream stream;
+    std::vector<DevicePtr<std::byte>> srcs_d;
+    std::vector<DevicePtr<std::byte>> dsts;
+    std::vector<ZL_GPU_Frame> sources;
+    std::vector<void*> dsts_d;
+    for (const std::string& src : srcs) {
+        srcs_d.push_back(deviceAlloc<std::byte>(src.size()));
+        ZL_CUDA_CHECK(cudaMemcpy(
+                srcs_d.back().get(),
+                src.data(),
+                src.size(),
+                cudaMemcpyHostToDevice));
+        sources.push_back(
+                { .src_d   = srcs_d.back().get(),
+                  .src_h   = nullptr,
+                  .srcSize = src.size() });
+        dsts.push_back(deviceAlloc<std::byte>(cpuOutput.size()));
+        ZL_CUDA_CHECK(cudaMemset(dsts.back().get(), 's', cpuOutput.size()));
+        dsts_d.push_back(dsts.back().get());
+    }
+    const std::vector<size_t> capacities(srcs.size(), cpuOutput.size());
+    std::vector<size_t> dstSizes(srcs.size(), ~size_t{ 0 });
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(srcs.size());
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            failure_d.get(), 0, sizeof(uint64_t), stream.get()));
+    std::vector<uint32_t> cpuFallback(srcs.size(), ~0u);
+    ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                .frameStatuses_d = statuses_d.get(),
+                                .cpuFallback_h   = cpuFallback.data() };
+
+    const ZL_Report result = ZL_CUDA_decompress(
+            dsts_d.data(),
+            capacities.data(),
+            dstSizes.data(),
+            sources.data(),
+            sources.size(),
+            &status,
+            stream.get());
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+
+    ASSERT_FALSE(ZL_isError(result))
+            << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(ZL_validResult(result), 2u);
+    std::vector<uint32_t> statuses(srcs.size());
+    ZL_CUDA_CHECK(cudaMemcpy(
+            statuses.data(),
+            statuses_d.get(),
+            statuses.size() * sizeof(uint32_t),
+            cudaMemcpyDeviceToHost));
+    EXPECT_EQ(statuses, expected);
+    EXPECT_EQ(cpuFallback, expected);
+    EXPECT_EQ(deviceValue(failure_d.get()), 0u);
+    for (size_t f = 0; f < srcs.size(); ++f) {
+        EXPECT_EQ(dstSizes[f], expected[f] == 0 ? cpuOutput.size() : 0)
+                << "frame " << f;
+        EXPECT_EQ(
+                deviceBytes(dsts_d[f], cpuOutput.size()),
+                expected[f] == 0 ? cpuOutput
+                                 : std::string(cpuOutput.size(), 's'))
+                << "frame " << f;
     }
 }
 

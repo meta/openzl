@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,6 +17,7 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
+#include "contrib/gpu/testkit/jump_table_frame.h"
 #include "openzl/zl_decompress.h"
 
 namespace openzl::gpu::testkit {
@@ -98,8 +101,28 @@ std::string finishDecode(
 }
 
 /**
- * Copies @p frame to device memory, decodes it with @p decompress into a
- * device buffer of @p dstCapacity bytes, and returns the decoded bytes.
+ * @p frame with its jump table, which a frame with only a device copy needs,
+ * or nothing if the writer cannot walk the frame's headers and core's CPU
+ * decoder rejects the frame. A frame that core decodes must get its table, so
+ * a failure of the writer cannot move a test to the planning of a host copy.
+ */
+std::optional<std::string> withTableIfItParses(const std::string& frame)
+{
+    try {
+        return withJumpTable(frame);
+    } catch (const std::runtime_error&) {
+        if (!coreRejects(frame)) {
+            throw;
+        }
+        return std::nullopt;
+    }
+}
+
+/**
+ * Copies @p frame and its jump table to device memory, decodes it with
+ * @p decompress into a device buffer of @p dstCapacity bytes, and returns the
+ * decoded bytes. A frame without a table also passes its host copy, so
+ * planning reads the host copy.
  */
 template <typename Decompress>
 std::string decompressDeviceFrame(
@@ -108,10 +131,16 @@ std::string decompressDeviceFrame(
         ZL_ErrorCode& code,
         Decompress&& decompress)
 {
-    const std::string& src           = frame;
+    const std::optional<std::string> withTable = withTableIfItParses(frame);
+    const std::string& src = withTable.has_value() ? *withTable : frame;
     const DevicePtr<std::byte> src_d = deviceAlloc<std::byte>(src.size());
     ZL_CUDA_CHECK(cudaMemcpy(
             src_d.get(), src.data(), src.size(), cudaMemcpyHostToDevice));
+    const ZL_GPU_Frame source{
+        .src_d   = src_d.get(),
+        .src_h   = withTable.has_value() ? nullptr : frame.data(),
+        .srcSize = src.size(),
+    };
     // An empty output still gets a valid address.
     const DevicePtr<std::byte> dst_d =
             deviceAlloc<std::byte>(std::max<size_t>(dstCapacity, 1));
@@ -122,13 +151,8 @@ std::string decompressDeviceFrame(
     ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
                                 .frameStatuses_d = statuses_d.get(),
                                 .cpuFallback_h   = &frameStatus };
-    const ZL_Report result = decompress(
-            dst_d.get(),
-            dstCapacity,
-            &dstSize,
-            src_d.get(),
-            src.size(),
-            &status);
+    const ZL_Report result =
+            decompress(dst_d.get(), dstCapacity, &dstSize, source, &status);
     return finishDecode(result, frameStatus, dst_d, dstSize, failure_d, code);
 }
 
@@ -148,12 +172,8 @@ std::string decompressOnGpu(
                     void* dst_d,
                     size_t capacity,
                     size_t* dstSize,
-                    const void* src_d,
-                    size_t size,
+                    const ZL_GPU_Frame& source,
                     ZL_GPU_DecodeStatus* status) {
-                const ZL_GPU_Frame source{ .src_d   = src_d,
-                                           .src_h   = nullptr,
-                                           .srcSize = size };
                 return ZL_CUDA_decompress(
                         &dst_d,
                         &capacity,
@@ -180,12 +200,8 @@ std::string decompressOnGpuWithDCtx(
                     void* dst_d,
                     size_t capacity,
                     size_t* dstSize,
-                    const void* src_d,
-                    size_t size,
+                    const ZL_GPU_Frame& source,
                     ZL_GPU_DecodeStatus* status) {
-                const ZL_GPU_Frame source{ .src_d   = src_d,
-                                           .src_h   = nullptr,
-                                           .srcSize = size };
                 return ZL_GPU_DCtx_decompress(
                         dctx,
                         &dst_d,
@@ -283,7 +299,8 @@ std::vector<std::string> decompressFramesOnGpu(
     srcs.reserve(frames.size());
     sources.reserve(frames.size());
     for (const std::string& frame : frames) {
-        const std::string& src = frame;
+        const std::optional<std::string> withTable = withTableIfItParses(frame);
+        const std::string& src = withTable.has_value() ? *withTable : frame;
         srcs.push_back(deviceAlloc<std::byte>(src.size()));
         ZL_CUDA_CHECK(cudaMemcpy(
                 srcs.back().get(),
@@ -292,7 +309,7 @@ std::vector<std::string> decompressFramesOnGpu(
                 cudaMemcpyHostToDevice));
         sources.push_back(
                 { .src_d   = srcs.back().get(),
-                  .src_h   = nullptr,
+                  .src_h   = withTable.has_value() ? nullptr : frame.data(),
                   .srcSize = src.size() });
     }
     return decodeFrames(sources, dstCapacities, code);

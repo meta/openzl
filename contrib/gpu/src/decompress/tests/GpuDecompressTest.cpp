@@ -21,11 +21,11 @@
 #include "contrib/gpu/src/common/failure_report.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
-#include "contrib/gpu/src/decompress/jump_table.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/host_frame.h"
 #include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/jump_table_frame.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "contrib/gpu/testkit/thread_pool_executor.h"
 #include "openzl/common/errors_internal.h"
@@ -146,9 +146,15 @@ class CountingDevice : public gpu::Device {
     size_t frees                 = 0;
     size_t uploads               = 0;
     size_t downloads             = 0;
+    size_t gathers               = 0;
     size_t statusInitializations = 0;
     size_t lastAllocatedSize     = 0;
-    void* lastFreeStream         = nullptr;
+    /// The answer of the device to whether it can gather.
+    bool gatherSupported = true;
+    /// The number of next gather queries that fail with GENERIC.
+    mutable size_t failedGatherQueries = 0;
+    mutable size_t gatherQueries       = 0;
+    void* lastFreeStream               = nullptr;
     /// Whether uploads and device copies move bytes. The device memory of
     /// this device is host memory, so a test can read the outputs.
     const bool movesBytes;
@@ -185,6 +191,32 @@ class CountingDevice : public gpu::Device {
     {
         downloads += copies.size();
         return ZL_returnSuccess();
+    }
+
+    ZL_Report doCanGatherJumpTables() const override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ++gatherQueries;
+        if (failedGatherQueries > 0) {
+            --failedGatherQueries;
+            ZL_ERR(GENERIC, "The test device fails the gather query");
+        }
+        return ZL_returnValue(gatherSupported ? 1 : 0);
+    }
+
+    /// Counts the gather. The tests of this device never decode a frame that
+    /// has only a device copy.
+    ZL_Report doGatherJumpTables(
+            gpu::jump_table::GatherMode,
+            poly::span<const gpu::jump_table::GatherFrame>,
+            poly::span<const gpu::jump_table::GatherRange>,
+            uint64_t,
+            gpu::GatheredJumpTables&,
+            void*) override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ++gathers;
+        ZL_ERR(temporaryLibraryLimitation, "This test device gathers nothing");
     }
 
     ZL_Report doAllocate(size_t size, size_t alignment, void*, void*& ptr_d)
@@ -598,33 +630,89 @@ TEST(GPUDecompressTest, ParseFramesRecordsTheCallersBytes)
     EXPECT_TRUE(parsed.owned_h.empty());
 }
 
-TEST(GPUDecompressTest, ParseFramesKeepsTheHostCopyOfADeviceFrame)
+TEST(GPUDecompressTest, ParseFramesPlansADeviceFrameFromItsJumpTable)
 {
-    // Planning reads only host copies, and the decode reads the device copy.
-    // This fails if the copy is dropped, if it does not hold the frame's
-    // bytes, or if the frame loses its device copy.
+    // Planning reads only the bytes that the fetch gathers, and the decode
+    // reads the device copy. This fails if the frame keeps its trailer, loses
+    // its device copy, or comes to the host whole, or if preparation for
+    // planning needs a byte that the fetch did not gather.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
-    const ZL_GPU_Frame source{
-        .src_d   = frame.data(),
+    {
+        size_t bytesToHost = 0;
+        const std::unique_ptr<gpu::Device> device =
+                gpu::testkit::makeHostMemoryDevice(nullptr, &bytesToHost);
+        ASSERT_NE(device, nullptr);
+        const std::string src = gpu::testkit::withJumpTable(frame);
+        const ZL_GPU_Frame source{
+            .src_d   = src.data(),
+            .src_h   = nullptr,
+            .srcSize = src.size(),
+        };
+        gpu::ParsedFrames parsed;
+
+        ASSERT_FALSE(ZL_isError(
+                gpu::parseFrames(
+                        device->defaultStream(), { &source, 1 }, parsed)));
+
+        ASSERT_EQ(parsed.frames.size(), 1);
+        const gpu::ParsedFrame& parsedFrame = parsed.frames[0];
+        EXPECT_EQ(parsedFrame.status, 0u);
+        EXPECT_EQ(parsedFrame.src_d, bytes(src).data());
+        EXPECT_EQ(parsedFrame.frameSize, frame.size());
+        EXPECT_TRUE(parsedFrame.fromJumpTable);
+        EXPECT_LT(bytesToHost, frame.size());
+        gpu::DCtxPool pool;
+        const gpu::Result<std::vector<gpu::PreparedGPUChunk>> prepared =
+                gpu::prepareChunksForPlanning(parsed, pool);
+        EXPECT_FALSE(prepared.isError())
+                << ZL_ErrorCode_toString(ZL_errorCode(prepared.report()));
+    }
+}
+
+TEST(GPUDecompressTest,
+     ParseFramesAsksWhetherTheDeviceCanGatherOnlyForDeviceFrames)
+{
+    // A device that cannot gather sends each frame with only a device copy to
+    // the CPU. A device that cannot tell fails the call before any gather, so
+    // a later query cannot turn the error into a success. A batch of host
+    // frames does not ask. This fails if an unsupported device fails the
+    // call, if a query error becomes a fallback or a retry, or if a batch of
+    // host frames asks.
+    const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    const std::string src   = gpu::testkit::withJumpTable(frame);
+    const ZL_GPU_Frame deviceFrame{
+        .src_d   = src.data(),
         .src_h   = nullptr,
-        .srcSize = frame.size(),
+        .srcSize = src.size(),
     };
-    gpu::ParsedFrames parsed;
+    const ZL_GPU_Frame hostFrame = gpu::testkit::hostFrame(bytes(frame));
+    CountingDevice unsupported;
+    unsupported.gatherSupported = false;
+    CountingDevice failing;
+    failing.failedGatherQueries = 1;
+    CountingDevice hostOnly;
+    gpu::ParsedFrames withoutGather;
+    gpu::ParsedFrames withError;
+    gpu::ParsedFrames withHostFrames;
 
-    ASSERT_FALSE(
-            ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
-    gpu::ParsedFrames moved = std::move(parsed);
+    ZL_Report const fallback = gpu::parseFrames(
+            unsupported.defaultStream(), { &deviceFrame, 1 }, withoutGather);
+    ZL_Report const failed = gpu::parseFrames(
+            failing.defaultStream(), { &deviceFrame, 1 }, withError);
+    ZL_Report const parsed = gpu::parseFrames(
+            hostOnly.defaultStream(), { &hostFrame, 1 }, withHostFrames);
 
-    ASSERT_EQ(moved.frames.size(), 1);
-    const gpu::ParsedFrame& parsedFrame = moved.frames[0];
-    EXPECT_EQ(parsedFrame.src_d, bytes(frame).data());
-    ASSERT_EQ(parsedFrame.ranges_h.size(), 1);
-    ASSERT_EQ(moved.owned_h.size(), 1);
-    const poly::span<const std::byte> copy_h = parsedFrame.ranges_h[0].bytes_h;
-    EXPECT_EQ(copy_h.data(), moved.owned_h[0].data());
+    ASSERT_FALSE(ZL_isError(fallback));
+    ASSERT_EQ(withoutGather.frames.size(), 1u);
     EXPECT_EQ(
-            std::vector<std::byte>(copy_h.begin(), copy_h.end()),
-            std::vector<std::byte>(bytes(frame).begin(), bytes(frame).end()));
+            withoutGather.frames[0].status,
+            ZL_ErrorCode_temporaryLibraryLimitation);
+    EXPECT_EQ(unsupported.gathers, 0u);
+    EXPECT_EQ(ZL_errorCode(failed), ZL_ErrorCode_GENERIC);
+    EXPECT_EQ(failing.gatherQueries, 1u);
+    EXPECT_EQ(failing.gathers, 0u);
+    ASSERT_FALSE(ZL_isError(parsed));
+    EXPECT_EQ(hostOnly.gatherQueries, 0u);
 }
 
 TEST(GPUDecompressTest, PlansZstdFromTheStagedFrameHeader)
@@ -691,11 +779,10 @@ TEST(GPUDecompressTest, DecompressChunksRejectsUnknownFrameHeader)
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
 
-TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
+TEST(GPUDecompressTest, DCtxRejectsAFrameThatRunsPastTheAddressSpace)
 {
-    // This test verifies that a source size no host allocation can represent
-    // produces an error report; it fails if the input is accepted or terminates
-    // the process.
+    // The decoder reads a jump table from the end of a frame, so a size that
+    // wraps around must fail before any read.
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
@@ -710,7 +797,7 @@ TEST(GPUDecompressTest, DCtxRejectsImpossibleSourceSize)
     ZL_Report const result           = dctx.decompress(
             { &dst_d, 1 }, {}, decodeStatus, { &source, 1 }, nullptr);
 
-    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_srcSize_tooLarge);
+    EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
 }
 
 TEST(GPUDecompressTest, PreparesFromTheHostCopyOfEachFrame)
@@ -786,22 +873,32 @@ TEST(GPUDecompressTest, PrepareChunksReportsAReadThatNoHostRangeHolds)
 TEST(GPUDecompressTest, PlansFrameOnHostDevice)
 {
     // Chunk 0 uses Bitpack, which has no GPU planner, so planning rejects the
-    // frame. This test runs without a GPU, so it fails if any step before
-    // planning calls the CUDA runtime instead of the device it receives.
+    // frame after every chunk is prepared from the bytes of its jump table.
+    // This test runs without a GPU, so it fails if any step before planning
+    // calls the CUDA runtime instead of the device it receives.
     const std::string frame = makeTwoChunkFrameWithMultiCodecChunk();
+    gpu::ParsedFrames walked;
+    ASSERT_FALSE(ZL_isError(
+            gpu::testkit::appendHostFrame(hostStream(), bytes(frame), walked)));
+    const std::string src = gpu::testkit::withJumpTable(frame);
     const ZL_GPU_Frame source{
-        .src_d   = frame.data(),
+        .src_d   = src.data(),
         .src_h   = nullptr,
-        .srcSize = frame.size(),
+        .srcSize = src.size(),
     };
     gpu::ParsedFrames parsed;
     ASSERT_FALSE(
             ZL_isError(gpu::parseFrames(hostStream(), { &source, 1 }, parsed)));
+    ASSERT_EQ(parsed.frames.at(0).status, 0u);
+    ASSERT_EQ(parsed.chunks.size(), walked.chunks.size());
     const poly::span<std::byte> output;
     size_t size     = 1;
     uint32_t status = 0;
     gpu::DCtxPool pool;
     gpu::PerCallDeviceMemoryProvider deviceMemory;
+    // The jump table holds what preparation reads, so only the planner can
+    // reject the frame.
+    ASSERT_FALSE(gpu::prepareChunksForPlanning(parsed, pool).isError());
 
     ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = failureWord(),
                                       .frameStatuses_d = &status };
@@ -829,18 +926,19 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
         values[i] = static_cast<char>(i * 7);
     }
     Compressor compressor;
-    const std::string frame = gpu::testkit::makeFrameWithGraph(
-            compressor,
-            graphs::Store{}(),
-            Input::refSerial(values.data(), values.size()));
+    const std::string src = gpu::testkit::withJumpTable(
+            gpu::testkit::makeFrameWithGraph(
+                    compressor,
+                    graphs::Store{}(),
+                    Input::refSerial(values.data(), values.size())));
     std::string decoded(values.size(), '\0');
     gpu::DCtx dctx;
     dctx.refDevice(hostDevice());
 
     const ZL_GPU_Frame source{
-        .src_d   = frame.data(),
+        .src_d   = src.data(),
         .src_h   = nullptr,
-        .srcSize = frame.size(),
+        .srcSize = src.size(),
     };
     poly::span<std::byte> dst_d{ reinterpret_cast<std::byte*>(decoded.data()),
                                  decoded.size() };
@@ -1235,20 +1333,6 @@ TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
     EXPECT_EQ(device.uploads, 2u);
 }
 
-/// @p frame followed by its jump table, which the writer gives also to a frame
-/// of one chunk here.
-std::string frameWithJumpTable(const std::string& frame)
-{
-    gpu::Result<gpu::JumpTable> const table = gpu::buildJumpTable(bytes(frame));
-    EXPECT_FALSE(table.isError());
-    const std::vector<std::byte> trailer =
-            gpu::encodeJumpTable(table.value()).value();
-    return frame
-            + std::string(
-                    reinterpret_cast<const char*>(trailer.data()),
-                    trailer.size());
-}
-
 /**
  * Decodes @p srcs, host-only frames at their offsets in @p buffer, on @p
  * device, which moves bytes, and returns the decoded bytes of each frame.
@@ -1278,13 +1362,19 @@ std::vector<std::string> decodeHostFrames(
     }
     gpu::DCtx dctx;
     dctx.refDevice(device);
-    ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
+    uint64_t failure = 0;
+    std::vector<uint32_t> statuses(srcs.size(), UINT32_MAX);
+    ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
+                                      .frameStatuses_d = statuses.data() };
     ZL_Report const result =
             dctx.decompress(dsts_d, {}, decodeStatus, sources, nullptr);
     EXPECT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
     if (!ZL_isError(result)) {
         EXPECT_EQ(ZL_validResult(result), srcs.size());
+        // A copy that drops checksum bytes fails a check.
+        EXPECT_EQ(failure, 0u);
+        EXPECT_EQ(statuses, std::vector<uint32_t>(srcs.size(), 0));
     }
     return decoded;
 }
@@ -1302,7 +1392,7 @@ TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesWithTrailersInOneCopy)
     std::vector<std::pair<size_t, size_t>> srcs;
     std::vector<size_t> decodedSizes;
     for (const std::string& v : values) {
-        const std::string src = frameWithJumpTable(makeStoredFrame(v));
+        const std::string src = gpu::testkit::withJumpTable(makeStoredFrame(v));
         srcs.emplace_back(buffer.size(), src.size());
         decodedSizes.push_back(v.size());
         buffer += src;
@@ -1322,8 +1412,10 @@ TEST(GPUDecompressTest, DCtxUploadsHostFramesWithTrailersApartInTwoCopies)
     // decoder merges the copies of frames that are not back to back.
     const std::vector<std::string> values = { patternOf(3000, 3),
                                               patternOf(2000, 5) };
-    const std::string first  = frameWithJumpTable(makeStoredFrame(values[0]));
-    const std::string second = frameWithJumpTable(makeStoredFrame(values[1]));
+    const std::string first =
+            gpu::testkit::withJumpTable(makeStoredFrame(values[0]));
+    const std::string second =
+            gpu::testkit::withJumpTable(makeStoredFrame(values[1]));
     const std::string buffer = first + "x" + second;
     CountingDevice device{ {}, true };
 
@@ -1347,8 +1439,9 @@ TEST(GPUDecompressTest, DCtxDecodesHostFramesByTheTrailerRemovalRule)
     // removal rule ignores, or calls the frame with the unremovable trailer
     // broken.
     const std::string values = patternOf(3000, 3);
-    const std::string good   = frameWithJumpTable(makeStoredFrame(values));
-    const size_t frameSize   = makeStoredFrame(values).size();
+    const std::string good =
+            gpu::testkit::withJumpTable(makeStoredFrame(values));
+    const size_t frameSize = makeStoredFrame(values).size();
     // The 20-byte tail holds the version at byte 8, the reserved bytes at
     // bytes 9 to 11, and the checksum at byte 12.
     const size_t tail        = good.size() - 20;
@@ -1425,8 +1518,10 @@ TEST(GPUDecompressTest, DCtxDecodesEachFrameIntoItsOwnOutput)
     // into another frame's output, or if a size goes to the wrong frame.
     const std::vector<std::string> values{ std::string(70000, 'a'),
                                            std::string(30000, 'b') };
-    const std::vector<std::string> frames{ makeStoredFrame(values[0]),
-                                           makeStoredFrame(values[1]) };
+    const std::vector<std::string> frames{
+        gpu::testkit::withJumpTable(makeStoredFrame(values[0])),
+        gpu::testkit::withJumpTable(makeStoredFrame(values[1])),
+    };
     std::vector<std::string> decoded{ std::string(values[0].size(), '\0'),
                                       std::string(values[1].size(), '\0') };
     const poly::span<std::byte> dsts_d[] = {
@@ -1752,9 +1847,10 @@ TEST(GPUDecompressTest, DCtxCallsNoProviderWhenACallNeedsNoDeviceMemory)
 TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
 {
     // The device frames and the host frames alternate, and each frame has its
-    // own size and bytes. The device frames come to the host in one copy. This
-    // fails if a frame reads another frame's part of that copy, or if a frame
-    // decodes into another frame's output.
+    // own size and bytes. The jump tables of the device frames come to the
+    // host in one gather. This fails if the device frames take more than one
+    // round trip, if a frame reads another frame's part of that gather, or if
+    // a frame decodes into another frame's output.
     const std::vector<std::string> values{
         patternOf(70000, 3),
         patternOf(30000, 5),
@@ -1765,7 +1861,8 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
     std::vector<std::string> decoded;
     std::vector<poly::span<std::byte>> dsts_d;
     for (const std::string& frameValues : values) {
-        frames.push_back(makeStoredFrame(frameValues));
+        frames.push_back(
+                gpu::testkit::withJumpTable(makeStoredFrame(frameValues)));
         decoded.emplace_back(frameValues.size(), '\0');
     }
     dsts_d.reserve(decoded.size());
@@ -1784,8 +1881,12 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
         gpu::testkit::hostFrame(bytes(frames[3])),
     };
     std::vector<size_t> sizes(values.size());
+    size_t roundTrips = 0;
+    const std::unique_ptr<gpu::Device> device =
+            gpu::testkit::makeHostMemoryDevice(&roundTrips);
+    ASSERT_NE(device, nullptr);
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    dctx.refDevice(*device);
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -1793,6 +1894,7 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
+    EXPECT_EQ(roundTrips, 1u);
     EXPECT_EQ(
             sizes,
             (std::vector<size_t>{ values[0].size(),
@@ -1804,12 +1906,17 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
 
 TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
 {
-    // This fails if the C API rejects a batch, mixes up the frames' copies, or
+    // The C API plans a device-only frame from its jump table and a host
+    // frame from its host copy in one plan. This fails if the C API rejects
+    // the batch or accepts an empty one, mixes up the frames' copies, or
+    // sends the device-only frame, which has a jump table, to the CPU
+    // decoder.
     const std::string firstValues  = patternOf(100, 3);
     const std::string secondValues = patternOf(300, 5);
-    const std::string first        = makeStoredFrame(firstValues);
-    const std::string second       = makeStoredFrame(secondValues);
-    const ZL_GPU_Frame sources[]   = {
+    const std::string first =
+            gpu::testkit::withJumpTable(makeStoredFrame(firstValues));
+    const std::string second     = makeStoredFrame(secondValues);
+    const ZL_GPU_Frame sources[] = {
         { .src_d = first.data(), .src_h = nullptr, .srcSize = first.size() },
         { .src_d = nullptr, .src_h = second.data(), .srcSize = second.size() },
     };
@@ -1904,9 +2011,9 @@ ZL_Report decodeHostFrameWithCApi(ZL_GPU_DCtx* dctx)
 
 TEST(GPUDecompressTest, RejectsMissingOrMismatchedArraysBeforeAnyWork)
 {
-    // A device-only frame would be copied to the host if validation ran after
-    // parsing. This fails if a null status object, or a buffer array of another
-    // length, gets past the argument checks.
+    // A device-only frame would be gathered if validation ran after parsing.
+    // This fails if a null status object, or a buffer array of another length,
+    // gets past the argument checks.
     const std::string frame = makeStoredFrame(patternOf(3000, 5));
     const ZL_GPU_Frame source{ .src_d   = frame.data(),
                                .src_h   = nullptr,
@@ -1940,6 +2047,7 @@ TEST(GPUDecompressTest, RejectsMissingOrMismatchedArraysBeforeAnyWork)
 
     EXPECT_EQ(ZL_errorCode(nullStatus), ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(ZL_errorCode(wrongBuffers), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(device.gathers, 0u);
     EXPECT_EQ(device.downloads, 0u);
     EXPECT_EQ(device.allocations, 0u);
 }
@@ -2548,6 +2656,50 @@ TEST(GPUDecompressTest, PlansWithEachStreamsKernelTable)
     EXPECT_FALSE(ZL_isError(stream->join(branches)));
 }
 
+TEST(GPUDecompressTest, DecompressPreparedPlansAgainForAStreamWithOtherKernels)
+{
+    // prepareFrames plans with the kernels of its stream, and the stream of
+    // decompressPrepared can select another table. Only the alternate table
+    // has a kernel for this frame. This fails if decompressPrepared launches
+    // the plan of the other table: the frame would then stay with the CPU on
+    // the stream whose table has the kernel, or launch on the stream whose
+    // table has none.
+    constexpr size_t kOutputBytes = 200;
+    const auto frame = makeBf16DeconstructFrame(patternOf(kOutputBytes, 5));
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    alignas(16) std::byte output_d[kOutputBytes]{};
+    const poly::span<std::byte> dsts_d[]{ output_d };
+    StreamTableDevice device{ floatDeconstructTestKernels(launchNothing) };
+    gpu::DCtx dctx;
+    dctx.refDevice(device);
+
+    for (const auto& [prepareOn, launchOn] :
+         { std::pair<void*, void*>{ nullptr, device.alternateStream() },
+           std::pair<void*, void*>{ device.alternateStream(), nullptr } }) {
+        ASSERT_FALSE(ZL_isError(
+                dctx.prepareFrames({}, {}, { &source, 1 }, prepareOn)));
+        const bool supported = launchOn != nullptr;
+        uint64_t failure     = 0;
+        uint32_t frameStatus = 0;
+        uint32_t cpuFallback = 0;
+        const ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                          .frameStatuses_d = &frameStatus,
+                                          .cpuFallback_h   = &cpuFallback };
+        size_t decodedSize = 0;
+
+        const auto result = dctx.decompressPrepared(
+                dsts_d, { &decodedSize, 1 }, status, launchOn);
+
+        ASSERT_FALSE(ZL_isError(result));
+        EXPECT_EQ(ZL_validResult(result), supported ? 1u : 0u);
+        EXPECT_EQ(decodedSize, supported ? kOutputBytes : 0);
+        EXPECT_EQ(
+                frameStatus,
+                supported ? ZL_ErrorCode_no_error
+                          : ZL_ErrorCode_temporaryLibraryLimitation);
+    }
+}
+
 TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
 {
     // A frame that planning calls broken never goes to the CPU, so the CPU
@@ -3066,8 +3218,8 @@ TEST(GPUDecompressTest, DCtxRejectsBadFailureOutputsBeforeAnyWork)
     // array with 32-bit atomics. So a call with a null or unaligned word, or a
     // null or unaligned array, must fail before it copies, allocates,
     // initializes the statuses, or launches, and no enqueued work can use
-    // them. The first frame has only a device copy, so parsing it would copy
-    // it to the host.
+    // them. The first frame has only a device copy, so parsing it would gather
+    // its jump table.
     const std::string values     = patternOf(3000, 5);
     const std::string frame      = makeStoredFrame(values);
     const ZL_GPU_Frame sources[] = {
@@ -3101,6 +3253,7 @@ TEST(GPUDecompressTest, DCtxRejectsBadFailureOutputsBeforeAnyWork)
 
         EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     }
+    EXPECT_EQ(device.gathers, 0u);
     EXPECT_EQ(device.downloads, 0u);
     EXPECT_EQ(device.allocations, 0u);
     EXPECT_EQ(device.uploads, 0u);

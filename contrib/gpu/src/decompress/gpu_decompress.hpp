@@ -55,9 +55,8 @@ struct ParsedFrame {
     /// The device copy of the frame, or null if the frame has none.
     const std::byte* src_d;
     /// The bytes of the frame in host memory that planning can read, sorted by
-    /// offset and disjoint. A host copy of the whole frame is one range at
-    /// offset 0: the caller's host frame, or the full copy that
-    /// @c parseFrames makes of a device frame. A frame from its jump table
+    /// offset and disjoint. The caller's host copy of the whole frame is one
+    /// range at offset 0. A frame from its jump table
     /// (see @c appendFetchedFrame) holds the ranges that the fetch gathered.
     std::vector<HostRange> ranges_h;
     /// 0 for a frame that parsed, which has at least one chunk. Otherwise the
@@ -205,6 +204,16 @@ class DeviceMemoryProvider {
    public:
     virtual ~DeviceMemoryProvider() = default;
 
+   protected:
+    // A derived provider can be copied or moved; a reference to this base
+    // cannot.
+    DeviceMemoryProvider()                                       = default;
+    DeviceMemoryProvider(const DeviceMemoryProvider&)            = default;
+    DeviceMemoryProvider& operator=(const DeviceMemoryProvider&) = default;
+    DeviceMemoryProvider(DeviceMemoryProvider&&)                 = default;
+    DeviceMemoryProvider& operator=(DeviceMemoryProvider&&)      = default;
+
+   public:
     /**
      * Sets @p block_d to @p size bytes of device memory, aligned to
      * @p alignment, for work that the caller then enqueues on @p stream.
@@ -354,11 +363,14 @@ Result<ParsedFrames> parseHostFrame(poly::span<const std::byte> frame_h);
  * Parses each of @p frames and appends it to @p parsed, in order. Waits for
  * the device if a frame has only a device copy.
  *
- * A frame with a host copy is parsed in place, with no copy. A frame with only
- * a device copy comes to the host whole, together with the other such frames,
- * in one batch that this function waits for. Temporary: a jump table replaces
- * that full copy. Each frame keeps its device copy, if it has one, so the
- * decode does not upload it.
+ * A frame with a host copy is parsed in place, with no copy, and without the
+ * trailer that it can end with. A frame whose trailer is not removable is
+ * rejected for the CPU. A frame with only a device copy comes from its jump
+ * table: @c fetchJumpTables copies the tables, the headers, and the
+ * planning bytes of all such frames to the host, and this function waits for
+ * each of its gathers. A frame with only a device copy and no usable table is
+ * rejected, as @c ZL_GPU_Frame describes. Each frame keeps its device copy, if
+ * it has one, so the decode does not upload it.
  *
  * A frame that does not parse does not fail the call: the call appends it
  * with its error code in @c ParsedFrame::status. Only a code that
@@ -369,10 +381,11 @@ Result<ParsedFrames> parseHostFrame(poly::span<const std::byte> frame_h);
  * @param stream Stream of the device that holds the device copies. Not used
  * when every frame has a host copy.
  * @returns Success, or an error of the whole call: @c parameter_invalid if
- * @p frames is empty or a frame has no copy, the error of the copy of the
- * frames that have only a device copy, or the error of a frame whose code is
- * the code of a call error. After an error, @p parsed can hold part of the
- * frames, so the caller must discard it.
+ * @p frames is empty, if a frame has no copy, or if a frame runs past the end
+ * of the address space, the device's error if a frame has only a device copy
+ * and the device cannot tell whether it can gather, the error of a gather, or
+ * the error of a frame whose code is the code of a call error. After an error,
+ * @p parsed can hold part of the frames, so the caller must discard it.
  * @throws std::bad_alloc or openzl::Exception if an allocation fails.
  *
  * @note Only frame format version 21 and newer is supported.
@@ -453,6 +466,9 @@ ZL_Report decompressChunks(
         const Executor& executor        = Executor{},
         const ChecksumChecks& checksums = ChecksumChecks{});
 
+/// A batch of frames that @c DCtx::prepareFrames parsed and planned.
+struct PreparedFrames;
+
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
  *
@@ -471,12 +487,12 @@ ZL_Report decompressChunks(
  */
 class DCtx {
    public:
-    DCtx()                       = default;
-    DCtx(const DCtx&)            = delete;
-    DCtx(DCtx&&)                 = default;
+    DCtx();
+    DCtx(const DCtx&) = delete;
+    DCtx(DCtx&&) noexcept;
     DCtx& operator=(const DCtx&) = delete;
-    DCtx& operator=(DCtx&&)      = default;
-    ~DCtx()                      = default;
+    DCtx& operator=(DCtx&&) noexcept;
+    ~DCtx();
 
     /// The device is referenced, not owned. It must outlive this context.
     void refDevice(Device& device)
@@ -517,9 +533,41 @@ class DCtx {
             poly::span<const ZL_GPU_Frame> frames,
             void* stream);
 
+    /**
+     * Same as @c ZL_GPU_DCtx_prepareFrames, with an empty span for no sizes
+     * and for no statuses.
+     *
+     * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+     */
+    ZL_Report prepareFrames(
+            poly::span<size_t> decompressedSizes,
+            poly::span<uint32_t> frameStatuses_h,
+            poly::span<const ZL_GPU_Frame> frames,
+            void* stream);
+
+    /**
+     * Same as @c ZL_GPU_DCtx_decompressPrepared, with an empty span for no
+     * sizes. A throw also uses up the plan once the call submitted work.
+     *
+     * @throws std::bad_alloc or openzl::Exception if an allocation fails.
+     */
+    ZL_Report decompressPrepared(
+            poly::span<const poly::span<std::byte>> dsts_d,
+            poly::span<size_t> dstSizes,
+            const ZL_GPU_DecodeStatus& status,
+            void* stream);
+
+    /// The core contexts that the context keeps for its next planning.
+    size_t pooledContexts() const
+    {
+        return dctxPool_.size();
+    }
+
    private:
     /// The provider of @c memory_, or the built-in per-call provider.
     DeviceMemoryProvider& deviceMemory();
+    /// Releases the plan of @c prepareFrames, if there is one.
+    void dropPrepared();
 
     Device* device_ = nullptr;
     Executor executor_;
@@ -529,6 +577,8 @@ class DCtx {
     /// The parameters that the caller set, with 0 for a default, as in
     /// core's @c ZL_DCtx.
     GDParams params_{};
+    /// The batch that @c prepareFrames planned, until @c decompressPrepared.
+    std::unique_ptr<PreparedFrames> prepared_;
 };
 
 } // namespace openzl::gpu
