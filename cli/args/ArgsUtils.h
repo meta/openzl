@@ -15,6 +15,15 @@ namespace cli {
 void checkOutput(const std::string& path, bool force);
 
 /**
+ * Check that the --trace path names neither the input nor the output file.
+ * The trace is written after them and would replace or corrupt them.
+ */
+void checkTraceOutput(
+        const std::string& tracePath,
+        const std::string& inputPath,
+        const std::string& outputPath);
+
+/**
  * Validates the provided arguments to create a compressor and then returns the
  * created compressor.
  */
