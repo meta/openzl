@@ -4,10 +4,15 @@
 
 import argparse
 import os
+import re
 import sys
 from typing import Optional, Tuple
 
 COPYRIGHT = "Copyright (c) Meta Platforms, Inc. and affiliates."
+NVIDIA_COPYRIGHT_PREFIX = "contrib/gpu/"
+NVIDIA_COPYRIGHT_PATTERN = (
+    r"Copyright \(c\) [0-9]{4}, NVIDIA CORPORATION & AFFILIATES\."
+)
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 
@@ -137,6 +142,24 @@ def get_comment_syntax(file: str) -> Optional[Tuple[str, str]]:
         return None
 
 
+def format_copyright_line(comment_begin: str, comment_end: Optional[str]) -> str:
+    line = f"{comment_begin} {COPYRIGHT}"
+    if comment_end is not None:
+        line += f" {comment_end}"
+    return f"{line}\n"
+
+
+def is_accepted_gpu_copyright_line(
+    file: str, line: str, comment_begin: str, comment_end: Optional[str]
+) -> bool:
+    relpath = os.path.relpath(file, ROOT).replace(os.sep, "/")
+    if not relpath.startswith(NVIDIA_COPYRIGHT_PREFIX):
+        return False
+    suffix = f" {re.escape(comment_end)}" if comment_end is not None else ""
+    pattern = f"{re.escape(comment_begin)} {NVIDIA_COPYRIGHT_PATTERN}{suffix}\n"
+    return re.fullmatch(pattern, line) is not None
+
+
 def handle_file(file: str, check: bool) -> bool:
     """
     Gives the file the copyright header. In check mode, the file is left as
@@ -172,6 +195,11 @@ def handle_file(file: str, check: bool) -> bool:
     maybe_copyright = src[: newline + 1]
     src = src[newline + 1 :]
 
+    if is_accepted_gpu_copyright_line(
+        file, maybe_copyright, comment_begin, comment_end
+    ):
+        return True
+
     has_copyright = (
         "Copyright" in maybe_copyright
         or "(c)" in maybe_copyright
@@ -185,10 +213,7 @@ def handle_file(file: str, check: bool) -> bool:
         )
         return False
 
-    dst += f"{comment_begin} {COPYRIGHT}"
-    if comment_end is not None:
-        dst += f" {comment_end}"
-    dst += "\n"
+    dst += format_copyright_line(comment_begin, comment_end)
     if not has_copyright:
         dst += "\n"
         dst += maybe_copyright
