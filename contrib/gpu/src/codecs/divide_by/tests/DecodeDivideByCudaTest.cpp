@@ -30,6 +30,7 @@
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
+#include "contrib/gpu/testkit/jump_table_frame.h"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/common/wire_format.h"
@@ -633,6 +634,8 @@ TEST(DecodeDivideByCudaTest, EndToEndProvesActualGpuDispatchForAllWidths)
     // Proof 2: Full ZL_CUDA_decompress on both device-only and host-only
     // batches, verifying ZL_validResult == frames.size(), cpuFallback_h == 0,
     // frameStatuses_d == 0, failure_d == 0, and byte-exact parity with CPU.
+    // The decoder plans a device-only frame from its jump table, so each
+    // device-only frame carries one.
     std::vector<size_t> caps;
     for (const std::string& exp : expected) {
         caps.push_back(exp.size());
@@ -645,16 +648,17 @@ TEST(DecodeDivideByCudaTest, EndToEndProvesActualGpuDispatchForAllWidths)
         std::vector<void*> dsts_d;
         for (size_t i = 0; i < frames.size(); ++i) {
             if (!hostOnly) {
-                srcBufs.push_back(deviceAlloc<std::byte>(frames[i].size()));
+                const std::string src = testkit::withJumpTable(frames[i]);
+                srcBufs.push_back(deviceAlloc<std::byte>(src.size()));
                 ZL_CUDA_CHECK(cudaMemcpy(
                         srcBufs.back().get(),
-                        frames[i].data(),
-                        frames[i].size(),
+                        src.data(),
+                        src.size(),
                         cudaMemcpyHostToDevice));
                 sources.push_back(
                         { .src_d   = srcBufs.back().get(),
                           .src_h   = nullptr,
-                          .srcSize = frames[i].size() });
+                          .srcSize = src.size() });
             } else {
                 sources.push_back(
                         { .src_d   = nullptr,

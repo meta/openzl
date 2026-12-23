@@ -164,6 +164,7 @@ cpp_unittest(
     deps = [
         "../../../../..:zstronglib",
         "../../../../../cpp:openzl_cpp",
+        "../../../testkit:jump_table_frame",
         "../../../testkit:launch_runs",
         "../../../testkit:testkit",
         "../../common:cuda_error",

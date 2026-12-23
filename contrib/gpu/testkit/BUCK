@@ -196,6 +196,16 @@ cpp_unittest(
     ],
 )
 
+# Appends a jump table to a frame, for tests that decode device-only frames.
+cpp_library(
+    # @autodeps-skip
+    name = "jump_table_frame",
+    srcs = ["jump_table_frame.cpp"],
+    headers = relative_headers(["jump_table_frame.h"]),
+    header_namespace = "",
+    deps = ["../src/decompress:decompress"],
+)
+
 cpp_unittest(
     # @autodeps-skip
     name = "host_memory_device_test",

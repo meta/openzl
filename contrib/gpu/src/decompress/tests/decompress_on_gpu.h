@@ -18,10 +18,19 @@ namespace openzl::gpu::testkit {
  * a device buffer of @p dstCapacity bytes, and returns the decoded bytes.
  * Sets @p code to the error code, and returns nothing on an error.
  *
- * Each function above BatchReport passes a failure word that holds 0, a
- * device frame status array, and a host CPU fallback array (`cpuFallback_h`),
- * and
- * reads the word and the host array after the decode, as a caller does. If
+ * Each function above BatchReport that copies a frame to device memory appends
+ * the frame's jump table, also for a frame of one chunk, so planning reads
+ * only the bytes that the decoder gathers. A frame whose headers the writer
+ * cannot walk, and that core's CPU decoder rejects, goes without a table and
+ * with its host copy too. A frame that core rejects but whose headers the
+ * writer walks, such as a frame with corrupt stream data, gets its table and
+ * only a device copy. For any other frame, a failure to write the table
+ * throws.
+ *
+ * Each decode function above BatchReport passes a failure word that holds 0,
+ * a device frame status array, and a host CPU fallback array
+ * (`cpuFallback_h`), and reads the word and the host array after the decode,
+ * as a caller does. If
  * a frame needs the CPU, the decode fails with that frame's code. Else, if the
  * word is set by a broken frame or a kernel report, the decode fails with the
  * code in the word.
