@@ -6,11 +6,24 @@
 
 #include <cerrno>
 #include <fstream>
+#include <string>
 #include <system_error>
 
 namespace openzl::tools::io {
 
 using namespace openzl::tools::logger;
+
+namespace {
+// err.code().message() only says "iostream error"; errno, when the failed
+// system call set it, says what went wrong (e.g. "No space left on device").
+std::string errorMessage(const std::system_error& err)
+{
+    if (errno != 0) {
+        return std::system_category().message(errno);
+    }
+    return err.code().message();
+}
+} // namespace
 
 OutputFile::OutputFile(std::string filename) : filename_(std::move(filename)) {}
 
@@ -37,13 +50,21 @@ void OutputFile::open()
 
 void OutputFile::close()
 {
-    try {
-        os_.reset();
-    } catch (const std::system_error&) {
-        throw IOException(
-                "Failed to close output file '" + filename_
-                + "': " + std::system_category().message(errno));
+    if (!os_) {
+        return;
     }
+    // Close explicitly: the ofstream destructor swallows the error from
+    // flushing buffered bytes, so a failed final write would go unnoticed.
+    errno = 0;
+    try {
+        os_->close();
+    } catch (const std::system_error& err) {
+        const auto message = errorMessage(err);
+        os_.reset();
+        throw IOException(
+                "Failed to close output file '" + filename_ + "': " + message);
+    }
+    os_.reset();
 }
 
 void OutputFile::write(poly::string_view contents)
@@ -53,14 +74,16 @@ void OutputFile::write(poly::string_view contents)
         open();
     }
 
+    errno = 0;
     try {
         os_->write(contents.data(), contents.size());
+        // Flush so a write error is reported here, also for callers that
+        // never call close() and leave the stream to its destructor.
+        os_->flush();
     } catch (const std::system_error& err) {
-        // It's not clear that errno is set during failed write() calls.
-        // But err.code().message() sucks.
         throw IOException(
                 "Failed to write to output file '" + filename_
-                + "': " + err.code().message());
+                + "': " + errorMessage(err));
     }
 }
 
