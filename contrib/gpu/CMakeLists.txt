@@ -73,6 +73,11 @@ if (OPENZL_GPU_CUDA)
     )
     target_link_libraries(bench_decode_tokenize PRIVATE openzl_gpu_cuda)
 
+    add_executable(bench_decode_flatpack EXCLUDE_FROM_ALL
+        src/codecs/flatpack/bench/bench_decode_flatpack.cu
+    )
+    target_link_libraries(bench_decode_flatpack PRIVATE openzl_gpu_cuda)
+
     if (OPENZL_BUILD_BENCHMARKS)
         add_executable(bench_decode_transpose_split
             src/codecs/transpose_split/bench/bench_decode_transpose_split.cu

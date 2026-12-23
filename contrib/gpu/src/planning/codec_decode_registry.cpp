@@ -11,6 +11,7 @@
 #include "contrib/gpu/src/codecs/conversion/plan_conversion_output.hpp"
 #include "contrib/gpu/src/codecs/divide_by/divide_by.hpp"
 #include "contrib/gpu/src/codecs/divide_by/plan_divide_by_output.hpp"
+#include "contrib/gpu/src/codecs/flatpack/plan_flatpack_output.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/plan_float_deconstruct_output.hpp"
 #include "contrib/gpu/src/codecs/tokenize/plan_tokenize_output.hpp"
 #include "contrib/gpu/src/codecs/transpose_split/plan_transpose_split_output.hpp"
@@ -54,6 +55,12 @@ constexpr auto kRegistry = [] {
                                                            planConstantOutputs };
     registry[ZL_StandardTransformID_float_deconstruct] = {
         4, planFloatDeconstructOutputs
+    };
+    registry[ZL_StandardTransformID_flatpack] = {
+        kFlatpackMinFormatVersion,
+        planFlatpackOutputs,
+        0,
+        kFlatpackPlanningSuffixBytes
     };
     registry[ZL_StandardTransformID_transpose_split] = {
         kTransposeSplitMinFormatVersion, planTransposeSplitOutputs

@@ -6,6 +6,7 @@
 #include "contrib/gpu/src/checksum/cuda_checksum.hpp"
 #include "contrib/gpu/src/codecs/bitunpack/decode_bitunpack_cuda.hpp"
 #include "contrib/gpu/src/codecs/divide_by/decode_divide_by_cuda.hpp"
+#include "contrib/gpu/src/codecs/flatpack/decode_flatpack_cuda.hpp"
 #include "contrib/gpu/src/codecs/float_deconstruct/decode_float_deconstruct_cuda.hpp"
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
@@ -38,6 +39,7 @@ DeviceKernelTable cudaKernelTable(
     setKernels(
             table[ZL_StandardTransformID_float_deconstruct],
             floatDeconstructCudaKernels());
+    setKernels(table[ZL_StandardTransformID_flatpack], flatpackCudaKernels());
     setKernels(
             table[ZL_StandardTransformID_transpose_split],
             transposeSplitCudaKernels(transposeSplitWideStores));

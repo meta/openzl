@@ -32,6 +32,7 @@ cpp_library(
         "../codecs/conversion:plan_conversion_output",
         "../codecs/divide_by:divide_by",
         "../codecs/divide_by:plan_divide_by_output",
+        "../codecs/flatpack:plan_flatpack_output",
         "../codecs/float_deconstruct:plan_float_deconstruct_output",
         "../codecs/tokenize:plan_tokenize_output",
         "../codecs/transpose_split:plan_transpose_split_output",

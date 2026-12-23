@@ -85,6 +85,48 @@ TEST(GpuDecompressEndToEndTest, DecodesBf16FloatDeconstructInTwoChunks)
     EXPECT_EQ(decoded, bytesOf(values));
 }
 
+TEST(GpuDecompressEndToEndTest, DecodesFlatpackInTwoChunks)
+{
+    // Neither decoded length can be inferred from the packed length alone.
+    // The chunks have different alphabets and partial last data bytes.
+    constexpr size_t firstBytes = 32771;
+    constexpr size_t nextBytes  = 65545;
+    std::string values(firstBytes + nextBytes, '\0');
+    for (size_t i = 0; i < firstBytes; ++i) {
+        values[i] = static_cast<char>(3 + 23 * ((i ^ (i / 32)) % 5));
+    }
+    for (size_t i = 0; i < nextBytes; ++i) {
+        values[firstBytes + i] =
+                static_cast<char>(17 + 7 * ((i ^ (i / 16)) % 19));
+    }
+    Compressor compressor;
+    const auto graph = graphs::Flatpack{}();
+    const auto frame = testkit::makeMultiChunkFrame(
+            compressor,
+            { { firstBytes, graph }, { nextBytes, graph } },
+            Input::refSerial(values));
+
+    // Both public CUDA entry points must decode Flatpack without CPU fallback.
+    const auto codecs = testkit::standardCodecsPerChunk(frame);
+    ASSERT_EQ(codecs.size(), 2u);
+    for (const auto& chunk : codecs) {
+        ASSERT_EQ(
+                std::count(
+                        chunk.begin(),
+                        chunk.end(),
+                        ZL_StandardTransformID_flatpack),
+                1);
+    }
+    ZL_ErrorCode code = ZL_ErrorCode_no_error;
+    auto decoded =
+            testkit::decompressHostFrameOnGpu(frame, values.size(), code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, values);
+    decoded = testkit::decompressOnGpu(frame, values.size(), code);
+    ASSERT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+    EXPECT_EQ(decoded, values);
+}
+
 void expectTokenizeInTwoChunks(bool fixed)
 {
     constexpr size_t kFirstChunkElts  = 513;
