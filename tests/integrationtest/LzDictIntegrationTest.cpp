@@ -2,8 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <stddef.h>
+#include <stdint.h>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -18,6 +21,8 @@
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_decompress.h"
 #include "openzl/zl_dictloader.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_version.h"
 
 #include "openzl/cpp/CCtx.hpp"
