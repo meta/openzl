@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 #include "tools/protobuf/ProtoSerializer.h"
 #include <google/protobuf/reflection.h>
+#include <limits>
+#include <stdexcept>
 #include "openzl/codecs/zl_clustering.h"
 #include "openzl/common/stream.h"
 #include "openzl/cpp/Input.hpp"
@@ -25,12 +27,20 @@ class InputCopy : public Input {
     }
 };
 
+struct WriteState {
+    std::vector<std::unique_ptr<StringWriter>> writers;
+    std::unique_ptr<std::vector<uint32_t>> stringLens;
+};
+
 /**
  * Create an Input from a given buffer, templated on the InputType.
  */
 struct CreateInput {
     template <InputType Type>
-    Input operator()(const void* buf, const size_t size)
+    Input operator()(
+            const void* buf,
+            const size_t size,
+            const std::vector<uint32_t>& stringLens)
     {
         auto zl_type = InputTraits<Type>::zl_type;
         auto width   = InputTraits<Type>::elm_width;
@@ -40,32 +50,39 @@ struct CreateInput {
         if (zl_type == ZL_Type_numeric) {
             return Input::refNumeric(buf, width, size / width);
         }
+        if (zl_type == ZL_Type_string) {
+            static constexpr uint32_t kEmptyLen = 0;
+            const uint32_t* lensPtr =
+                    stringLens.empty() ? &kEmptyLen : stringLens.data();
+            return Input::refString(buf, size, lensPtr, stringLens.size());
+        }
         throw std::runtime_error("Unsupported type");
     }
 };
 
 /**
- * Write a primitive value to the given writers based on its corresponding
+ * Write a primitive value to the given state based on its corresponding
  * InputType.
  */
 template <InputType Type>
-size_t write(
-        const typename InputTraits<Type>::type& val,
-        std::vector<std::unique_ptr<StringWriter>>& writers)
+size_t write(const typename InputTraits<Type>::type& val, WriteState& state)
 {
     using T = typename InputTraits<Type>::type;
     if constexpr (std::is_same_v<T, std::string>) {
-        auto total = write<InputType::FIELD_LENGTH>(val.size(), writers);
-        writers.at((int)Type)->write(val);
-        return val.size() + total;
+        if (val.size() > std::numeric_limits<uint32_t>::max()) {
+            throw std::length_error("String length exceeds uint32_t max");
+        }
+        state.stringLens->push_back(static_cast<uint32_t>(val.size()));
+        state.writers.at((int)Type)->write(val);
+        return val.size() + sizeof(uint32_t);
     } else {
-        writers.at((int)Type)->writeLE(val);
+        state.writers.at((int)Type)->writeLE(val);
         return sizeof(T);
     }
 }
 
 /**
- * Write a primitive field to the given writers based on its corresponding
+ * Write a primitive field to the given state based on its corresponding
  * InputType.
  */
 struct WriteField {
@@ -74,19 +91,19 @@ struct WriteField {
             const Reflection* ref,
             const Message& message,
             const FieldDescriptor* field,
-            std::vector<std::unique_ptr<StringWriter>>& writers)
+            WriteState& state)
     {
         using Traits = InputTraits<Type>;
         using T      = typename InputTraits<Type>::type;
         size_t total = 0;
         if (!field->is_repeated()) {
             auto val = (ref->*Traits::Get)(message, field);
-            total += write<Type>(val, writers);
+            total += write<Type>(val, state);
         } else {
             auto repeated = ref->GetRepeatedFieldRef<T>(message, field);
-            total += write<InputType::FIELD_LENGTH>(repeated.size(), writers);
+            total += write<InputType::FIELD_LENGTH>(repeated.size(), state);
             for (const auto& val : repeated) {
-                total += write<Type>(val, writers);
+                total += write<Type>(val, state);
             }
         }
         return total;
@@ -94,12 +111,10 @@ struct WriteField {
 };
 
 /**
- * Write a message to the given writers and return the total number of bytes
+ * Write a message to the given state and return the total number of bytes
  * written.
  */
-size_t writeMessage(
-        const Message& message,
-        std::vector<std::unique_ptr<StringWriter>>& writers)
+size_t writeMessage(const Message& message, WriteState& state)
 {
     // Get the field descriptors for the message
     const auto ref = message.GetReflection();
@@ -108,8 +123,8 @@ size_t writeMessage(
 
     size_t total = 0;
     for (auto& field : fields) {
-        total += write<InputType::FIELD_ID>(field->number(), writers);
-        total += write<InputType::FIELD_TYPE>(field->cpp_type(), writers);
+        total += write<InputType::FIELD_ID>(field->number(), state);
+        total += write<InputType::FIELD_TYPE>(field->cpp_type(), state);
 
         // Handle primitive types
         if (field->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) {
@@ -119,52 +134,61 @@ size_t writeMessage(
                          ref,
                          message,
                          field,
-                         writers);
+                         state);
             continue;
         }
 
         // Handle nested messages
         if (!field->is_repeated()) {
-            total += writeMessage(ref->GetMessage(message, field), writers);
+            total += writeMessage(ref->GetMessage(message, field), state);
         } else {
             auto repeated = ref->GetRepeatedFieldRef<Message>(message, field);
-            total += write<InputType::FIELD_LENGTH>(repeated.size(), writers);
+            total += write<InputType::FIELD_LENGTH>(repeated.size(), state);
             for (const auto& val : repeated) {
-                total += writeMessage(val, writers);
+                total += writeMessage(val, state);
             }
         }
     }
-    total += write<InputType::FIELD_TYPE>(kStop, writers);
+    total += write<InputType::FIELD_TYPE>(kStop, state);
     return total;
 }
 
-using InputsAndBufs = std::
-        pair<std::vector<Input>, std::vector<std::unique_ptr<std::string>>>;
+struct InputsAndBufs {
+    std::vector<Input> inputs;
+    std::vector<std::unique_ptr<std::string>> bufs;
+    std::unique_ptr<std::vector<uint32_t>> stringLens;
+};
 
 InputsAndBufs getInputs(const Message& message)
-
 {
     // Initialize the output queues and writers
-    std::vector<std::unique_ptr<StringWriter>> writers(kNumInputs);
+    WriteState state;
+    state.writers.resize(kNumInputs);
+    state.stringLens = std::make_unique<std::vector<uint32_t>>();
     std::vector<InputType> types(kNumInputs);
     for (size_t i = 0; i < kNumInputs; i++) {
-        writers[i] = std::make_unique<StringWriter>();
-        types[i]   = InputType(i);
+        state.writers[i] = std::make_unique<StringWriter>();
+        types[i]         = InputType(i);
     }
 
-    auto size = writeMessage(message, writers);
+    auto size = writeMessage(message, state);
     (void)size;
 
     // Coalesce the buffers and create the inputs
     InputsAndBufs result;
+    result.stringLens = std::move(state.stringLens);
     for (size_t i = 0; i < kNumInputs; ++i) {
-        auto buf = std::make_unique<std::string>(writers[i]->move());
-        result.first.emplace_back(
-                call(types[i], CreateInput{}, buf->data(), buf->size()));
+        auto buf = std::make_unique<std::string>(state.writers[i]->move());
+        result.inputs.emplace_back(
+                call(types[i],
+                     CreateInput{},
+                     buf->data(),
+                     buf->size(),
+                     *result.stringLens));
         // TODO: T235159924 For the type split implementation we'll just tag
         // inputs with the input idx. Eventually we want to use the path here.
-        result.first[i].setIntMetadata(ZL_CLUSTERING_TAG_METADATA_ID, i);
-        result.second.emplace_back(std::move(buf));
+        result.inputs[i].setIntMetadata(ZL_CLUSTERING_TAG_METADATA_ID, i);
+        result.bufs.emplace_back(std::move(buf));
     }
 
     return result;
@@ -173,21 +197,21 @@ InputsAndBufs getInputs(const Message& message)
 
 std::vector<Input> ProtoSerializer::getTrainingInputs(const Message& message)
 {
-    auto [inputs, bufs] = getInputs(message);
-    auto copied         = std::vector<Input>();
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        copied.emplace_back(InputCopy(inputs[i].get()));
+    auto inputsAndBufs = getInputs(message);
+    auto copied        = std::vector<Input>();
+    for (size_t i = 0; i < inputsAndBufs.inputs.size(); ++i) {
+        copied.emplace_back(InputCopy(inputsAndBufs.inputs[i].get()));
     }
     return copied;
 };
 
 std::string ProtoSerializer::serialize(const Message& message)
 {
-    auto [inputs, bufs] = getInputs(message);
+    auto inputsAndBufs = getInputs(message);
     // Multi-input compression may exceed ZL_compressBound()'s single-input
     // contract due to per-stream overhead in chunk headers.
     size_t inputSize = 0;
-    for (auto const& input : inputs) {
+    for (auto const& input : inputsAndBufs.inputs) {
         inputSize += input.contentSize();
         if (input.type() == openzl::Type::String) {
             inputSize += input.numElts() * sizeof(uint32_t);
@@ -195,7 +219,7 @@ std::string ProtoSerializer::serialize(const Message& message)
     }
     std::string output;
     output.resize(2 * ZL_compressBound(inputSize) + 1024, '\0');
-    output.resize(cctx_.compress(output, inputs));
+    output.resize(cctx_.compress(output, inputsAndBufs.inputs));
     return output;
 };
 } // namespace protobuf
