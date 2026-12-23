@@ -5,8 +5,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -15,7 +17,9 @@
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
 #include "contrib/gpu/src/device/cuda_capability_cache.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
+#include "contrib/gpu/src/device/cuda_gather_jump_tables.cuh"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
+#include "contrib/gpu/src/device/cuda_pinned_staging_cache.hpp"
 #include "openzl/common/errors_internal.h"
 
 static_assert(
@@ -409,6 +413,179 @@ ZL_Report joinOnCurrentDevice(
     return ZL_returnSuccess();
 }
 
+PinnedStagingCache& pinnedStagingCache()
+{
+    // Never destroyed: the CUDA runtime may be gone when static objects die.
+    static PinnedStagingCache* const cache =
+            new PinnedStagingCache{ size_t{ 4 } << 30 };
+    return *cache;
+}
+
+/// Destroys a CUDA event.
+struct EventDestroyer {
+    void operator()(CUevent_st* event) const noexcept
+    {
+        if (cudaEventDestroy(event) != cudaSuccess) {
+            clearLastError();
+        }
+    }
+};
+
+using EventPtr = std::unique_ptr<CUevent_st, EventDestroyer>;
+
+/**
+ * Whether the current device can gather: the gather writes to pinned host
+ * memory that the device maps.
+ *
+ * @returns 1 or 0, or @c GENERIC if CUDA cannot report the attributes.
+ */
+ZL_Report gatherSupportOfCurrentDevice()
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    int device         = 0;
+    int canMap         = 0;
+    int canRegister    = 0;
+    cudaError_t result = cudaGetDevice(&device);
+    if (result == cudaSuccess) {
+        result = cudaDeviceGetAttribute(
+                &canMap, cudaDevAttrCanMapHostMemory, device);
+    }
+    if (result == cudaSuccess) {
+        result = cudaDeviceGetAttribute(
+                &canRegister, cudaDevAttrHostRegisterSupported, device);
+    }
+    if (result != cudaSuccess) {
+        clearLastError();
+        ZL_ERR(GENERIC,
+               "CUDA reports no gather support of the device: %s",
+               cudaGetErrorString(result));
+    }
+    return ZL_returnValue(canMap != 0 && canRegister != 0 ? 1 : 0);
+}
+
+/**
+ * Gathers into one mapped buffer from the pinned cache, which holds the frame
+ * list, the slots, the range list, and the data. The kernel reads the lists
+ * and writes only the slots and the bytes that it gathers, so the gather takes
+ * no device memory and the host waits once.
+ *
+ * A stream that captures work would record the kernel instead of running it,
+ * so such a stream cannot gather. The buffer and the event that marks the end
+ * of the kernel exist before the launch. The wait can still fail while the
+ * kernel runs: while another thread captures work in global mode, also on a
+ * separate non-blocking stream, CUDA can reject the wait at once, and the
+ * rejected wait can invalidate that capture. The buffer then waits in the cache
+ * until the event completes (see @c PinnedStagingCache::holdUntil), and the
+ * kernel can still read the frames.
+ */
+ZL_Report gatherJumpTablesOnCurrentDevice(
+        jump_table::GatherMode mode,
+        poly::span<const jump_table::GatherFrame> frames,
+        poly::span<const jump_table::GatherRange> ranges,
+        uint64_t dataSize,
+        GatheredJumpTables& gathered,
+        cudaStream_t stream)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    namespace jt = jump_table;
+    static_assert(sizeof(jt::GatherFrame) % alignof(jt::GatherSlot) == 0);
+    static_assert(sizeof(jt::GatherSlot) % alignof(jt::GatherRange) == 0);
+    ZL_ERR_IF_GT(frames.size(), UINT32_MAX, parameter_invalid);
+    ZL_TRY_LET_CONST(size_t, supported, gatherSupportOfCurrentDevice());
+    ZL_ERR_IF_EQ(
+            supported,
+            0,
+            temporaryLibraryLimitation,
+            "The device cannot map pinned host memory");
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const cudaError_t queried       = cudaStreamIsCapturing(stream, &capture);
+    if (queried != cudaSuccess) {
+        clearLastError();
+        ZL_ERR(GENERIC,
+               "CUDA reports no capture status of the stream: %s",
+               cudaGetErrorString(queried));
+    }
+    ZL_ERR_IF_NE(
+            capture,
+            cudaStreamCaptureStatusNone,
+            GENERIC,
+            "A stream that captures work cannot gather jump tables");
+    const size_t framesBytes = frames.size() * sizeof(jt::GatherFrame);
+    const size_t rangesOffset =
+            framesBytes + frames.size() * sizeof(jt::GatherSlot);
+    ZL_ERR_IF_GT(
+            ranges.size(),
+            (SIZE_MAX - rangesOffset) / sizeof(jt::GatherRange),
+            allocation);
+    const size_t rangesBytes = ranges.size() * sizeof(jt::GatherRange);
+    const size_t dataOffset  = rangesOffset + rangesBytes;
+    ZL_ERR_IF_GT(dataSize, SIZE_MAX - dataOffset, allocation);
+    std::shared_ptr<std::byte[]> buffer_h =
+            pinnedStagingCache().take(dataOffset + dataSize);
+    ZL_ERR_IF_NULL(
+            buffer_h.get(), allocation, "No mapped host memory for the gather");
+    void* buffer_d = nullptr;
+    if (cudaHostGetDevicePointer(&buffer_d, buffer_h.get(), 0) != cudaSuccess) {
+        clearLastError();
+        ZL_ERR(allocation, "No device address for the gather's host memory");
+    }
+    std::copy_n(
+            reinterpret_cast<const std::byte*>(frames.data()),
+            framesBytes,
+            buffer_h.get());
+    std::copy_n(
+            reinterpret_cast<const std::byte*>(ranges.data()),
+            rangesBytes,
+            buffer_h.get() + rangesOffset);
+    if (!frames.empty()) {
+        cudaEvent_t event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming)
+            != cudaSuccess) {
+            clearLastError();
+            ZL_ERR(allocation, "No event for the gather");
+        }
+        EventPtr done{ event };
+        auto* const base_d     = static_cast<std::byte*>(buffer_d);
+        const cudaError_t sent = launchGatherJumpTables(
+                mode,
+                reinterpret_cast<const jt::GatherFrame*>(base_d),
+                static_cast<uint32_t>(frames.size()),
+                reinterpret_cast<const jt::GatherRange*>(base_d + rangesOffset),
+                ranges.size(),
+                reinterpret_cast<jt::GatherSlot*>(base_d + framesBytes),
+                base_d + dataOffset,
+                stream);
+        if (sent != cudaSuccess) {
+            clearLastError();
+            ZL_ERR(GENERIC,
+                   "Gathering jump tables failed: %s",
+                   cudaGetErrorString(sent));
+        }
+        const bool recorded = cudaEventRecord(event, stream) == cudaSuccess;
+        if (!recorded) {
+            clearLastError();
+        }
+        const cudaError_t synced = cudaStreamSynchronize(stream);
+        if (synced != cudaSuccess) {
+            clearLastError();
+            // Without a recorded event, nothing marks the end of the kernel,
+            // so the cache keeps the buffer.
+            pinnedStagingCache().holdUntil(
+                    std::move(buffer_h), recorded ? done.release() : nullptr);
+            ZL_ERR(GENERIC,
+                   "Waiting for the gather of jump tables failed: %s",
+                   cudaGetErrorString(synced));
+        }
+    }
+    gathered.slots_h = {
+        reinterpret_cast<const jt::GatherSlot*>(buffer_h.get() + framesBytes),
+        frames.size(),
+    };
+    gathered.data_h    = { buffer_h.get() + dataOffset, dataSize };
+    gathered.storage_h = std::move(buffer_h);
+    return ZL_returnSuccess();
+}
+
 class CudaDevice final : public Device {
    public:
     explicit CudaDevice(const CudaDeviceOptions& options)
@@ -568,6 +745,28 @@ class CudaDevice final : public Device {
     {
         return copyHostToDeviceOnCurrentDevice(
                 copies, static_cast<cudaStream_t>(native));
+    }
+
+    ZL_Report doCanGatherJumpTables() const override
+    {
+        return gatherSupportOfCurrentDevice();
+    }
+
+    ZL_Report doGatherJumpTables(
+            jump_table::GatherMode mode,
+            poly::span<const jump_table::GatherFrame> frames,
+            poly::span<const jump_table::GatherRange> ranges,
+            uint64_t dataSize,
+            GatheredJumpTables& gathered,
+            void* native) override
+    {
+        return gatherJumpTablesOnCurrentDevice(
+                mode,
+                frames,
+                ranges,
+                dataSize,
+                gathered,
+                static_cast<cudaStream_t>(native));
     }
 
     ZL_Report doInitializeDecodeStatuses(

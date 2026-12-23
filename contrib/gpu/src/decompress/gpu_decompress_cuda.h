@@ -32,6 +32,20 @@ extern "C" {
  * enqueued. That work can still use memory from the pools. The devices do not
  * use or change the default memory pool of the process.
  *
+ * A frame with only a device copy stages the gather of its jump table in
+ * pinned host memory that all devices of the process keep for each CUDA
+ * context. The memory is pinned in the context of the call, and a reset of
+ * the CUDA device or the destruction of that context unpins it. So while a
+ * decompression runs, the caller must not reset its CUDA device or destroy
+ * its CUDA context, and must not begin or end a capture of the call's stream.
+ *
+ * While another thread captures work in global mode
+ * (`cudaStreamCaptureModeGlobal`), also on a separate non-blocking stream,
+ * CUDA can reject the wait for the gather of a frame with only a device copy,
+ * and an allocation or a free of the built-in device memory provider. A
+ * rejected wait or allocation fails the call. A rejected free leaves its block
+ * allocated in the pool. Each rejected CUDA call can invalidate that capture.
+ *
  * @return Pointer to new device, or NULL on error
  */
 ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
