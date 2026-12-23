@@ -3,8 +3,13 @@
 #ifndef ZSTRONG_COMMON_PDQSORT_H
 #define ZSTRONG_COMMON_PDQSORT_H
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 
