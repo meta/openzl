@@ -157,6 +157,43 @@ TEST(RoundTripTest, TestTulipV2)
     }
 }
 
+TEST(RoundTripTest, TulipV2TrailingSeparator)
+{
+    std::string const config = EncoderConfig(
+                                       {},
+                                       {},
+                                       TType::T_STRUCT,
+                                       true,
+                                       {},
+                                       kMinFormatVersionEncodeTulipV2)
+                                       .serialize();
+
+    std::mt19937 gen(0xdeadbeef);
+    for (size_t n = 1; n < 10; ++n) {
+        auto const data = openzl::tulip_v2::tests::generateTulipV2(n, gen);
+        for (char const separator : { '\n', '\0' }) {
+            // Older format versions cannot encode a trailing separator
+            EXPECT_ANY_THROW(runThriftSplitterRoundTrip(
+                    thriftCompactConfigurableSplitter,
+                    data + separator,
+                    config,
+                    kMinFormatVersionTulipV2TrailingSeparator - 1,
+                    kMinFormatVersionTulipV2TrailingSeparator - 1));
+            EXPECT_NO_THROW(runThriftSplitterRoundTrip(
+                    thriftCompactConfigurableSplitter,
+                    data + separator,
+                    config,
+                    kMinFormatVersionTulipV2TrailingSeparator));
+        }
+        // Only a single trailing separator is allowed
+        EXPECT_ANY_THROW(runThriftSplitterRoundTrip(
+                thriftCompactConfigurableSplitter,
+                data + "\n\n",
+                config,
+                kMinFormatVersionTulipV2TrailingSeparator));
+    }
+}
+
 TEST(RoundTripTest, ClusterFieldsAreMissing)
 {
     // Field values don't matter, we only care about the field ids
