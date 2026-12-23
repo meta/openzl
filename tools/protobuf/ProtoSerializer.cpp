@@ -109,7 +109,6 @@ size_t writeMessage(
     size_t total = 0;
     for (auto& field : fields) {
         total += write<InputType::FIELD_ID>(field->number(), writers);
-        total += write<InputType::FIELD_TYPE>(field->cpp_type(), writers);
 
         // Handle primitive types
         if (field->cpp_type() != FieldDescriptor::CPPTYPE_MESSAGE) {
@@ -134,7 +133,7 @@ size_t writeMessage(
             }
         }
     }
-    total += write<InputType::FIELD_TYPE>(kStop, writers);
+    total += write<InputType::FIELD_ID>(kStop, writers);
     return total;
 }
 
