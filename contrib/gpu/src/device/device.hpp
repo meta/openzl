@@ -199,7 +199,8 @@ class Stream {
      * fit in its capacity,
      * @c temporaryLibraryLimitation if the runtime cannot gather,
      * @c allocation if the runtime cannot get host memory for the result, or
-     * an error if the runtime fails. On success no work that it enqueued is
+     * an error if the runtime fails, also on a stream that captures work,
+     * because the gather must wait. On success no work that it enqueued is
      * still running. On an error after the launch, the runtime may not be
      * able to wait (for example, while another thread captures CUDA work in
      * global mode), so the frames must stay valid until the work on this

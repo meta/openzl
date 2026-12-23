@@ -80,12 +80,62 @@ cpp_library(
         "../codecs/zstd:decode_zstd_cuda",
         "../common:cuda_launch",
         "../common:failure_report",
+        ":cuda_gather_jump_tables",
+        ":cuda_pinned_staging_cache",
     ],
     exported_deps = [
         "../codecs/zstd:zstd_frame",
         ":device",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# The kernel that gathers jump tables into host memory in one round trip.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_gather_jump_tables",
+    srcs = ["cuda_gather_jump_tables.cu"],
+    headers = relative_headers(["cuda_gather_jump_tables.cuh"]),
+    header_namespace = "",
+    nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
+    deps = ["../common:cuda_launch"],
+    exported_deps = ["../common:jump_table_format"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Pinned and mapped host buffers that CUDA decodes reuse.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_pinned_staging_cache",
+    srcs = ["cuda_pinned_staging_cache.cpp"],
+    headers = relative_headers(["cuda_pinned_staging_cache.hpp"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "cuda_pinned_staging_cache_test",
+    srcs = ["tests/CudaPinnedStagingCacheTest.cpp"],
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "fbsource//third-party/googletest:gtest",
+        ":cuda_pinned_staging_cache",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_unittest(
