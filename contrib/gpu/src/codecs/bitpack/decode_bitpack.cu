@@ -305,16 +305,6 @@ __global__ void decodePackedBitpackRuns(
 constexpr unsigned kInterleavedWarps   = 2;
 constexpr unsigned kInterleavedThreads = kInterleavedWarps * kWarpThreads;
 
-bool canUseInterleavedBitpack(const BitpackRange& run)
-{
-    if (run.nbElts == 0) {
-        return true;
-    }
-    const uint32_t width = run.eltWidth;
-    return (width == 1 || width == 2 || width == 4 || width == 8)
-            && run.nbBits >= 1 && run.nbBits <= 31 && run.nbBits < width * 8;
-}
-
 // Read only the bytes intersecting a 1..31-bit field. A fifth byte is
 // needed only when shift >= 2, so even its left shift is less than 32.
 __device__ __forceinline__ uint32_t
@@ -916,8 +906,9 @@ void launchDenseU64BitpackWithEdges(
 
 void BitpackLaunch::addRun(const BitpackRange& run)
 {
-    if (route_ == BitpackRoute::Warp) {
-        interleaved_ = interleaved_ && canUseInterleavedBitpack(run);
+    if (route_ == BitpackRoute::Warp && run.nbElts != 0) {
+        interleaved_ = interleaved_
+                && canUseInterleavedBitpack(run.eltWidth, run.nbBits);
     }
     if (route_ != BitpackRoute::StagedU32Warp) {
         return;
@@ -956,14 +947,6 @@ void BitpackLaunch::launch(
                 route_ == BitpackRoute::StagedU32Block);
     }
     if (route_ == BitpackRoute::Block) {
-        if (stagedFormat_ != 0) {
-            return launchStagedBitpackPackets(
-                    runs_d,
-                    count,
-                    stagedPacketWidth(stagedFormat_),
-                    stagedPacketBits(stagedFormat_),
-                    stream);
-        }
         ZL_CUDA_CHECK(launchKernel(
                 decodeBlockBitpackChunks,
                 std::min(count, kMaxBlocks),

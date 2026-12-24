@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -225,25 +226,55 @@ decodeBytePackets(const BitpackRange& run, unsigned lane, uint4* stage)
 }
 
 template <unsigned Bits, unsigned Bytes, unsigned Lanes, bool Staged>
-__global__ __launch_bounds__(kThreads) void decodeBitpackU8Packets(
-        const BitpackRange* runs,
-        uint32_t count)
+__device__ __forceinline__ void decodeByteRuns(
+        const std::conditional_t<Staged, BitpackPacketTile, BitpackRange>* runs,
+        uint32_t count,
+        uint4* stage)
 {
-    __shared__ uint4
-            stage[Staged ? kBitpackDefaultChunkBytes / kVector + 2 : 1];
     constexpr unsigned kRanges = kThreads / Lanes;
     const unsigned localRange  = Staged ? 0 : threadIdx.x / Lanes;
     const unsigned lane        = Staged ? threadIdx.x : threadIdx.x % Lanes;
     for (size_t i = size_t{ blockIdx.x } * kRanges + localRange; i < count;
          i += size_t{ gridDim.x } * kRanges) {
-        const BitpackRange run = runs[i];
-        if constexpr (!Staged) {
+        if constexpr (Staged) {
+            decodeBytePackets<Bits, Bytes, Lanes, true>(
+                    runs[i].range(1, Bits), lane, stage);
+        } else {
+            const BitpackRange run = runs[i];
             if (run.nbElts == 0) {
                 continue;
             }
+            decodeBytePackets<Bits, Bytes, Lanes, false>(run, lane, stage);
         }
-        decodeBytePackets<Bits, Bytes, Lanes, Staged>(run, lane, stage);
     }
+}
+
+constexpr unsigned kByteStageVectors = kBitpackDefaultChunkBytes / kVector + 2;
+
+template <unsigned Bits, unsigned Bytes, unsigned Lanes, bool Staged>
+__global__ __launch_bounds__(kThreads) void decodeBitpackU8Packets(
+        const std::conditional_t<Staged, BitpackPacketTile, BitpackRange>* runs,
+        uint32_t count)
+{
+    __shared__ uint4 stage[Staged ? kByteStageVectors : 1];
+    decodeByteRuns<Bits, Bytes, Lanes, Staged>(runs, count, stage);
+}
+
+constexpr uint32_t kInlinePacketTiles = 128;
+
+struct InlinePacketTiles {
+    BitpackPacketTile tiles[kInlinePacketTiles];
+};
+
+static_assert(sizeof(InlinePacketTiles) + sizeof(uint32_t) <= 4096);
+
+template <unsigned Bits>
+__global__ __launch_bounds__(kThreads) void decodeInlineStagedBitpackBytes(
+        __grid_constant__ const InlinePacketTiles chunks,
+        uint32_t count)
+{
+    __shared__ uint4 stage[kByteStageVectors];
+    decodeByteRuns<Bits, 16, kThreads, true>(chunks.tiles, count, stage);
 }
 
 // Numeric output: each thread writes one 16-byte packet from staged input.
@@ -419,7 +450,7 @@ __device__ __forceinline__ void decodeChunk(
 
 template <typename Value, unsigned Bits>
 __device__ __forceinline__ void decodeNumericChunks(
-        const BitpackRange* chunks_d,
+        const BitpackPacketTile* chunks_d,
         uint32_t count)
 {
     static_assert(Bits < sizeof(Value) * 8);
@@ -428,7 +459,7 @@ __device__ __forceinline__ void decodeNumericChunks(
     constexpr unsigned kCapacity = kDecodedCapacity / sizeof(Value) * Bits / 8;
     __shared__ uint4 stage[(kCapacity + kVector - 1) / kVector + 2];
     for (size_t i = blockIdx.x; i < count; i += gridDim.x) {
-        const auto range = chunks_d[i];
+        const auto range = chunks_d[i].range(sizeof(Value), Bits);
         assert(range.srcBytes <= kCapacity);
         decodeChunk<Value, Bits, kVector>(range, stage);
     }
@@ -436,7 +467,7 @@ __device__ __forceinline__ void decodeNumericChunks(
 
 template <unsigned Bits>
 __global__ __launch_bounds__(kThreads) void decodeBitpackStagedU32Packets(
-        const BitpackRange* chunks_d,
+        const BitpackPacketTile* chunks_d,
         uint32_t count)
 {
     decodeNumericChunks<uint32_t, Bits>(chunks_d, count);
@@ -444,13 +475,39 @@ __global__ __launch_bounds__(kThreads) void decodeBitpackStagedU32Packets(
 
 template <unsigned Bits>
 __global__ __launch_bounds__(kThreads) void decodeBitpackStagedU64Packets(
-        const BitpackRange* chunks_d,
+        const BitpackPacketTile* chunks_d,
         uint32_t count)
 {
     decodeNumericChunks<uint64_t, Bits>(chunks_d, count);
 }
 
-using PacketKernel = void (*)(const BitpackRange*, uint32_t);
+using PacketKernel = void (*)(const BitpackPacketTile*, uint32_t);
+
+struct BytePacketKernels {
+    PacketKernel device;
+    void (*byValue)(InlinePacketTiles, uint32_t);
+};
+
+template <unsigned Bits>
+constexpr BytePacketKernels bytePacketKernels()
+{
+    return { decodeBitpackU8Packets<Bits, 16, kThreads, true>,
+             decodeInlineStagedBitpackBytes<Bits> };
+}
+
+BytePacketKernels stagedByteKernels(unsigned bits)
+{
+    switch (bits) {
+        case 2:
+            return bytePacketKernels<2>();
+        case 5:
+            return bytePacketKernels<5>();
+        case 7:
+            return bytePacketKernels<7>();
+        default:
+            return {};
+    }
+}
 
 template <unsigned Width, size_t... Fields>
 constexpr auto numericKernels(std::index_sequence<Fields...>)
@@ -470,16 +527,7 @@ constexpr auto numericKernels(std::index_sequence<Fields...>)
 PacketKernel stagedPacketKernel(unsigned width, unsigned bits)
 {
     if (width == 1) {
-        switch (bits) {
-            case 2:
-                return decodeBitpackU8Packets<2, 16, kThreads, true>;
-            case 5:
-                return decodeBitpackU8Packets<5, 16, kThreads, true>;
-            case 7:
-                return decodeBitpackU8Packets<7, 16, kThreads, true>;
-            default:
-                return nullptr;
-        }
+        return stagedByteKernels(bits).device;
     }
     if ((width != 4 && width != 8) || bits == 0 || bits >= width * 8) {
         return nullptr;
@@ -492,6 +540,26 @@ PacketKernel stagedPacketKernel(unsigned width, unsigned bits)
 }
 
 } // namespace
+
+bool tryLaunchInlineStagedBitpackBytes(
+        const std::byte* chunks_h,
+        uint32_t count,
+        unsigned bits,
+        cudaStream_t stream)
+{
+    if (count == 0 || count > kInlinePacketTiles) {
+        return false;
+    }
+    const auto kernel = stagedByteKernels(bits).byValue;
+    if (kernel == nullptr) {
+        return false;
+    }
+    InlinePacketTiles args{};
+    std::memcpy(args.tiles, chunks_h, count * sizeof(BitpackPacketTile));
+    ZL_CUDA_CHECK(
+            launchKernel(kernel, count, kThreads, 0, stream, args, count));
+    return true;
+}
 
 void launchDirectBytePackets(
         const BitpackRange* runs_d,
@@ -517,7 +585,7 @@ void launchDirectBytePackets(
 }
 
 void launchStagedBitpackPackets(
-        const BitpackRange* chunks_d,
+        const BitpackPacketTile* chunks_d,
         uint32_t count,
         unsigned width,
         unsigned bits,

@@ -33,6 +33,12 @@ constexpr bool isBitpackWarp(BitpackRoute route)
 constexpr size_t kBitpackDefaultChunkBytes = 4 * 1024;
 constexpr size_t kBitpackPacketChunkBytes  = 16 * 1024;
 
+constexpr bool canUseInterleavedBitpack(unsigned width, unsigned bits)
+{
+    return (width == 1 || width == 2 || width == 4 || width == 8) && bits >= 1
+            && bits <= 31 && bits < width * 8;
+}
+
 constexpr bool usesStagedBytePackets(unsigned width, unsigned bits)
 {
     return width == 1 && (bits == 2 || bits == 5 || bits == 7);
@@ -86,6 +92,28 @@ struct alignas(16) BitpackPlanes {
     const uint8_t* src_d;
     uint8_t* dst_d;
 };
+
+// A staged packet launch shares its format across all bounded CTA tiles.
+struct BitpackPacketTile {
+    const uint8_t* src_d;
+    uint8_t* dst_d;
+    uint32_t srcBytes;
+    uint32_t elts;
+
+    __host__ __device__ BitpackRange range(unsigned width, unsigned bits) const
+    {
+        return { src_d, dst_d, srcBytes, elts, width, bits };
+    }
+};
+
+inline BitpackPacketTile bitpackPacketTile(const BitpackRange& range)
+{
+    // The staged CTA route tiles both extents well below the count limits.
+    return { range.src_d,
+             range.dst_d,
+             static_cast<uint32_t>(range.srcBytes),
+             static_cast<uint32_t>(range.nbElts) };
+}
 
 // A dense Int33 tile in a wave that contains partial groups. The group
 // flag is set only when all following tiles fit in the same original run.
@@ -225,10 +253,8 @@ class BitpackTiles {
 /// the standalone benchmark use the same selector. Empty runs are ignored.
 class BitpackLaunch {
    public:
-    // stagedFormat is nonzero only when the whole ordinary CTA batch
-    // uses the same eligible element and packed field widths.
-    explicit BitpackLaunch(BitpackRoute route, unsigned stagedFormat = 0)
-            : route_(route), stagedFormat_(stagedFormat)
+    explicit BitpackLaunch(BitpackRoute route, bool interleaved = true)
+            : route_(route), interleaved_(interleaved)
     {
     }
 
@@ -242,7 +268,6 @@ class BitpackLaunch {
 
    private:
     BitpackRoute route_;
-    unsigned stagedFormat_;
     bool alignedInput_  = true;
     bool alignedOutput_ = true;
     bool shiftedOutput_ = false;

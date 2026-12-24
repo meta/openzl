@@ -19,6 +19,7 @@
 
 #include "contrib/gpu/src/bench/gpu_bench.cuh"
 #include "contrib/gpu/src/codecs/bitpack/decode_bitpack.cuh"
+#include "contrib/gpu/src/codecs/bitpack/decode_bitpack_optimized.cuh"
 #include "contrib/gpu/src/codecs/bitpack/tests/bitpack_test_frames.hpp"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 
@@ -208,15 +209,18 @@ std::vector<test::BitpackBenchChunk> chunkShapes(
 }
 
 struct RouteBatch {
-    RouteBatch(BitpackRoute kind, unsigned stagedFormat)
-            : route(kind), launch(kind, stagedFormat)
+    RouteBatch(BitpackRoute kind, unsigned format)
+            : route(kind), launch(kind), stagedFormat(format)
     {
     }
 
     BitpackRoute route;
     BitpackLaunch launch;
+    unsigned stagedFormat;
     std::vector<BitpackRange> descriptors;
     DevicePtr<BitpackRange> descriptors_d;
+    std::vector<BitpackPacketTile> packets;
+    DevicePtr<BitpackPacketTile> packets_d;
     size_t runs = 0;
 };
 
@@ -305,19 +309,29 @@ void run(const Options& options)
         }
         ++batch->runs;
         for (size_t i = 0; i < tiles.size(); ++i) {
-            batch->descriptors.push_back(tiles.at(range, i));
-            batch->launch.addRun(batch->descriptors.back());
+            const auto tile = tiles.at(range, i);
+            if (batch->stagedFormat != 0) {
+                batch->packets.push_back(bitpackPacketTile(tile));
+            } else {
+                batch->descriptors.push_back(tile);
+                batch->launch.addRun(tile);
+            }
         }
     }
     size_t warpRuns    = 0;
     size_t blockRuns   = 0;
     size_t descriptors = 0;
     for (auto& batch : batches) {
-        if (batch.descriptors.size() > UINT32_MAX) {
+        const size_t count = batch.descriptors.size() + batch.packets.size();
+        if (count > UINT32_MAX) {
             throw std::invalid_argument("too many bitpack descriptors");
         }
-        batch.descriptors_d = upload(batch.descriptors);
-        descriptors += batch.descriptors.size();
+        if (batch.stagedFormat != 0) {
+            batch.packets_d = upload(batch.packets);
+        } else {
+            batch.descriptors_d = upload(batch.descriptors);
+        }
+        descriptors += count;
         if (isBitpackWarp(batch.route)) {
             warpRuns += batch.runs;
         } else {
@@ -327,10 +341,19 @@ void run(const Options& options)
     const CudaStream stream;
     const auto launch = [&] {
         for (const auto& batch : batches) {
-            batch.launch.launch(
-                    batch.descriptors_d.get(),
-                    static_cast<uint32_t>(batch.descriptors.size()),
-                    stream.get());
+            if (batch.stagedFormat != 0) {
+                launchStagedBitpackPackets(
+                        batch.packets_d.get(),
+                        static_cast<uint32_t>(batch.packets.size()),
+                        stagedPacketWidth(batch.stagedFormat),
+                        stagedPacketBits(batch.stagedFormat),
+                        stream.get());
+            } else {
+                batch.launch.launch(
+                        batch.descriptors_d.get(),
+                        static_cast<uint32_t>(batch.descriptors.size()),
+                        stream.get());
+            }
         }
     };
     ZL_CUDA_CHECK(cudaMemsetAsync(

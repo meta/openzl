@@ -19,9 +19,16 @@ void launchDirectBytePackets(
 
 // Every tile uses the same eligible compressed U8, U32, or U64 format.
 void launchStagedBitpackPackets(
-        const BitpackRange* chunks_d,
+        const BitpackPacketTile* chunks_d,
         uint32_t count,
         unsigned width,
+        unsigned bits,
+        cudaStream_t stream);
+
+// Small byte-output waves can pass host descriptors as launch parameters.
+bool tryLaunchInlineStagedBitpackBytes(
+        const std::byte* chunks_h,
+        uint32_t count,
         unsigned bits,
         cudaStream_t stream);
 

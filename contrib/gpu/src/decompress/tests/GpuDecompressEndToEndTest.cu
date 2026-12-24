@@ -10,6 +10,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -396,15 +397,69 @@ TEST(GpuDecompressEndToEndTest, DecodesTransposeSplitInTwoChunks)
     }
 }
 
+struct BitpackFrameOffsets {
+    size_t stored;
+    size_t header;
+};
+
+std::optional<BitpackFrameOffsets> bitpackFrameOffsets(
+        const std::string& frame,
+        uint32_t transform)
+{
+    const FrameInfo info{ std::string_view(frame) };
+    openzl::DCtx parser;
+    const auto offset = ZL_getHeaderSize(frame.data(), frame.size());
+    if (ZL_isError(offset)
+        || ZL_isError(DCTX_initFromFrameInfo(parser.get(), info.get()))) {
+        return std::nullopt;
+    }
+    const size_t chunkStart = ZL_validResult(offset);
+    const auto prepared     = DCTX_prepareFrameChunk(
+            parser.get(), frame.data(), frame.size(), chunkStart);
+    if (ZL_RES_isError(prepared)) {
+        return std::nullopt;
+    }
+    const auto* layout = DCtx_getFrameHeader(parser.get());
+    if (layout == nullptr || layout->nbStoredStreams != 1) {
+        return std::nullopt;
+    }
+    const auto* stored = ZL_DCtx_getConstStream(parser.get(), 0);
+    if (stored == nullptr) {
+        return std::nullopt;
+    }
+    const auto begin  = reinterpret_cast<uintptr_t>(frame.data());
+    const auto packed = reinterpret_cast<uintptr_t>(ZL_Data_rPtr(stored));
+    if (packed < begin || packed - begin >= frame.size()) {
+        return std::nullopt;
+    }
+    const size_t headerStart =
+            chunkStart + ZL_RES_value(prepared).chunkHeaderSize;
+    for (size_t i = 0; i < VECTOR_SIZE(layout->nodes); ++i) {
+        const auto& node = VECTOR_AT(layout->nodes, i);
+        if (node.trpid.trt == trt_standard && node.trpid.trid == transform
+            && node.trhSize != 0
+            && headerStart + node.trhStart < frame.size()) {
+            return BitpackFrameOffsets{ packed - begin,
+                                        headerStart + node.trhStart };
+        }
+    }
+    return std::nullopt;
+}
+
 void expectBitpackFrame(bool serial)
 {
     constexpr size_t kFirstElts  = 32773;
     constexpr size_t kSecondElts = 40001;
     const size_t width           = serial ? 1 : 4;
     std::vector<uint8_t> original((kFirstElts + kSecondElts) * width);
-    const uint32_t mask = serial ? 7 : 0x1ffff;
+    const uint32_t firstMask  = serial ? 7 : 0x1ffff;
+    const uint32_t secondMask = serial ? 0x7f : 0x1fffffff;
     for (size_t i = 0; i < kFirstElts + kSecondElts; ++i) {
-        const auto value = static_cast<uint32_t>(i * 31337 + i / 17) & mask;
+        const uint32_t mask = i < kFirstElts ? firstMask : secondMask;
+        // The chunks must use different packed widths, not merely sizes.
+        const auto value = i == 0 || i == kFirstElts
+                ? mask
+                : static_cast<uint32_t>(i * 31337 + i / 17) & mask;
         for (size_t b = 0; b < width; ++b) {
             original[i * width + b] = static_cast<uint8_t>(value >> (8 * b));
         }
@@ -439,9 +494,24 @@ void expectBitpackFrame(bool serial)
     constexpr uint8_t kCanary = 0xda;
     std::vector<uint8_t> actual(original.size() + 2 * kGuard);
     const auto dst_d   = deviceAlloc<uint8_t>(actual.size());
-    const auto frame_d = deviceAlloc<char>(frame.size());
+    const auto offsets = bitpackFrameOffsets(
+            frame,
+            serial ? ZL_StandardTransformID_bitpack_serial
+                   : ZL_StandardTransformID_bitpack_int);
+    ASSERT_TRUE(offsets);
+    // Exercise an odd stored-stream address even if the encoder's header
+    // happens to leave the packed bytes naturally aligned.
+    const size_t frameSkew    = (offsets->stored & 1) == 0 ? 1 : 0;
+    const auto frame_d        = deviceAlloc<char>(frame.size() + frameSkew);
+    const auto* actualFrame_d = frame_d.get() + frameSkew;
+    EXPECT_EQ(
+            reinterpret_cast<uintptr_t>(actualFrame_d + offsets->stored) & 1,
+            1u);
     ZL_CUDA_CHECK(cudaMemcpy(
-            frame_d.get(), frame.data(), frame.size(), cudaMemcpyHostToDevice));
+            frame_d.get() + frameSkew,
+            frame.data(),
+            frame.size(),
+            cudaMemcpyHostToDevice));
     const CudaStream stream;
     // Keep the device and its stream-ordered pool alive through completion.
     const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
@@ -460,7 +530,7 @@ void expectBitpackFrame(bool serial)
         ZL_CUDA_CHECK(cudaMemsetAsync(
                 dst_d.get(), kCanary, actual.size(), stream.get()));
         const ZL_GPU_Frame source{
-            .src_d   = host ? nullptr : frame_d.get(),
+            .src_d   = host ? nullptr : actualFrame_d,
             .src_h   = host ? frame.data() : nullptr,
             .srcSize = frame.size(),
         };
@@ -517,6 +587,129 @@ TEST(GpuDecompressEndToEndTest, DecodesBitpackSerialInTwoChunks)
 TEST(GpuDecompressEndToEndTest, DecodesBitpackIntInTwoChunks)
 {
     expectBitpackFrame(false);
+}
+
+TEST(GpuDecompressEndToEndTest, ReportsMixedBitpackFrameStatuses)
+{
+    struct Case {
+        std::string frame;
+        std::string expected;
+        ZL_ErrorCode status   = ZL_ErrorCode_no_error;
+        ZL_ErrorCode fallback = ZL_ErrorCode_no_error;
+    };
+    const auto makeBitpack =
+            [](bool serial, int width, unsigned bits, size_t n) {
+                std::string bytes(n * static_cast<size_t>(width), '\0');
+                const uint64_t mask =
+                        bits == 64 ? UINT64_MAX : (uint64_t{ 1 } << bits) - 1;
+                std::mt19937_64 rng(31415);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint64_t value = i == 0 ? mask : rng() & mask;
+                    for (int b = 0; b < width; ++b) {
+                        bytes[i * static_cast<size_t>(width) + b] =
+                                static_cast<char>(value >> (8 * b));
+                    }
+                }
+                Compressor compressor;
+                compressor.setParameter(
+                        CParam::StoreOnExpansion, ZL_TernaryParam_disable);
+                compressor.setParameter(CParam::MinStreamSize, -1);
+                compressor.setParameter(
+                        CParam::CompressedChecksum, ZL_TernaryParam_disable);
+                compressor.setParameter(
+                        CParam::ContentChecksum, ZL_TernaryParam_disable);
+                const GraphID graph = serial
+                        ? ZL_GRAPH_BITPACK_SERIAL
+                        : nodes::ConvertSerialToNumLE{ width }(
+                                  compressor, ZL_GRAPH_BITPACK_INT);
+                auto frame          = testkit::makeFrameWithGraph(
+                        compressor, graph, Input::refSerial(bytes));
+                return Case{ std::move(frame), std::move(bytes) };
+            };
+
+    std::vector<Case> cases;
+    for (unsigned bits = 1; bits <= 8; ++bits) {
+        cases.push_back(makeBitpack(true, 1, bits, 4099));
+    }
+    for (int width : { 1, 2, 4, 8 }) {
+        for (unsigned bits : { 8u * width - 1, 8u * width }) {
+            cases.push_back(makeBitpack(false, width, bits, 4099));
+        }
+    }
+    cases.push_back(makeBitpack(true, 1, 1, 0));
+
+    // Include a frame that needs the CPU and then two rejected Bitpack
+    // frames. A rejection must not change the output of its neighbors.
+    const std::string raw(8192, 'x');
+    Compressor unsupportedCompressor;
+    const GraphID lz = unsupportedCompressor.buildStaticGraph(
+            nodes::Lz::node,
+            { graphs::Store{}(),
+              graphs::Store{}(),
+              graphs::Store{}(),
+              graphs::Store{}() });
+    cases.push_back(
+            { testkit::makeFrameWithGraph(
+                      unsupportedCompressor, lz, Input::refSerial(raw)),
+              std::string(raw.size(), '\0'),
+              ZL_ErrorCode_temporaryLibraryLimitation,
+              ZL_ErrorCode_temporaryLibraryLimitation });
+
+    const auto addBadHeader =
+            [&](bool serial, char header, ZL_ErrorCode expected) {
+                auto c             = makeBitpack(serial, 1, 8, 257);
+                const auto offsets = bitpackFrameOffsets(
+                        c.frame,
+                        serial ? ZL_StandardTransformID_bitpack_serial
+                               : ZL_StandardTransformID_bitpack_int);
+                ASSERT_TRUE(offsets);
+                c.frame[offsets->header] = header;
+                std::string cpu(c.expected.size(), '\0');
+                ASSERT_EQ(
+                        ZL_errorCode(ZL_decompress(
+                                cpu.data(),
+                                cpu.size(),
+                                c.frame.data(),
+                                c.frame.size())),
+                        expected);
+                c.expected.assign(c.expected.size(), '\0');
+                c.status = expected;
+                cases.push_back(std::move(c));
+            };
+    const size_t firstBroken = cases.size();
+    ASSERT_NO_FATAL_FAILURE(
+            addBadHeader(true, 0x47, ZL_ErrorCode_header_unknown));
+    ASSERT_NO_FATAL_FAILURE(addBadHeader(false, 0x3f, ZL_ErrorCode_corruption));
+    auto shortDestination = makeBitpack(false, 4, 19, 129);
+    shortDestination.expected.assign(
+            shortDestination.expected.size() - 1, '\0');
+    shortDestination.status = ZL_ErrorCode_dstCapacity_tooSmall;
+    cases.push_back(std::move(shortDestination));
+    cases.push_back(makeBitpack(false, 8, 57, 2049));
+
+    std::vector<std::string> frames;
+    std::vector<size_t> capacities;
+    size_t expectedDecoded = 0;
+    for (const auto& c : cases) {
+        frames.push_back(c.frame);
+        capacities.push_back(c.expected.size());
+        expectedDecoded += c.status == ZL_ErrorCode_no_error;
+    }
+    const auto report = testkit::decompressHostFrames(frames, capacities);
+    ASSERT_FALSE(ZL_isError(report.result))
+            << ZL_ErrorCode_toString(ZL_errorCode(report.result));
+    EXPECT_EQ(ZL_validResult(report.result), expectedDecoded);
+    EXPECT_EQ(ZL_GPU_failureFrameIndex(report.failure), firstBroken);
+    EXPECT_EQ(ZL_GPU_failureCode(report.failure), ZL_ErrorCode_header_unknown);
+    ASSERT_EQ(report.frameStatuses.size(), cases.size());
+    ASSERT_EQ(report.cpuFallback.size(), cases.size());
+    ASSERT_EQ(report.buffers.size(), cases.size());
+    for (size_t i = 0; i < cases.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(report.frameStatuses[i], cases[i].status);
+        EXPECT_EQ(report.cpuFallback[i], cases[i].fallback);
+        EXPECT_EQ(report.buffers[i], cases[i].expected);
+    }
 }
 
 TEST(GpuDecompressEndToEndTest, RejectsANumericOutput)

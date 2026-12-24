@@ -19,6 +19,7 @@
 
 #include "contrib/gpu/src/codecs/bitpack/decode_bitpack.cuh"
 #include "contrib/gpu/src/codecs/bitpack/decode_bitpack_binding.hpp"
+#include "contrib/gpu/src/codecs/bitpack/decode_bitpack_optimized.cuh"
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "openzl/common/errors_internal.h"
 
@@ -32,6 +33,7 @@ constexpr size_t kMaxRuns   = std::min<size_t>(
 static_assert(std::is_trivially_copyable_v<BitpackRange>);
 static_assert(std::is_trivially_copyable_v<BitpackPlanes>);
 static_assert(std::is_trivially_copyable_v<BitpackInt33Tile>);
+static_assert(std::is_trivially_copyable_v<BitpackPacketTile>);
 
 using UniformShape = BitpackUniform::Shape;
 
@@ -85,16 +87,32 @@ BitpackUniform uniformLayout(size_t elts, unsigned width, unsigned bits)
     return {};
 }
 
-constexpr size_t descriptorSize(BitpackUniform layout)
+template <BitpackRoute Route>
+constexpr unsigned chosenStagedFormat(const BatchChoices& choices)
 {
+    return Route == BitpackRoute::Block
+            ? static_cast<unsigned>(choices.values[3])
+            : 0;
+}
+
+constexpr size_t descriptorSize(BitpackUniform layout, unsigned stagedFormat)
+{
+    if (stagedFormat != 0) {
+        return sizeof(BitpackPacketTile);
+    }
     if (layout.hasEdges() && layout.bits == 33) {
         return sizeof(BitpackInt33Tile);
     }
     return layout.compact() ? sizeof(BitpackPlanes) : sizeof(BitpackRange);
 }
 
-constexpr size_t descriptorAlignment(BitpackUniform layout)
+constexpr size_t descriptorAlignment(
+        BitpackUniform layout,
+        unsigned stagedFormat)
 {
+    if (stagedFormat != 0) {
+        return alignof(BitpackPacketTile);
+    }
     if (layout.hasEdges() && layout.bits == 33) {
         return alignof(BitpackInt33Tile);
     }
@@ -134,7 +152,9 @@ ZL_Report measureRuns(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     size_t count = 0;
     BitpackUniform layout;
-    unsigned stagedFormat = 0;
+    // Warp waves summarize interleaved eligibility. CTA waves summarize
+    // whether their tiles all share one staged packet format.
+    unsigned launchFormat = Route == BitpackRoute::Warp;
     for (const auto& run : runs) {
         const auto plan = planOf(run);
         ZL_ERR_IF(!plan || plan->route() != Route, logicError);
@@ -144,7 +164,7 @@ ZL_Report measureRuns(
                 Route == BitpackRoute::Warp || Route == BitpackRoute::Block) {
             if (plan->size() != 0
                 && (count == 0 || layout.shape != UniformShape::None
-                    || stagedFormat != 0)) {
+                    || launchFormat != 0)) {
                 const auto& shape = run.outputs.front().shape;
                 const auto bits   = 1
                         + (std::to_integer<unsigned>(run.codecHeader_h[0])
@@ -156,8 +176,11 @@ ZL_Report measureRuns(
                 if constexpr (Route == BitpackRoute::Block) {
                     const unsigned format =
                             stagedPacketFormat(shape.eltWidth, bits);
-                    stagedFormat =
-                            count == 0 || stagedFormat == format ? format : 0;
+                    launchFormat =
+                            count == 0 || launchFormat == format ? format : 0;
+                } else {
+                    launchFormat = launchFormat
+                            && canUseInterleavedBitpack(shape.eltWidth, bits);
                 }
             }
         }
@@ -167,7 +190,7 @@ ZL_Report measureRuns(
     measure.scratch.numDescriptors = count;
     measure.values                 = { static_cast<uint64_t>(layout.shape),
                                        layout.bits,
-                                       stagedFormat };
+                                       launchFormat };
     return ZL_returnSuccess();
 }
 
@@ -179,7 +202,7 @@ ZL_Report chooseLaunch(
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     size_t total = 0;
     BitpackUniform layout;
-    uint64_t stagedFormat = 0;
+    uint64_t launchFormat = 0;
     for (const auto& shard : shards) {
         ZL_ERR_IF_GT(
                 shard.scratch.numDescriptors, kMaxRuns - total, allocation);
@@ -190,10 +213,11 @@ ZL_Report chooseLaunch(
             };
             layout = total == 0 ? shardLayout
                                 : mergeLayouts(layout, shardLayout);
-            if constexpr (Route == BitpackRoute::Block) {
-                // A mismatched nonempty shard retains the ordinary CTA launch.
+            if constexpr (
+                    Route == BitpackRoute::Warp
+                    || Route == BitpackRoute::Block) {
                 const auto shardFormat = shard.values[2];
-                stagedFormat = total == 0 || stagedFormat == shardFormat
+                launchFormat = total == 0 || launchFormat == shardFormat
                         ? shardFormat
                         : 0;
             }
@@ -207,15 +231,18 @@ ZL_Report chooseLaunch(
         layout = {};
     }
     if (layout.shape != UniformShape::None) {
-        stagedFormat = 0;
+        launchFormat = 0;
     }
-    choices = {
-        .values         = { total,
-                            static_cast<uint64_t>(layout.shape),
-                            layout.bits,
-                            stagedFormat },
-        .descriptorSize = descriptorSize(layout),
-        .alignment      = descriptorAlignment(layout),
+    const unsigned stagedFormat = Route == BitpackRoute::Block
+            ? static_cast<unsigned>(launchFormat)
+            : 0;
+    choices                     = {
+                            .values         = { total,
+                                                static_cast<uint64_t>(layout.shape),
+                                                layout.bits,
+                                                launchFormat },
+                            .descriptorSize = descriptorSize(layout, stagedFormat),
+                            .alignment      = descriptorAlignment(layout, stagedFormat),
     };
     return ZL_returnSuccess();
 }
@@ -227,9 +254,10 @@ ZL_Report describeRuns(
         poly::span<std::byte> descriptors_h)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const auto layout   = chosenLayout(choices);
-    const bool compact  = layout.compact();
-    const size_t stride = descriptorSize(layout);
+    const auto layout       = chosenLayout(choices);
+    const bool compact      = layout.compact();
+    const auto stagedFormat = chosenStagedFormat<Route>(choices);
+    const size_t stride     = descriptorSize(layout, stagedFormat);
     ZL_ERR_IF_NE(choices.descriptorSize, stride, logicError);
     size_t offset = 0;
     for (const auto& run : runs) {
@@ -238,7 +266,6 @@ ZL_Report describeRuns(
         const BitpackTiles tiles(range->nbElts, range->eltWidth, range->nbBits);
         ZL_ERR_IF(tiles.route() != Route, logicError);
         if constexpr (Route == BitpackRoute::Block) {
-            const auto stagedFormat = choices.values[3];
             ZL_ERR_IF(
                     stagedFormat != 0 && tiles.size() != 0
                             && stagedPacketFormat(
@@ -266,7 +293,13 @@ ZL_Report describeRuns(
                         descriptors_h.data() + offset, &planes, sizeof(planes));
             } else {
                 const BitpackRange tile = tiles.at(*range, i);
-                if (layout.hasEdges() && layout.bits == 33) {
+                if (stagedFormat != 0) {
+                    const auto packet = bitpackPacketTile(tile);
+                    std::memcpy(
+                            descriptors_h.data() + offset,
+                            &packet,
+                            sizeof(packet));
+                } else if (layout.hasEdges() && layout.bits == 33) {
                     const auto group = uniformBlockGroup(layout.bits);
                     bool whole       = tiles.size() - i >= group;
                     if (whole && runLayout.hasEdges()) {
@@ -297,6 +330,32 @@ ZL_Report describeRuns(
     return ZL_returnSuccess();
 }
 
+void uploadDescriptors(
+        poly::span<const std::byte> descriptors_h,
+        void* scratch_d,
+        bool staged,
+        cudaStream_t stream)
+{
+    // Two small pageable transfers avoid the submission stall seen with
+    // medium-sized staged waves. Keep one bulk copy for larger waves.
+    constexpr size_t kSegmentBytes = 64 * 1024;
+    const auto upload              = [&](size_t offset, size_t bytes) {
+        ZL_CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(scratch_d) + offset,
+                descriptors_h.data() + offset,
+                bytes,
+                cudaMemcpyHostToDevice,
+                stream));
+    };
+    const size_t bytes = descriptors_h.size();
+    if (staged && bytes > kSegmentBytes && bytes <= 2 * kSegmentBytes) {
+        upload(0, kSegmentBytes);
+        upload(kSegmentBytes, bytes - kSegmentBytes);
+    } else {
+        upload(0, bytes);
+    }
+}
+
 template <BitpackRoute Route>
 ZL_Report launchRuns(
         const BatchChoices& choices,
@@ -310,9 +369,10 @@ ZL_Report launchRuns(
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
-    const auto layout   = chosenLayout(choices);
-    const bool compact  = layout.compact();
-    const size_t stride = descriptorSize(layout);
+    const auto layout       = chosenLayout(choices);
+    const bool compact      = layout.compact();
+    const auto stagedFormat = chosenStagedFormat<Route>(choices);
+    const size_t stride     = descriptorSize(layout, stagedFormat);
     ZL_ERR_IF_NE(descriptors_h.size() % stride, 0, logicError);
     const size_t count = descriptors_h.size() / stride;
     ZL_ERR_IF_NE(choices.descriptorSize, stride, logicError);
@@ -325,7 +385,7 @@ ZL_Report launchRuns(
     ZL_ERR_IF(
             scratchBytes < descriptors_h.size() || scratch_d == nullptr
                     || reinterpret_cast<uintptr_t>(scratch_d)
-                                    % descriptorAlignment(layout)
+                                    % descriptorAlignment(layout, stagedFormat)
                             != 0,
             parameter_invalid,
             "%s: invalid scratch",
@@ -333,10 +393,10 @@ ZL_Report launchRuns(
 
     // Each packed bit pattern is valid once the header and sizes are checked.
     // The decoder needs no device-side failure state.
-    BitpackLaunch selection(Route, static_cast<unsigned>(choices.values[3]));
-    if constexpr (
-            Route == BitpackRoute::Warp
-            || Route == BitpackRoute::StagedU32Warp) {
+    BitpackLaunch selection(
+            Route, Route != BitpackRoute::Warp || choices.values[3] != 0);
+    // Only alignment-sensitive launches need to examine bound addresses.
+    if constexpr (Route == BitpackRoute::StagedU32Warp) {
         if (!compact) {
             for (size_t i = 0; i < count; ++i) {
                 BitpackRange range;
@@ -350,12 +410,16 @@ ZL_Report launchRuns(
     }
     try {
         const auto cudaStream = static_cast<cudaStream_t>(stream);
-        ZL_CUDA_CHECK(cudaMemcpyAsync(
-                scratch_d,
-                descriptors_h.data(),
-                descriptors_h.size(),
-                cudaMemcpyHostToDevice,
-                cudaStream));
+        if (stagedPacketWidth(stagedFormat) == 1
+            && tryLaunchInlineStagedBitpackBytes(
+                    descriptors_h.data(),
+                    static_cast<uint32_t>(count),
+                    stagedPacketBits(stagedFormat),
+                    cudaStream)) {
+            return ZL_returnSuccess();
+        }
+        uploadDescriptors(
+                descriptors_h, scratch_d, stagedFormat != 0, cudaStream);
         if (compact) {
             launchDenseU64Bitpack(
                     layout,
@@ -367,6 +431,13 @@ ZL_Report launchRuns(
                     layout,
                     scratch_d,
                     static_cast<uint32_t>(count),
+                    cudaStream);
+        } else if (stagedFormat != 0) {
+            launchStagedBitpackPackets(
+                    static_cast<const BitpackPacketTile*>(scratch_d),
+                    static_cast<uint32_t>(count),
+                    stagedPacketWidth(stagedFormat),
+                    stagedPacketBits(stagedFormat),
                     cudaStream);
         } else {
             selection.launch(

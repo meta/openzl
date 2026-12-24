@@ -48,11 +48,13 @@ class DeviceRun {
               decoded_{ dst_.get() + dstOffset_ }
     {
         // No readable padding at the end, and no initialized prefix.
-        ZL_CUDA_CHECK(cudaMemcpy(
-                src_.get() + srcSkew,
-                fixture.packed.data(),
-                fixture.packed.size(),
-                cudaMemcpyHostToDevice));
+        if (!fixture.packed.empty()) {
+            ZL_CUDA_CHECK(cudaMemcpy(
+                    src_.get() + srcSkew,
+                    fixture.packed.data(),
+                    fixture.packed.size(),
+                    cudaMemcpyHostToDevice));
+        }
     }
 
     BoundCodecRun bound() const
@@ -315,7 +317,8 @@ TEST(DecodeBitpackCudaTest, MatchesCpuAtAllBitWidthsAndIndependentSkews)
 
 struct ExpectedLaunch {
     std::string_view name;
-    unsigned blocks = 0; // Zero means don't require a specific grid size.
+    unsigned blocks  = 0; // Zero means don't require a specific grid size.
+    unsigned uploads = 1;
 };
 
 void expectGraphReplays(
@@ -325,7 +328,7 @@ void expectGraphReplays(
 {
     // Retain this test-owned capture source until the graph is destroyed.
     // This is not a test of executor-level graph capture.
-    const BoundBatch batch(devices);
+    BoundBatch batch(devices);
     const CudaStream stream;
     ZL_CUDA_CHECK(
             cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeGlobal));
@@ -383,7 +386,11 @@ void expectGraphReplays(
             remaining.erase(expected);
         }
     }
-    EXPECT_EQ(uploads, launches.size());
+    size_t expectedUploads = 0;
+    for (const auto& launch : launches) {
+        expectedUploads += launch.uploads;
+    }
+    EXPECT_EQ(uploads, expectedUploads);
     EXPECT_TRUE(remaining.empty());
 
     cudaGraphExec_t execHandle = nullptr;
@@ -398,6 +405,9 @@ void expectGraphReplays(
                 exec.get(), resized, &replayParams));
     }
     graph.reset();
+    if (uploads == 0) {
+        batch.overwriteHost();
+    }
     for (int replay = 0; replay < 2; ++replay) {
         SCOPED_TRACE(replay);
         batch.clearScratch(stream.get());
@@ -461,10 +471,45 @@ TEST(DecodeBitpackCudaTest, ReplaysACapturedDescriptorUpload)
     const auto a = encoder.encode(true, 1, 257, 3, 1);
     const auto b = encoder.encode(false, 8, 1031, 33, 2);
     const std::array runs{ DeviceRun(a, 1, 0), DeviceRun(b, 0, 1) };
+    const BoundBatch batch(runs);
+    EXPECT_EQ(
+            batch.descriptorBytes(),
+            sizeof(BitpackRange) + 5 * sizeof(BitpackPacketTile));
     expectGraphReplays(
             runs,
             { { "decodeInterleavedBitpackRuns", 1 },
               { "decodeBitpackStagedU64Packets", 5 } });
+}
+
+TEST(DecodeBitpackCudaTest, SplitsMediumStagedUploads)
+{
+    test::BitpackFixtureEncoder encoder;
+    const auto fixture = encoder.encode(false, 8, 16384, 33, 1);
+    std::vector<DeviceRun> devices;
+    constexpr unsigned kRuns = 43;
+    for (unsigned i = 0; i < kRuns; ++i) {
+        devices.emplace_back(fixture, i % 16, (i + 1) % 16);
+    }
+    const unsigned tiles = static_cast<unsigned>(
+            kRuns * BitpackTiles(fixture.output.numElts, 8, 33).size());
+    expectGraphReplays(
+            devices, { { "decodeBitpackStagedU64Packets", tiles, 2 } });
+
+    const CudaStream stream;
+    for (const auto native : { stream.get(), cudaStream_t{} }) {
+        BoundBatch batch(devices);
+        for (const auto& device : devices) {
+            device.reset(native);
+        }
+        const auto result = batch.launch(native);
+        ASSERT_FALSE(ZL_isError(result))
+                << ZL_ErrorCode_toString(ZL_errorCode(result));
+        batch.overwriteHost();
+        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+        for (const auto& device : devices) {
+            device.expectCpuParity();
+        }
+    }
 }
 
 TEST(DecodeBitpackCudaTest, PreservesCallerPendingCudaError)
@@ -527,8 +572,22 @@ TEST(DecodeBitpackCudaTest, StagedU8PacketsKeepExactPayloadBounds)
             DeviceRun(b, 3, 2), DeviceRun(a, 7, 7), DeviceRun(b, 15, 15),
         };
         // A smaller replay grid makes each CTA reuse its input stage.
-        expectGraphReplays(devices, { { "decodeBitpackU8Packets", 12 } }, 1);
+        expectGraphReplays(
+                devices, { { "decodeInlineStagedBitpackBytes", 12, 0 } }, 1);
     }
+}
+
+TEST(DecodeBitpackCudaTest, StagedU8PacketUploadBoundary)
+{
+    test::BitpackFixtureEncoder encoder;
+    constexpr size_t boundary = 128 * kBitpackDefaultChunkBytes;
+    const auto full           = encoder.encode(true, 1, boundary, 5, 1);
+    const auto tail           = encoder.encode(true, 1, boundary + 1, 5, 2);
+    const std::array inlineRun{ DeviceRun(full, 1, 0) };
+    const std::array uploadedRun{ DeviceRun(tail, 0, 1) };
+    expectGraphReplays(
+            inlineRun, { { "decodeInlineStagedBitpackBytes", 128, 0 } });
+    expectGraphReplays(uploadedRun, { { "decodeBitpackU8Packets", 129 } });
 }
 
 TEST(DecodeBitpackCudaTest, MixedCtaWidthsKeepTheOrdinaryDecoder)
@@ -642,6 +701,37 @@ TEST(DecodeBitpackCudaTest, KeepsPackedAndGeneralFallbacks)
               { "decodeBitpackStagedU32SplitStoreWarps", 1 } });
     const std::array mismatched{ DeviceRun(full, 1, 0) };
     expectGraphReplays(mismatched, { { "decodeBlockBitpackChunks", 3 } });
+}
+
+TEST(DecodeBitpackCudaTest, ChoosesWarpKernelAcrossShards)
+{
+    test::BitpackFixtureEncoder encoder;
+    const test::BitpackCpuFixture empty{
+        { trt_standard, ZL_StandardTransformID_bitpack_serial },
+        3,
+        { ZL_Type_serial, 0, 1 },
+        8,
+        { std::byte{ 7 } },
+        {},
+        {},
+    };
+    const auto serial = encoder.encode(true, 1, 129, 5, 2);
+    const auto narrow = encoder.encode(false, 4, 127, 19, 3);
+    const auto full   = encoder.encode(false, 4, 128, 32, 4);
+    const std::array interleaved{
+        DeviceRun(empty, 1, 0),
+        DeviceRun(serial, 1, 0),
+        DeviceRun(narrow, 0, 1),
+        DeviceRun(narrow, 1, 1),
+    };
+    expectGraphReplays(interleaved, { { "decodeInterleavedBitpackRuns", 2 } });
+    const std::array packed{
+        DeviceRun(full, 0, 1),
+        DeviceRun(empty, 1, 0),
+        DeviceRun(serial, 1, 0),
+        DeviceRun(narrow, 0, 1),
+    };
+    expectGraphReplays(packed, { { "decodePackedBitpackRuns", 1 } });
 }
 
 TEST(DecodeBitpackCudaTest, CopiesFullWidthFromWordAlignedInput)
@@ -836,9 +926,14 @@ TEST(DecodeBitpackCudaTest, TilesExactPayloadsOnEitherSideOfTheLongRunCutoff)
 TEST(DecodeBitpackCudaTest, ReusesHostDescriptorsAfterOrdinaryEnqueue)
 {
     test::BitpackFixtureEncoder encoder;
-    const auto a = encoder.encode(false, 4, 513, 17, 3);
-    const auto b = encoder.encode(false, 4, 521, 17, 4);
-    const std::array devices{ DeviceRun(a, 1, 0), DeviceRun(b, 0, 1) };
+    const auto a     = encoder.encode(false, 4, 513, 17, 3);
+    const auto b     = encoder.encode(false, 4, 521, 17, 4);
+    const auto bytes = encoder.encode(true, 1, 4097, 5, 5);
+    const auto wide  = encoder.encode(false, 8, 1031, 33, 6);
+    const std::array devices{ DeviceRun(a, 1, 0),
+                              DeviceRun(b, 0, 1),
+                              DeviceRun(bytes, 1, 0),
+                              DeviceRun(wide, 0, 1) };
     const CudaStream stream;
     for (const auto native : { stream.get(), cudaStream_t{} }) {
         BoundBatch batch(devices);

@@ -26,6 +26,64 @@ constexpr PublicTransformInfo kInt{ trt_standard,
 constexpr PublicTransformInfo kSerial{ trt_standard,
                                        ZL_StandardTransformID_bitpack_serial };
 
+TEST(BitpackPlanningBindingTest,
+     RegistryEnforcesTheMinimumVersionForBothVariants)
+{
+    for (const auto transform : { kInt, kSerial }) {
+        SCOPED_TRACE(transform.trid);
+        EXPECT_EQ(findDecodeCodecPlanner(transform, 2), nullptr);
+        EXPECT_EQ(
+                findDecodeCodecPlanner({ trt_custom, transform.trid }, 3),
+                nullptr);
+        const auto* planner = findDecodeCodecPlanner(transform, 3);
+        ASSERT_NE(planner, nullptr);
+        EXPECT_EQ(planner->minFormatVersion, 3u);
+        EXPECT_EQ(planner->planOutputs, planBitpackOutputs);
+        EXPECT_EQ(planner->planningPrefixBytes, 0u);
+        EXPECT_EQ(planner->planningSuffixBytes, 0u);
+    }
+}
+
+TEST(BitpackPlanningBindingTest,
+     AcceptsHeadersThatExplicitlyDescribeTailPadding)
+{
+    struct Case {
+        PublicTransformInfo transform;
+        std::array<std::byte, 2> header;
+        size_t bytes;
+        size_t elts;
+        size_t width;
+    };
+    const Case cases[]{
+        { kSerial, { std::byte{ 0x00 }, std::byte{ 7 } }, 1, 1, 1 },
+        { kSerial, { std::byte{ 0x02 }, std::byte{ 1 } }, 3, 7, 1 },
+        { kInt, { std::byte{ 0x02 }, std::byte{ 1 } }, 3, 7, 1 },
+        { kInt, { std::byte{ 0x8c }, std::byte{ 0 } }, 5, 3, 4 },
+        { kInt, { std::byte{ 0xff }, std::byte{ 0 } }, 0, 0, 8 },
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.transform.trid);
+        const StreamPlanningInput input{
+            .shape            = { ZL_Type_serial, c.bytes, 1 },
+            .availableStorage = { c.bytes, 0 },
+        };
+        CodecDecodeOutputPlan output;
+        const auto report = planBitpackOutputs(
+                { c.transform, 3, c.header },
+                { &input, 1 },
+                { &output, 1 },
+                nullptr);
+        ASSERT_FALSE(ZL_isError(report)) << ZL_errorCode(report);
+        EXPECT_EQ(output.shape.numElts, c.elts);
+        EXPECT_EQ(output.shape.eltWidth, c.width);
+        EXPECT_EQ(
+                output.shape.type,
+                c.transform.trid == kSerial.trid ? ZL_Type_serial
+                                                 : ZL_Type_numeric);
+        EXPECT_EQ(output.storageSize.dataBytes, c.elts * c.width);
+    }
+}
+
 TEST(BitpackPlanningBindingTest, MatchesCpuPlanAndBindsAllBitWidths)
 {
     const auto fixtures = test::makeBitpackCpuFixtures();
