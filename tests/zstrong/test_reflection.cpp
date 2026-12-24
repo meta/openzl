@@ -5,6 +5,7 @@
 #include "openzl/codecs/encoder_registry.h"
 #include "openzl/codecs/zl_delta.h"
 #include "openzl/codecs/zl_field_lz.h"
+#include "openzl/codecs/zl_partition.h"
 #include "openzl/codecs/zl_store.h"
 #include "openzl/codecs/zl_zstd.h"
 #include "openzl/common/assertion.h"
@@ -148,6 +149,46 @@ TEST_F(ReflectionTest, Conversion)
     const auto storedStream =
             ZL_ReflectionCtx_getStoredOutput_lastChunk(rctx_, 0u);
     ASSERT_EQ(streamContent(storedStream), "01234567");
+}
+
+// partition -> bitpack is decoded by a fused kernel, which never materializes
+// the intermediate stream that reflection needs.
+TEST_F(ReflectionTest, FusedCodecs)
+{
+    std::vector<uint32_t> input(4096);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = (uint32_t)(i % 97 == 0 ? 1000000 + i : i % 13);
+    }
+
+    ZL_REQUIRE_SUCCESS(ZL_Compressor_selectStartingGraphID(
+            cgraph_, ZL_GRAPH_PARTITION_BITPACK));
+    ZL_CCtx* cctx = ZL_CCtx_create();
+    ZL_REQUIRE_SUCCESS(ZL_CCtx_refCompressor(cctx, cgraph_));
+    ZL_TypedRef* ref = ZL_TypedRef_createNumeric(
+            input.data(), sizeof(input[0]), input.size());
+    std::string compressed(
+            ZL_compressBound(input.size() * sizeof(input[0])), '\0');
+    auto const report = ZL_CCtx_compressTypedRef(
+            cctx, compressed.data(), compressed.size(), ref);
+    ZL_TypedRef_free(ref);
+    ZL_CCtx_free(cctx);
+    ZL_REQUIRE_SUCCESS(report);
+
+    ZL_REQUIRE_SUCCESS(ZL_ReflectionCtx_setCompressedFrame(
+            rctx_, compressed.data(), ZL_validResult(report)));
+
+    ASSERT_EQ(ZL_ReflectionCtx_getNumCodecs_lastChunk(rctx_), 2u);
+    for (size_t i = 0; i < ZL_ReflectionCtx_getNumStreams_lastChunk(rctx_);
+         ++i) {
+        auto stream = ZL_ReflectionCtx_getStream_lastChunk(rctx_, i);
+        EXPECT_NE(ZL_DataInfo_getDataPtr(stream), nullptr) << i;
+    }
+    auto regenerated = ZL_ReflectionCtx_getInput(rctx_, 0);
+    ASSERT_EQ(
+            streamContent(regenerated),
+            std::string_view(
+                    (const char*)input.data(),
+                    input.size() * sizeof(input[0])));
 }
 
 TEST(VersionGetterTest, GraphVersionSucceedsForAllStandardGraphs)
