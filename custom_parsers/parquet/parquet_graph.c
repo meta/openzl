@@ -80,13 +80,15 @@ static ZL_Report parquetGraphFn(ZL_Graph* graph, ZL_Edge* ins[], size_t nbIns)
 
     // Allocate space for token metadata. Note: the tag here is different from
     // the "dispatch tag" above. This tag identifies the schema element that a
-    // given data page belongs to.
+    // given data page belongs to. Index 0 holds the header stream and each
+    // data page takes the next index, so a segment of only data pages
+    // needs nbTokens + 1 entries.
     uint32_t* const tags =
-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(uint32_t));
+            ZL_Graph_getScratchSpace(graph, (nbTokens + 1) * sizeof(uint32_t));
     ZL_Type* const types =
-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(ZL_Type));
+            ZL_Graph_getScratchSpace(graph, (nbTokens + 1) * sizeof(ZL_Type));
     size_t* const widths =
-            ZL_Graph_getScratchSpace(graph, nbTokens * sizeof(size_t));
+            ZL_Graph_getScratchSpace(graph, (nbTokens + 1) * sizeof(size_t));
 
     // Header stream metadata
     tags[0]   = 0;
