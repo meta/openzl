@@ -30,6 +30,7 @@ ZL_Report SEGM_numeric(ZL_Segmenter* sctx);
  * aligned to a configurable element width.
  * Chunk size and element width are read from local int params.
  * Each chunk is forwarded to the first custom graph.
+ * In permissive mode, bytes after the last whole element are stored instead.
  */
 ZL_Report SEGM_numFromSerial(ZL_Segmenter* sctx);
 
