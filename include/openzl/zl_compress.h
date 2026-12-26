@@ -82,7 +82,8 @@ extern "C" {
  * @pre StoreOnExpansion is enabled (default). When disabled, compressed output
  *      may exceed this bound.
  * @pre Segmented compression uses chunks of at least ZL_MIN_CHUNK_SIZE bytes,
- *      except for the last chunk which may be smaller (remainder).
+ *      except for the last chunk which may be smaller (remainder), and for one
+ *      more chunk if ZL_SEGMENT_NUM*_FROM_SERIAL stores trailing bytes.
  */
 ZL_INLINE size_t ZL_compressBound(size_t totalSrcSizeInBytes)
 {
