@@ -1,4 +1,5 @@
 ---
+oncalls: ['data_compression']
 name: openzl-codec-design
 description: Design patterns and requirements for OpenZL codecs (located under `src/openzl/codecs/`). **USE AUOMATICALLY** when creating, modifying, or reviewing codecs in OpenZL.
 ---
