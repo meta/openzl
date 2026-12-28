@@ -138,6 +138,8 @@ ZL_Edge_runDispatchNode(
 /**
  * Convenience function to get the maximum number of dispatches supported by the
  * current encoder version.
+ * @note Format versions below 21 store 8-bit indices, so they support at most
+ * 255 dispatches.
  */
 size_t ZL_DispatchString_maxDispatches(void);
 

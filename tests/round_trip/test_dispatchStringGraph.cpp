@@ -1,5 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -305,6 +307,104 @@ TEST_F(DispatchStringGraphTest, emptyStringDispatchedRoundTrip)
     openzl::DCtx dctx;
     auto regen = dctx.decompressOne(compressed);
     EXPECT_EQ(regen.contentSize(), 0);
+}
+
+struct StringData {
+    std::string content;
+    std::vector<uint32_t> lengths;
+};
+
+static StringData genStrings(size_t nbStrs)
+{
+    StringData data;
+    for (size_t i = 0; i < nbStrs; ++i) {
+        const auto str = std::to_string(i);
+        data.content += str;
+        data.lengths.push_back((uint32_t)str.size());
+    }
+    return data;
+}
+
+static std::string
+compressAtVersion(const StringData& data, int formatVersion, int numDispatches)
+{
+    // At least one index, because otherwise .data() will return null
+    const auto indices = genDispatchIndices(
+            std::max<size_t>(data.lengths.size(), 1), numDispatches);
+    openzl::Compressor compressor;
+    compressor.setParameter(openzl::CParam::FormatVersion, formatVersion);
+    // Keep the dispatch_string node even when its outputs expand
+    compressor.setParameter(
+            openzl::CParam::StoreOnExpansion, ZL_TernaryParam_disable);
+    compressor.selectStartingGraph(oneToManyStaticGraph(
+            compressor.get(), numDispatches, indices.data()));
+    openzl::CCtx cctx;
+    cctx.refCompressor(compressor);
+    const auto input = openzl::Input::refString(data.content, data.lengths);
+    // ZL_compressBound() does not cover expansion
+    std::string compressed(
+            2 * ZL_compressBound(input.contentSize()) + 100000, '\0');
+    compressed.resize(cctx.compressOne(compressed, input));
+    return compressed;
+}
+
+static void
+roundTripAtVersion(size_t nbStrs, int formatVersion, int numDispatches)
+{
+    const auto data = genStrings(nbStrs);
+    const auto compressed =
+            compressAtVersion(data, formatVersion, numDispatches);
+    openzl::DCtx dctx;
+    const auto regen = dctx.decompressOne(compressed);
+    ASSERT_EQ(regen.numElts(), nbStrs);
+    ASSERT_EQ(regen.contentSize(), data.content.size());
+    if (nbStrs > 0) {
+        EXPECT_EQ(
+                memcmp(regen.ptr(), data.content.data(), data.content.size()),
+                0);
+        EXPECT_EQ(
+                memcmp(regen.stringLens(),
+                       data.lengths.data(),
+                       nbStrs * sizeof(uint32_t)),
+                0);
+    }
+}
+
+// dispatch_string was added in format version 16
+static constexpr int kMinFormatVersion = 16;
+// Format versions below this one store 8-bit dispatch indices
+static constexpr int k16bitIndicesFormatVersion = 21;
+
+TEST_F(DispatchStringGraphTest, roundTripAtEachFormatVersion)
+{
+    for (int version = kMinFormatVersion; version <= ZL_MAX_FORMAT_VERSION;
+         ++version) {
+        SCOPED_TRACE(version);
+        for (const int numDispatches : { 1, 4, 255 }) {
+            SCOPED_TRACE(numDispatches);
+            EXPECT_NO_THROW(roundTripAtVersion(1000, version, numDispatches));
+        }
+        // An empty input still has an indices stream
+        EXPECT_NO_THROW(roundTripAtVersion(0, version, 4));
+    }
+}
+
+TEST_F(DispatchStringGraphTest, dispatchLimitDependsOnFormatVersion)
+{
+    const auto data = genStrings(5000);
+    for (const int numDispatches : { 256, 257, 2048 }) {
+        SCOPED_TRACE(numDispatches);
+        for (int version = kMinFormatVersion;
+             version < k16bitIndicesFormatVersion;
+             ++version) {
+            SCOPED_TRACE(version);
+            EXPECT_THROW(
+                    compressAtVersion(data, version, numDispatches),
+                    openzl::Exception);
+        }
+        EXPECT_NO_THROW(roundTripAtVersion(
+                5000, k16bitIndicesFormatVersion, numDispatches));
+    }
 }
 
 } // namespace

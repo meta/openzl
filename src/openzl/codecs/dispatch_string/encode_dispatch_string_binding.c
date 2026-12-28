@@ -36,6 +36,17 @@ EI_dispatch_string(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
             ZL_DISPATCH_STRING_MAX_DISPATCHES,
             streamParameter_invalid,
             "dispatch_string: invalid number of outputs");
+
+    // 16-bit dispatch indices added in frame version 21
+    const bool is16bitDispatch =
+            ZL_Encoder_getCParam(eictx, ZL_CParam_formatVersion) >= 21;
+    if (!is16bitDispatch) {
+        ZL_ERR_IF_GE(
+                nbOutputs,
+                ZL_DISPATCH_STRING_MAX_DISPATCHES_V20,
+                streamParameter_invalid,
+                "dispatch_string: too many outputs for 8-bit dispatch indices");
+    }
     ZL_ERR_IF(
             nbElts > 0 && nbOutputs == 0,
             streamParameter_invalid,
@@ -78,8 +89,11 @@ EI_dispatch_string(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
             nbOutputs);
 
     // create streams for outputs
-    ZL_Output* indices_out =
-            ZL_Encoder_createTypedStream(eictx, 0, nbElts, sizeof(uint16_t));
+    ZL_Output* indices_out = ZL_Encoder_createTypedStream(
+            eictx,
+            0,
+            nbElts,
+            is16bitDispatch ? sizeof(uint16_t) : sizeof(uint8_t));
     ZL_ERR_IF_NULL(indices_out, allocation);
 
     // allocate space for output streams and raw handles
@@ -127,8 +141,17 @@ EI_dispatch_string(ZL_Encoder* eictx, const ZL_Input* ins[], size_t nbIns)
     }
 
     // additionally write the indices as an output stream
-    if (nbElts > 0) {
-        memcpy(ZL_Output_ptr(indices_out), indices, nbElts * sizeof(uint16_t));
+    if (is16bitDispatch) {
+        if (nbElts > 0) {
+            memcpy(ZL_Output_ptr(indices_out),
+                   indices,
+                   nbElts * sizeof(uint16_t));
+        }
+    } else {
+        uint8_t* const indices8 = (uint8_t*)ZL_Output_ptr(indices_out);
+        for (size_t i = 0; i < nbElts; ++i) {
+            indices8[i] = (uint8_t)indices[i];
+        }
     }
     ZL_ERR_IF_ERR(ZL_Output_commit(indices_out, nbElts));
 
