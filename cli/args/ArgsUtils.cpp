@@ -33,6 +33,44 @@ void checkOutput(const std::string& path, bool force)
     }
 }
 
+namespace {
+bool isSameFile(const std::string& a, const std::string& b)
+{
+    std::error_code ec;
+    if (std::filesystem::equivalent(a, b, ec)) {
+        return true;
+    }
+    // equivalent() fails when a path doesn't exist yet (e.g. the output).
+    const auto ca = std::filesystem::weakly_canonical(a, ec);
+    if (ec) {
+        return false;
+    }
+    const auto cb = std::filesystem::weakly_canonical(b, ec);
+    return !ec && ca == cb;
+}
+} // namespace
+
+void checkTraceOutput(
+        const std::string& tracePath,
+        const std::string& inputPath,
+        const std::string& outputPath)
+{
+    // Devices such as /dev/null can be named more than once.
+    std::error_code ec;
+    const auto type = std::filesystem::status(tracePath, ec).type();
+    if (!ec && type != file_type::regular && type != file_type::not_found) {
+        return;
+    }
+    if (isSameFile(tracePath, inputPath)) {
+        throw InvalidArgsException(
+                "--trace must not name the input file '" + inputPath + "'");
+    }
+    if (isSameFile(tracePath, outputPath)) {
+        throw InvalidArgsException(
+                "--trace must not name the output file '" + outputPath + "'");
+    }
+}
+
 std::unique_ptr<Compressor> createCompressorFromArgs(
         const ProfileArgs& profileArgs,
         const std::optional<std::string>& compressorPath,
