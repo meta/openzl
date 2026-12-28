@@ -1,4 +1,5 @@
 ---
+oncalls: ['data_compression']
 name: unitbench-openzl-scenarios
 description: Use when creating benchmark scenarios for new openzl codec nodes in unitBench - adding kernel-level encode/decode benchmarks or graph-level compress/decompress benchmarks for codecs like bitsplit, delta, transpose, entropy, etc.
 ---
