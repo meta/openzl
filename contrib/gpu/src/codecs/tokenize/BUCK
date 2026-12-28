@@ -60,7 +60,11 @@ cpp_library(
     headers = relative_headers(["decode_tokenize.cuh"]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
-    deps = ["../../common:cuda_error"],
+    deps = [
+        "../../common:cuda_error",
+        "../../common:cuda_target",
+        "../../common:cuda_target_probe",
+    ],
     exported_deps = [
         "../../common:cuda_launch",
         "../../common:slice_plan",
@@ -81,7 +85,10 @@ cpp_library(
         ":decode_tokenize",
         ":decode_tokenize_binding",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        "../../common:cuda_target",
+    ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 

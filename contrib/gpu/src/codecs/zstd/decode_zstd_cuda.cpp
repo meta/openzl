@@ -12,7 +12,11 @@
 
 #include "contrib/gpu/src/codecs/zstd/decode_zstd_binding.hpp"
 #include "contrib/gpu/src/codecs/zstd/zstd_decode_cuda.hpp"
+#include "contrib/gpu/src/codecs/zstd/zstd_frame.hpp"
+#include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
+#include "openzl/zl_errors.h"
 
 namespace openzl::gpu {
 namespace {
@@ -206,6 +210,12 @@ poly::span<const DecodeKernel> zstdCudaKernels(ZstdMatchResolution resolution)
         default:
             return kKernels<ZstdMatchResolution::serial>;
     }
+}
+
+poly::span<const DecodeKernel> zstdCudaKernels(const CudaTarget& target)
+{
+    (void)target;
+    return zstdCudaKernels(ZstdMatchResolution::pointerJump);
 }
 
 } // namespace openzl::gpu

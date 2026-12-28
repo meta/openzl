@@ -237,7 +237,7 @@ class JumpTableDecodeTest : public ::testing::Test {
         if (device_ == nullptr) {
             throw std::bad_alloc();
         }
-        dctx_.refDevice(*device_);
+        EXPECT_FALSE(ZL_isError(dctx_.refDevice(*device_)));
     }
 
     /// Adds a frame with only a device copy, @p src, that decodes to
@@ -875,7 +875,7 @@ TEST(JumpTableDecodeCApiTest, PreparesThenDecodes)
     };
     ZL_GPU_DCtx* const dctx = owned.get();
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx, &device);
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx, &device)));
     size_t decompressedSize = 0;
     uint32_t planStatus     = 1;
 
@@ -900,6 +900,43 @@ TEST(JumpTableDecodeCApiTest, PreparesThenDecodes)
     EXPECT_EQ(dstSize, values.size());
     EXPECT_EQ(decoded, values);
     EXPECT_EQ(frameStatus, 0u);
+}
+
+TEST_F(JumpTableDecodeTest, RejectsChangingOrDetachingDeviceWhilePrepared)
+{
+    const std::string values = patternOf(40000, 5);
+    addDeviceFrame(withTable(makeStoredFrame(values)), values);
+    const std::vector<ZL_GPU_Frame> sources = frames();
+    ASSERT_FALSE(ZL_isError(dctx_.prepareFrames({}, {}, sources, nullptr)));
+
+    // Reattaching the same device while prepared succeeds without dropping the
+    // plan.
+    EXPECT_FALSE(ZL_isError(dctx_.refDevice(*device_)));
+
+    // Detaching or switching to another device while prepared returns
+    // parameter_invalid and preserves both the attached device and the plan.
+    const std::unique_ptr<Device> other = testkit::makeHostMemoryDevice();
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(
+            ZL_errorCode(dctx_.refDevice(nullptr)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(
+            ZL_errorCode(dctx_.refDevice(*other)),
+            ZL_ErrorCode_parameter_invalid);
+
+    // Finishing the original prepared plan still succeeds.
+    makeOutputs();
+    const ZL_Report decoded =
+            dctx_.decompressPrepared(dsts_, {}, status(), nullptr);
+    ASSERT_FALSE(ZL_isError(decoded))
+            << ZL_ErrorCode_toString(ZL_errorCode(decoded));
+    EXPECT_EQ(ZL_validResult(decoded), 1u);
+    EXPECT_EQ(decoded_[0], values_[0]);
+
+    // Once idle, detaching and switching devices succeed.
+    EXPECT_FALSE(ZL_isError(dctx_.refDevice(nullptr)));
+    EXPECT_FALSE(ZL_isError(dctx_.refDevice(*other)));
+    EXPECT_FALSE(ZL_isError(dctx_.refDevice(*device_)));
 }
 
 } // namespace

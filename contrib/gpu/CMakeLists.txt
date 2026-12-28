@@ -151,6 +151,12 @@ if (OPENZL_BUILD_TESTS)
         target_link_libraries(test_openzl_gpu_cuda
             PRIVATE openzl_gpu_cuda openzl_test_support libzstd GTest::gtest_main
         )
+        get_target_property(openzl_gpu_cuda_type openzl_gpu_cuda TYPE)
+        if (openzl_gpu_cuda_type STREQUAL "STATIC_LIBRARY")
+            target_compile_definitions(test_openzl_gpu_cuda
+                PRIVATE OPENZL_GPU_SINGLE_CUDA_RUNTIME=1
+            )
+        endif()
         apply_openzl_compile_options_to_target(test_openzl_gpu_cuda)
         # These tests need a GPU, so the label lets a machine without one skip
         # them with ctest -LE cuda.

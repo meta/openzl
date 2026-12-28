@@ -1,41 +1,58 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#include <cuda_runtime_api.h>
+
 #include <cstddef>
 #include <memory>
 #include <new>
 #include <utility>
 
+#include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/src/device/device.hpp"
 #include "openzl/common/errors_internal.h"
 
-extern "C" ZL_GPU_Device* ZL_GPU_Device_createCuda(void)
+extern "C" ZL_Report ZL_GPU_Device_createCuda(ZL_GPU_Device** out, int ordinal)
 {
-    std::unique_ptr<openzl::gpu::Device> device =
-            openzl::gpu::makeCurrentCudaDevice();
-    if (device == nullptr) {
-        return nullptr;
-    }
-    return new (std::nothrow) ZL_GPU_Device_s{ std::move(device) };
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(out, parameter_invalid);
+    *out = nullptr;
+    openzl::gpu::Result<std::unique_ptr<openzl::gpu::Device>> device =
+            openzl::gpu::makeCudaDevice(ordinal);
+    ZL_ERR_IF_ERR(device.report());
+    ZL_GPU_Device* const handle =
+            new (std::nothrow) ZL_GPU_Device_s{ std::move(device).value() };
+    ZL_ERR_IF_NULL(handle, allocation);
+    *out = handle;
+    return ZL_returnSuccess();
 }
 
 namespace {
 
-/// Calls @p decode with a new context that references a device for the
-/// current CUDA device.
+/// Calls @p decode with a new context that references a temporary immutable
+/// device for the calling thread's current CUDA device.
 template <typename Decode>
 ZL_Report withCurrentDeviceDCtx(Decode&& decode)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const std::unique_ptr<openzl::gpu::Device> device =
-            openzl::gpu::makeCurrentCudaDevice();
-    if (device == nullptr) {
-        ZL_ERR(allocation, "GPU decompression allocation failed");
+    const cudaError_t pending   = cudaPeekAtLastError();
+    int ordinal                 = 0;
+    const cudaError_t devResult = cudaGetDevice(&ordinal);
+    if (devResult != cudaSuccess) {
+        if (pending == cudaSuccess && cudaPeekAtLastError() != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        ZL_ERR(GENERIC,
+               "cudaGetDevice failed: %s",
+               cudaGetErrorString(devResult));
     }
+    openzl::gpu::Result<std::unique_ptr<openzl::gpu::Device>> device =
+            openzl::gpu::makeCudaDevice(ordinal);
+    ZL_ERR_IF_ERR(device.report());
     ZL_GPU_DCtx dctx;
-    dctx.dctx.refDevice(*device);
+    ZL_ERR_IF_ERR(dctx.dctx.refDevice(*device.value()));
     return decode(&dctx);
 }
 

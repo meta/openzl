@@ -147,12 +147,19 @@ ZL_GPU_DCtx* ZL_GPU_DCtx_create(void);
 void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
 
 /**
- * @brief Attach the device that decompresses for the context.
+ * @brief Attach or detach the device that decompresses for the context.
  *
  * The device is referenced (not owned) by the DCtx. The caller must ensure the
- * device outlives the DCtx.
+ * device outlives the DCtx until it is detached or replaced. Passing NULL
+ * detaches the device when no frames are prepared. Reattaching the same device
+ * while frames are prepared succeeds without changing the plan. Changing or
+ * detaching the device while frames are prepared fails with
+ * `parameter_invalid` and keeps the attached device and prepared plan.
+ *
+ * @return Success, or `parameter_invalid` if @p dctx is NULL or if changing or
+ * detaching the device while frames are prepared.
  */
-void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
+ZL_Report ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
 
 /**
  * @brief Runs the independent host work of each decompression on @p executor.

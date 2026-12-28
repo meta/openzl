@@ -75,7 +75,10 @@ cpp_library(
         ":decode_bitunpack_binding",
         ":decode_bitunpack_kernel",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        "../../common:cuda_target",
+    ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 

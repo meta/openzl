@@ -3,6 +3,7 @@
 #pragma once
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
@@ -18,6 +19,7 @@ namespace openzl::gpu {
  * guarantees, and accepts stored inputs at any byte offset. One descriptor
  * describes each run and one launch decodes the merged batch.
  */
-poly::span<const DecodeKernel> floatDeconstructCudaKernels();
+poly::span<const DecodeKernel> floatDeconstructCudaKernels(
+        const CudaTarget& target = {});
 
 } // namespace openzl::gpu

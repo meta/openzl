@@ -1,6 +1,8 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+//
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
@@ -265,28 +267,42 @@ void describeTokenizeRange(TokenizeRange run, size_t threshold, Emit emit)
 }
 
 /**
- * Whether the calling thread's current CUDA device and the loaded kernel image
- * support Blackwell sector-store tokenize kernels.
+ * Whether this translation unit's compile-time build configuration prefers
+ * Blackwell sector-store tokenize kernels for compute capability
+ * `(major, minor)`.
  *
- * Requires an SM 100+ device, NVCC 13+, and a device image compiled for
- * @c sm_100 or newer. Returns @c false on CUDA 12.8 or @c sm_80-only builds.
+ * Checks only NVCC 13+ and `__CUDA_ARCH_LIST__`; makes no CUDA calls and does
+ * not inspect which cubin or PTX image the CUDA driver loads at runtime.
  */
-bool tokenizeSectorStoresAvailable();
+bool tokenizeSectorStoresBuiltFor(int major, int minor) noexcept;
 
 /**
- * Enqueues decode of @p numRuns validated short runs on @p stream.
+ * Whether the calling thread's current CUDA device and this translation unit's
+ * compile-time build configuration prefer Blackwell sector-store tokenize
+ * kernels.
+ *
+ * Requires an SM 100+ device, NVCC 13+, CUDA runtime 13+, and a qualifying
+ * SM 100+ virtual architecture (`<=` target SM) in `__CUDA_ARCH_LIST__`. Does
+ * not inspect which cubin or PTX image the CUDA driver loads; if a mixed build
+ * JIT-compiles an older PTX image, the `SectorStores = true` kernel executes
+ * its portable device fallback and produces the same bytes. Returns @c false
+ * on CUDA 12.8 or `sm_80`-only builds, or if querying the current CUDA device
+ * fails. Preserves any pending caller CUDA error.
+ */
+bool tokenizeSectorStoresPreferredOnCurrentDevice();
+
+/**
+ * Enqueues decode of @p numRuns validated short runs on @p stream without
+ * probing device capability. Callers choose @c SectorStores at setup time
+ * (for example via @c tokenizeSectorStoresPreferredOnCurrentDevice() or
+ * @c tokenizeCudaKernels(target)).
  *
  * @p runs_d points to a naturally aligned array of @c TokenizeRange on the
  * device. The descriptors and their buffers must remain valid until the
  * stream work completes. The dictionary, indices, and destination buffers
- * may be unaligned.
- *
- * Each warp decodes one run at a time unless @p path selects the compact
- * fixed-record variant. When @c SectorStores is @c true and
- * @c tokenizeSectorStoresAvailable() holds for the current device, @p path may
- * also select a variant for batches of ordinary two-byte runs; otherwise
- * @c SectorStores = @c true falls back to the portable path. A zero count
- * launches nothing.
+ * may be unaligned. When compiled without SM 100+ sector stores, the
+ * @c SectorStores = @c true instantiation executes the portable fallback body.
+ * A zero count launches nothing.
  */
 template <bool SectorStores>
 void launchTokenizeRuns(
@@ -295,10 +311,11 @@ void launchTokenizeRuns(
         cudaStream_t stream,
         TokenizeShortPath path = TokenizeShortPath::generic);
 
-/// Each 128-thread block decodes one non-empty range (@c nbElts > 0) at a time.
-/// The low-latency path also accepts whole runs so a small merged batch needs
-/// only one launch. @c SectorStores = @c true falls back to the portable path
-/// when @c tokenizeSectorStoresAvailable() is @c false.
+/// Each 128-thread block decodes one non-empty range (@c nbElts > 0) at a time
+/// without probing device capability. The low-latency path also accepts whole
+/// runs so a small merged batch needs only one launch. When compiled without
+/// SM 100+ sector stores, @c SectorStores = @c true executes the portable
+/// fallback body.
 template <bool SectorStores>
 void launchTokenizeTiles(
         const TokenizeRange* tiles_d,

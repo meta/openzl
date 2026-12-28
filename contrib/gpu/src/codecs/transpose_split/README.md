@@ -2,10 +2,12 @@
 
 # CUDA transpose_split
 
-The decoder interleaves byte planes into fixed-width records. The CUDA
-backend binds the portable or wide-store kernel table to the caller's
-stream and caches the wide-store capability per CUDA device ordinal.
-Device creation and decode launches do not query that capability.
+The decoder interleaves byte planes into fixed-width records. CUDA device
+creation queries the device's compute capability and CUDA runtime version once,
+and `transposeSplitCudaKernels(target)` selects portable or wide-store
+callbacks for the device's immutable kernel table from that target and this
+translation unit's compile-time build architecture list (`__CUDA_ARCH_LIST__`,
+CUDA 12.9+). Stream binding and decode launches do not query that capability.
 
 Each dependency wave can launch a width-8 batch and a general-width batch.
 Short runs and tiles of longer runs share the same descriptor upload per

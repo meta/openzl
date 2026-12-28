@@ -102,7 +102,7 @@ class TokenizeCase : public KernelCase {
 
     void setup() override
     {
-        if (tokenizeSectorStoresAvailable()) {
+        if (tokenizeSectorStoresPreferredOnCurrentDevice()) {
             launchRuns_  = launchTokenizeRuns<true>;
             launchTiles_ = launchTokenizeTiles<true>;
             runInfo_     = tokenizeDecodeLaunchInfo<true>;

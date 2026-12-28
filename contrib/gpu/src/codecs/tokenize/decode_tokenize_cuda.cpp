@@ -24,6 +24,7 @@
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_binding.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_errors.h"
@@ -256,25 +257,16 @@ ZL_Report launchRuns(
                     cudaMemcpyHostToDevice,
                     cudaStream));
         };
-        const bool useSectors = SectorStores && tokenizeSectorStoresAvailable();
         const uint64_t shortFlags = choices.values[kShortFlags];
         if (useTokenizeLatencyTiles(numShort, numRanges, shortFlags)) {
             // The block kernel accepts both whole runs and tiles in their
             // original shard order, so there is nothing to partition.
             upload(0, 0, numRanges);
-            if (useSectors) {
-                launchTokenizeTiles<true>(
-                        ranges_d,
-                        static_cast<uint32_t>(numRanges),
-                        cudaStream,
-                        TokenizeTilePath::lowLatency);
-            } else {
-                launchTokenizeTiles<false>(
-                        ranges_d,
-                        static_cast<uint32_t>(numRanges),
-                        cudaStream,
-                        TokenizeTilePath::lowLatency);
-            }
+            launchTokenizeTiles<SectorStores>(
+                    ranges_d,
+                    static_cast<uint32_t>(numRanges),
+                    cudaStream,
+                    TokenizeTilePath::lowLatency);
             return ZL_returnSuccess();
         }
         if (numShort == 0 || numShort == numRanges) {
@@ -344,29 +336,13 @@ ZL_Report launchRuns(
         const auto tilePath   = choices.values[kSmallFixedTiles] == numTiles
                   ? TokenizeTilePath::smallFixed2
                   : TokenizeTilePath::generic;
-        if (useSectors) {
-            launchTokenizeRuns<true>(
-                    ranges_d,
-                    static_cast<uint32_t>(numShort),
-                    cudaStream,
-                    path);
-            launchTokenizeTiles<true>(
-                    ranges_d + numShort,
-                    static_cast<uint32_t>(numTiles),
-                    cudaStream,
-                    tilePath);
-        } else {
-            launchTokenizeRuns<false>(
-                    ranges_d,
-                    static_cast<uint32_t>(numShort),
-                    cudaStream,
-                    path);
-            launchTokenizeTiles<false>(
-                    ranges_d + numShort,
-                    static_cast<uint32_t>(numTiles),
-                    cudaStream,
-                    tilePath);
-        }
+        launchTokenizeRuns<SectorStores>(
+                ranges_d, static_cast<uint32_t>(numShort), cudaStream, path);
+        launchTokenizeTiles<SectorStores>(
+                ranges_d + numShort,
+                static_cast<uint32_t>(numTiles),
+                cudaStream,
+                tilePath);
     } catch (const std::bad_alloc&) {
         ZL_ERR(allocation, "%s: allocation failed", kName);
     } catch (const std::exception& e) {
@@ -389,7 +365,20 @@ poly::span<const DecodeKernel> tokenizeCudaKernelsImpl()
     return kKernels;
 }
 
+bool useSectorStores(const CudaTarget& target) noexcept
+{
+    return target.runtimeVersion >= 13000 && target.computeCapabilityMajor >= 10
+            && tokenizeSectorStoresBuiltFor(
+                    target.computeCapabilityMajor,
+                    target.computeCapabilityMinor);
+}
+
 } // namespace
+
+poly::span<const DecodeKernel> tokenizeCudaKernels(const CudaTarget& target)
+{
+    return tokenizeCudaKernels(useSectorStores(target));
+}
 
 poly::span<const DecodeKernel> tokenizeCudaKernels(bool sectorStores)
 {

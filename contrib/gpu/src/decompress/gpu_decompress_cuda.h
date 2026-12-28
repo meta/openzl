@@ -15,11 +15,12 @@ extern "C" {
 #endif
 
 /**
- * @brief Creates a device that decompresses on the CUDA device that is current
- * on the calling thread when each decompression starts.
+ * @brief Creates an immutable device bound to CUDA device @p ordinal.
  *
- * The caller makes the right device current and passes streams that belong to
- * it. Creation does not access the CUDA runtime, and decompression never
+ * Setup queries hardware compute capability and CUDA runtime version for
+ * @p ordinal once without changing the calling thread's current CUDA device or
+ * loading kernel images. The caller makes @p ordinal current and passes streams
+ * that belong to @p ordinal on every decompression call. Decompression never
  * changes the current device. The CUDA runtime and driver must be version 12.8
  * or newer.
  *
@@ -46,17 +47,23 @@ extern "C" {
  * rejected wait or allocation fails the call. A rejected free leaves its block
  * allocated in the pool. Each rejected CUDA call can invalidate that capture.
  *
- * @return Pointer to new device, or NULL on error
+ * @param out Receives the new device on success, and is set to NULL on error
+ * when @p out is non-NULL.
+ * @param ordinal CUDA device ordinal to target.
+ * @return Success, `parameter_invalid` if @p out is NULL or @p ordinal is not
+ * a valid CUDA device ordinal, `allocation` on host allocation failure, or
+ * `GENERIC` if querying the CUDA device or runtime fails.
  */
-ZL_GPU_Device* ZL_GPU_Device_createCuda(void);
+ZL_Report ZL_GPU_Device_createCuda(ZL_GPU_Device** out, int ordinal);
 
 /**
  * Decompresses @p numFrames OpenZL frames with one plan. This is the CUDA
  * analogue of core `ZL_decompress`: the same as `ZL_GPU_DCtx_decompress` with
- * a new context and a device from `ZL_GPU_Device_createCuda`. Each frame can
- * be in CUDA device memory, in host memory, or in both. The decode runs on the
- * CUDA device that is current on the calling thread, is enqueued on @p stream,
- * and may still run when this function returns. The context uses the built-in
+ * a new context and a temporary device created with `ZL_GPU_Device_createCuda`
+ * for the calling thread's current CUDA device. Each frame can be in CUDA
+ * device memory, in host memory, or in both. The decode runs on the CUDA
+ * device that is current on the calling thread, is enqueued on @p stream, and
+ * may still run when this function returns. The context uses the built-in
  * per-call provider, which frees its device memory in the order of @p stream
  * before this function returns.
  *

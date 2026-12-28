@@ -25,6 +25,7 @@
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_binding.hpp"
 #include "contrib/gpu/src/codecs/tokenize/decode_tokenize_cuda.hpp"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/device/cuda_device.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
@@ -225,15 +226,14 @@ void expectDeviceRunsDecodeWithKernel(
 
 void expectDeviceRunsDecode(const std::vector<DeviceRun>& device)
 {
-    // Always exercise the portable path, even on Blackwell.
+    // Always exercise both portable and forced sector-store variants on every
+    // GPU and toolkit so the compiled portable fallback body stays verified.
     {
         SCOPED_TRACE("portable");
         ASSERT_NO_FATAL_FAILURE(expectDeviceRunsDecodeWithKernel(
                 device, tokenizeCudaKernels(false).front()));
     }
-    // Also exercise the Blackwell sector-store path when the current GPU and
-    // loaded image support it (including the 7-byte shifted lookahead offsets).
-    if (tokenizeSectorStoresAvailable()) {
+    {
         SCOPED_TRACE("sector_stores");
         for (const auto& run : device) {
             run.resetOutput();
@@ -921,14 +921,21 @@ void expectShortPathDecodes(
             count * sizeof(TokenizeRange),
             cudaMemcpyHostToDevice));
     const CudaStream stream;
-    if (tokenizeSectorStoresAvailable()) {
-        launchTokenizeRuns<true>(ranges_d.get(), count, stream.get(), path);
-    } else {
-        launchTokenizeRuns<false>(ranges_d.get(), count, stream.get(), path);
-    }
-    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-    for (const auto& run : deviceRuns) {
-        run.expectOriginalBytes();
+    for (const bool sectorStores : { false, true }) {
+        SCOPED_TRACE(sectorStores ? "sector_stores" : "portable");
+        for (const auto& run : deviceRuns) {
+            run.resetOutput();
+        }
+        if (sectorStores) {
+            launchTokenizeRuns<true>(ranges_d.get(), count, stream.get(), path);
+        } else {
+            launchTokenizeRuns<false>(
+                    ranges_d.get(), count, stream.get(), path);
+        }
+        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        for (const auto& run : deviceRuns) {
+            run.expectOriginalBytes();
+        }
     }
 }
 
@@ -951,14 +958,22 @@ void expectTilePathDecodes(
             count * sizeof(TokenizeRange),
             cudaMemcpyHostToDevice));
     const CudaStream stream;
-    if (tokenizeSectorStoresAvailable()) {
-        launchTokenizeTiles<true>(ranges_d.get(), count, stream.get(), path);
-    } else {
-        launchTokenizeTiles<false>(ranges_d.get(), count, stream.get(), path);
-    }
-    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
-    for (const auto& run : deviceRuns) {
-        run.expectOriginalBytes();
+    for (const bool sectorStores : { false, true }) {
+        SCOPED_TRACE(sectorStores ? "sector_stores" : "portable");
+        for (const auto& run : deviceRuns) {
+            run.resetOutput();
+        }
+        if (sectorStores) {
+            launchTokenizeTiles<true>(
+                    ranges_d.get(), count, stream.get(), path);
+        } else {
+            launchTokenizeTiles<false>(
+                    ranges_d.get(), count, stream.get(), path);
+        }
+        ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        for (const auto& run : deviceRuns) {
+            run.expectOriginalBytes();
+        }
     }
 }
 
@@ -1122,19 +1137,20 @@ TEST(DecodeTokenizeCudaTest, LaunchSelectsCurrentDeviceAndKeepsPendingCudaError)
     const auto decodeOnCurrentDevice = [&]() {
         const DeviceRun run{ data, { 7, 7, 0 } };
         const BoundCodecRun bound = run.bound();
-        std::vector<DecodeShard> shards;
-        ASSERT_FALSE(ZL_isError(
-                device->chooseDecodeShards({ &bound.info, 1 }, shards)));
-        ASSERT_EQ(shards.size(), 1u);
         const CudaStream native;
         std::optional<Stream> stream;
         ASSERT_FALSE(ZL_isError(device->wrapStream(native.get(), stream)));
+        ASSERT_TRUE(stream.has_value());
+        const auto& tokenizeKernels =
+                stream->kernelTable()
+                        .decode[ZL_StandardTransformID_tokenize_numeric];
+        ASSERT_FALSE(tokenizeKernels.empty());
         const auto failure_d = deviceAlloc<uint64_t>(1);
         ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
         ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
         const ZL_Report res = testkit::launchRuns(
                 *stream,
-                *shards.front().kernel,
+                tokenizeKernels.front(),
                 { &bound, 1 },
                 testkit::withUnreadFrameStatuses(failure_d.get()));
         EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
@@ -1160,6 +1176,50 @@ TEST(DecodeTokenizeCudaTest, LaunchSelectsCurrentDeviceAndKeepsPendingCudaError)
         } guard{ restoreDevice };
         ASSERT_NO_FATAL_FAILURE(decodeOnCurrentDevice());
     }
+}
+
+TEST(DecodeTokenizeCudaTest, SelectsSectorStoresOnlyForCompatibleTargetAndBuild)
+{
+    const auto portable = tokenizeCudaKernels(false);
+    const auto sector   = tokenizeCudaKernels(true);
+
+    const bool builtForSm100 = tokenizeSectorStoresBuiltFor(10, 0);
+    const bool builtForSm103 = tokenizeSectorStoresBuiltFor(10, 3);
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
+    EXPECT_EQ(builtForSm100, cudaBuildSupportsMinArch(1000, 10, 0));
+    EXPECT_EQ(builtForSm103, cudaBuildSupportsMinArch(1000, 10, 3));
+#else
+    EXPECT_FALSE(builtForSm100);
+    EXPECT_FALSE(builtForSm103);
+#endif
+    EXPECT_FALSE(tokenizeSectorStoresBuiltFor(8, 0));
+    EXPECT_FALSE(tokenizeSectorStoresBuiltFor(9, 0));
+
+    EXPECT_EQ(tokenizeCudaKernels().data(), portable.data());
+    EXPECT_EQ(
+            tokenizeCudaKernels(CudaTarget{ 8, 0, 13000 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            tokenizeCudaKernels(CudaTarget{ 9, 0, 13000 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            tokenizeCudaKernels(CudaTarget{ 10, 0, 12090 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            tokenizeCudaKernels(CudaTarget{ 10, 0, 13000 }).data(),
+            builtForSm100 ? sector.data() : portable.data());
+    EXPECT_EQ(
+            tokenizeCudaKernels(CudaTarget{ 10, 3, 13030 }).data(),
+            builtForSm103 ? sector.data() : portable.data());
+
+    // A pending CUDA error does not block probing and is preserved.
+    const bool expectedPreferred =
+            tokenizeSectorStoresPreferredOnCurrentDevice();
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    const bool preferredWhilePending =
+            tokenizeSectorStoresPreferredOnCurrentDevice();
+    EXPECT_EQ(preferredWhilePending, expectedPreferred);
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 }
 
 TEST(DecodeTokenizeCudaTest, RejectsTruncatedDescriptorBufferBeforeCountCheck)

@@ -108,6 +108,7 @@ cpp_library(
     ],
     exported_deps = [
         "../../common:codec_decode_execution",
+        "../../common:cuda_target",
         ":zstd_frame",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],

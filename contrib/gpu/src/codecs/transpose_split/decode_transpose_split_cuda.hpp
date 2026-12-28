@@ -7,9 +7,9 @@
 #pragma once
 
 #include <cstddef>
-#include <optional>
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
@@ -23,11 +23,14 @@ TransposeSplitLaunch planDescribedTransposeSplitLaunch(
         poly::span<const std::byte> descriptors_h,
         bool wideStores);
 
-/// Probes an ordinal at stream binding. No value means the probe failed.
-std::optional<bool> queryTransposeSplitWideStores(int ordinal);
-
-/// Capability for callers that launch this codec directly.
+/// Whether the current CUDA device and compile-time build configuration prefer
+/// wide stores for callers that launch this codec directly. Does not inspect
+/// which cubin or PTX image the driver loads.
 bool transposeSplitWideStoresOnCurrentDevice();
+
+/// CUDA callbacks specialized for @p target.
+poly::span<const DecodeKernel> transposeSplitCudaKernels(
+        const CudaTarget& target = {});
 
 /// CUDA callbacks specialized for the capability selected by the caller.
 poly::span<const DecodeKernel> transposeSplitCudaKernels(bool wideStores);

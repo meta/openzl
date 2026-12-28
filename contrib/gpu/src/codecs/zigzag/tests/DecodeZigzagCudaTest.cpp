@@ -49,7 +49,8 @@ const DecodeKernel& kernelForWidth(size_t eltWidth)
         default:
             throw std::runtime_error("unexpected zigzag width");
     }
-    for (const DecodeKernel& kernel : zigzagCudaKernels()) {
+    const auto kernels = zigzagCudaKernels();
+    for (const DecodeKernel& kernel : kernels) {
         if (kernel.name == name) {
             return kernel;
         }

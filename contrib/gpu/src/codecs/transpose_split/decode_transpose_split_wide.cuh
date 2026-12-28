@@ -19,4 +19,9 @@ void launchWideTransposeSplit8(
         TransposeSplitDescriptors descriptors,
         cudaStream_t stream);
 
+/// Whether this translation unit's compile-time build configuration prefers
+/// wide stores for `(major, minor)` (CUDA 12.9+ and `__CUDA_ARCH_LIST__`).
+/// Makes no CUDA calls and does not inspect which image the driver loads.
+bool transposeSplitWideBuiltFor(int major, int minor) noexcept;
+
 } // namespace openzl::gpu::detail

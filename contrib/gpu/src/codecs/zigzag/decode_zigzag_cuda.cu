@@ -15,6 +15,7 @@
 #include "contrib/gpu/src/codecs/zigzag/decode_zigzag_binding.hpp"
 #include "contrib/gpu/src/codecs/zigzag/zigzag.hpp"
 #include "contrib/gpu/src/common/cuda_launch.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
 
 namespace openzl::gpu {
@@ -1638,8 +1639,9 @@ struct ZigzagCudaKernel {
 
 } // namespace
 
-poly::span<const DecodeKernel> zigzagCudaKernels()
+poly::span<const DecodeKernel> zigzagCudaKernels(const CudaTarget& target)
 {
+    (void)target;
     static constexpr std::array<DecodeKernel, 4> kKernels = {
         ZigzagCudaKernel<uint8_t>::makeKernel(),
         ZigzagCudaKernel<uint16_t>::makeKernel(),

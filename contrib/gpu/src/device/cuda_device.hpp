@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "contrib/gpu/src/codecs/zstd/zstd_frame.hpp"
+#include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/device/device.hpp"
 
 namespace openzl::gpu {
@@ -25,13 +26,15 @@ struct CudaDeviceOptions {
 };
 
 /**
- * Creates a device that runs on the CUDA device that is current on the calling
- * thread when each operation starts.
+ * Creates an immutable device bound to CUDA device @p ordinal.
  *
- * The caller makes the right device current and passes streams that belong to
- * it. Creation and destruction do not access the CUDA runtime. Operations
- * never change the current device. Stream binding selects the kernel table for
- * the current CUDA device.
+ * Queries hardware compute capability and CUDA runtime version for @p ordinal
+ * once during setup and selects the device's immutable kernel table from those
+ * facts. Never calls @c cudaSetDevice and never loads kernel images during
+ * setup. Destruction does not access the CUDA runtime.
+ *
+ * On every operation, the caller must have CUDA device @p ordinal current on
+ * the calling thread and pass streams belonging to @p ordinal.
  *
  * All devices of the process share one private memory pool for each CUDA
  * device. The first allocation on a CUDA device creates its pool, and the
@@ -45,7 +48,21 @@ struct CudaDeviceOptions {
  *
  * The CUDA runtime and driver must be version 12.8 or newer.
  *
- * @returns The device, or nullptr if allocation fails.
+ * @returns The device, @c parameter_invalid if @p ordinal is not a valid CUDA
+ * device ordinal, @c allocation if host allocation fails, or @c GENERIC if
+ * querying CUDA device attributes or runtime version fails.
+ */
+Result<std::unique_ptr<Device>> makeCudaDevice(
+        int ordinal,
+        const CudaDeviceOptions& options = {});
+
+/**
+ * Convenience helper for tests and callers that want an immutable device for
+ * the calling thread's current CUDA device at creation time.
+ *
+ * Queries @c cudaGetDevice once and delegates to @c makeCudaDevice.
+ *
+ * @returns The device, or nullptr on error.
  */
 std::unique_ptr<Device> makeCurrentCudaDevice(
         const CudaDeviceOptions& options = {});

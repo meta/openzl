@@ -3,6 +3,7 @@
 #pragma once
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
@@ -17,6 +18,7 @@ namespace openzl::gpu {
  * `isBrokenFrameCode` classifies corrupt frames as broken rather than CPU
  * fallback).
  */
-poly::span<const DecodeKernel> divideByCudaKernels();
+poly::span<const DecodeKernel> divideByCudaKernels(
+        const CudaTarget& target = {});
 
 } // namespace openzl::gpu
