@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 
 #include "openzl/common/assertion.h" // ZS_REQUIRE_,
 #include "openzl/zl_compressor.h" // ZL_Compressor_create, ZS2_Compressor_compress, ZS2_Compressor_compressBound
@@ -13,7 +14,7 @@
 // Move to utils.cpp file
 static std::string readFile(const std::string& path)
 {
-    std::ifstream file(path);
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         throw std::runtime_error("Failed to open file: " + path);
     }
@@ -93,6 +94,16 @@ int main(int argc, char* argv[])
             rawInput.data(),
             rawInput.size(),
             ZL_GRAPH_ZSTD);
+    std::ofstream outputFile(outputPath, std::ios::binary);
+    if (!outputFile.is_open()) {
+        free(dstBuff);
+        throw std::runtime_error("Failed to open output file: " + outputPath);
+    }
+    outputFile.write(static_cast<const char*>(dstBuff), compressedSize);
+    if (!outputFile) {
+        free(dstBuff);
+        throw std::runtime_error("Failed to write output file: " + outputPath);
+    }
     free(dstBuff);
     std::cout << "uncompressed size: " << (float)rawInput.size() << " bytes\n"
               << "compressed size: " << compressedSize << " bytes\n"
