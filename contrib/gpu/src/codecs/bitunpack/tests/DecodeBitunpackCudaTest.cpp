@@ -146,7 +146,8 @@ uint64_t failureWordOf(const DevicePtr<uint64_t>& failure_d)
 
 const DecodeKernel& bitunpackKernel()
 {
-    for (const DecodeKernel& kernel : bitunpackCudaKernels()) {
+    const auto kernels = bitunpackCudaKernels();
+    for (const DecodeKernel& kernel : kernels) {
         if (std::string(kernel.name) == "bitunpack.cuda") {
             return kernel;
         }

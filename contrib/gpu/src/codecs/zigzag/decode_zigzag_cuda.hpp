@@ -3,6 +3,7 @@
 #pragma once
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
@@ -16,6 +17,6 @@ namespace openzl::gpu {
  * batch-sized warp tiles depending on the batch shape, and handles arbitrary
  * byte offsets on both inputs and outputs.
  */
-poly::span<const DecodeKernel> zigzagCudaKernels();
+poly::span<const DecodeKernel> zigzagCudaKernels(const CudaTarget& target = {});
 
 } // namespace openzl::gpu

@@ -24,6 +24,7 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_launch.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
 
 namespace openzl::gpu {
@@ -1459,8 +1460,10 @@ constexpr DecodeKernel makeOptimizedDecodeKernel()
 
 } // namespace
 
-poly::span<const DecodeKernel> floatDeconstructCudaKernels()
+poly::span<const DecodeKernel> floatDeconstructCudaKernels(
+        const CudaTarget& target)
 {
+    (void)target;
     static constexpr DecodeKernel kKernels[] = {
         makeBf16DecodeKernel(),
         makeOptimizedDecodeKernel<F32AlignedOp, F32SkewedOp>(),

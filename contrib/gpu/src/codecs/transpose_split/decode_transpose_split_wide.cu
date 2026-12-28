@@ -11,6 +11,7 @@
 #include <cuda_pipeline.h>
 
 #include "contrib/gpu/src/common/cuda_launch.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 
 namespace openzl::gpu::detail {
 namespace {
@@ -230,6 +231,17 @@ void launchWideTransposeSplit8(
             stream,
             descriptors,
             launch.blockTileShift));
+}
+
+bool transposeSplitWideBuiltFor(int major, int minor) noexcept
+{
+#if CUDART_VERSION >= 12090
+    return cudaBuildSupportsMinArch(1000, major, minor);
+#else
+    (void)major;
+    (void)minor;
+    return false;
+#endif
 }
 
 } // namespace openzl::gpu::detail

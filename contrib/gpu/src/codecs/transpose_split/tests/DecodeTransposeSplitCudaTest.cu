@@ -17,8 +17,10 @@
 
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split.cuh"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
+#include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_wide.cuh"
 #include "contrib/gpu/src/codecs/transpose_split/tests/transpose_split_test_frames.hpp"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/zl_version.h"
 
 namespace openzl::gpu {
@@ -853,6 +855,152 @@ TEST(DecodeTransposeSplitCudaTest, ReusesWarpStoragePastTheGridCap)
             TransposeSplitPath::Staged,
             TransposeSplitSchedule::Warp,
             64);
+}
+
+TEST(DecodeTransposeSplitCudaTest,
+     SelectsWideStoresOnlyForCompatibleTargetAndBuild)
+{
+    const auto portable = transposeSplitCudaKernels(false);
+    const auto wide     = transposeSplitCudaKernels(true);
+
+    const bool builtForSm100 = detail::transposeSplitWideBuiltFor(10, 0);
+#if CUDART_VERSION >= 12090
+    EXPECT_EQ(builtForSm100, cudaBuildSupportsMinArch(1000, 10, 0));
+#else
+    EXPECT_FALSE(builtForSm100);
+#endif
+    EXPECT_FALSE(detail::transposeSplitWideBuiltFor(8, 0));
+    EXPECT_FALSE(detail::transposeSplitWideBuiltFor(9, 0));
+
+    EXPECT_EQ(transposeSplitCudaKernels().data(), portable.data());
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 8, 0, 12080 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 9, 0, 13030 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 10, 0, 12080 }).data(),
+            portable.data());
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 10, 3, 13030 }).data(),
+            portable.data());
+    const auto expectedSm100 = builtForSm100 ? wide.data() : portable.data();
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 10, 0, 12090 }).data(),
+            expectedSm100);
+    EXPECT_EQ(
+            transposeSplitCudaKernels(CudaTarget{ 10, 0, 13000 }).data(),
+            expectedSm100);
+
+    // A pending CUDA error does not block probing and is preserved.
+    const bool expectedWide = transposeSplitWideStoresOnCurrentDevice();
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    const bool wideWhilePending = transposeSplitWideStoresOnCurrentDevice();
+    EXPECT_EQ(wideWhilePending, expectedWide);
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
+}
+
+void expectWide8DecodeWithSchedule(
+        poly::span<const DeviceRun> runs,
+        TransposeSplitSchedule expectedSchedule,
+        bool expectTiled)
+{
+    std::vector<BoundCodecRun> bound;
+    bound.reserve(runs.size());
+    for (const auto& run : runs) {
+        bound.push_back(run.bound());
+    }
+    std::vector<PreparedBatch> batches;
+    ASSERT_NO_FATAL_FAILURE(
+            prepareBatches(bound, batches, /*wideStores=*/true));
+    ASSERT_EQ(batches.size(), 1u);
+    const auto& batch = batches.front();
+    const auto launch = planDescribedTransposeSplitLaunch(
+            batch.choices, batch.descriptors, /*wideStores=*/true);
+    EXPECT_EQ(launch.path, TransposeSplitPath::Wide8);
+    EXPECT_EQ(launch.schedule, expectedSchedule);
+    if (expectTiled) {
+        EXPECT_GT(launch.blockTileShift, 0u);
+        EXPECT_GT(launch.blocks, 1u);
+    } else {
+        EXPECT_EQ(launch.blockTileShift, 0u);
+    }
+    const CudaStream stream;
+    for (const auto& run : runs) {
+        run.resetOutput(stream.get());
+    }
+    const auto report = batch.launch(stream.get());
+    ASSERT_FALSE(ZL_isError(report))
+            << ZL_ErrorCode_toString(ZL_errorCode(report));
+    ZL_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    for (const auto& run : runs) {
+        run.expectOriginalBytes();
+    }
+}
+
+TEST(DecodeTransposeSplitCudaTest,
+     DecodesForcedWideStoreVariantOnWidth8BlockSchedule)
+{
+    // Unconditionally exercises the wide width-8 block kernel (including its
+    // portable fallback body on pre-SM100 GPUs and CUDA 12.8 builds) on
+    // non-tiled, single-descriptor tiled, and multi-descriptor tiled runs so
+    // nonzero tile offsets, partial final tiles, and idle tile blocks are all
+    // executed and verified.
+    const auto smallBlockData = test::encodeTransposeSplit(
+            8, kTransposeStageBytes / 8 + 1, ZL_MAX_FORMAT_VERSION, 1);
+    const auto singleDescTiledData = test::encodeTransposeSplit(
+            8, 4 * (kTransposeBlockBytes / 8) + 1, ZL_MAX_FORMAT_VERSION, 2);
+    const auto multiDescTiledData = test::encodeTransposeSplit(
+            8, kTransposeWideRangeElts + 1, ZL_MAX_FORMAT_VERSION, 3);
+    const std::array<DeviceRun, 1> smallBlockRuns{ DeviceRun(
+            smallBlockData, {}) };
+    const std::array<DeviceRun, 1> singleDescTiledRuns{ DeviceRun(
+            singleDescTiledData, {}) };
+    const std::array<DeviceRun, 1> multiDescTiledRuns{ DeviceRun(
+            multiDescTiledData, {}) };
+    ASSERT_NO_FATAL_FAILURE(expectWide8DecodeWithSchedule(
+            smallBlockRuns,
+            TransposeSplitSchedule::Block,
+            /*expectTiled=*/false));
+    ASSERT_NO_FATAL_FAILURE(expectWide8DecodeWithSchedule(
+            singleDescTiledRuns,
+            TransposeSplitSchedule::Block,
+            /*expectTiled=*/true));
+    ASSERT_NO_FATAL_FAILURE(expectWide8DecodeWithSchedule(
+            multiDescTiledRuns,
+            TransposeSplitSchedule::Block,
+            /*expectTiled=*/true));
+}
+
+TEST(DecodeTransposeSplitCudaTest,
+     DecodesForcedWideStoreVariantOnWidth8WarpSchedule)
+{
+    // Unconditionally exercises the wide width-8 warp kernel (including its
+    // portable fallback body on pre-SM100 GPUs and CUDA 12.8 builds) across
+    // tail-only, exact full-slice, and multi-slice double-buffered + tail runs.
+    const size_t stageElts  = kTransposeStageBytes / 8;
+    const auto tailOnlyData = test::encodeTransposeSplit(
+            8, stageElts / 2 + 13, ZL_MAX_FORMAT_VERSION, 1);
+    const auto oneSliceData =
+            test::encodeTransposeSplit(8, stageElts, ZL_MAX_FORMAT_VERSION, 2);
+    const auto multiSliceData = test::encodeTransposeSplit(
+            8, 3 * stageElts + 13, ZL_MAX_FORMAT_VERSION, 3);
+    const std::array<DeviceRun, 1> singleWarpRuns{ DeviceRun(
+            oneSliceData, {}) };
+    const std::array<DeviceRun, 3> multiWarpRuns{
+        DeviceRun(tailOnlyData, {}),
+        DeviceRun(oneSliceData, {}),
+        DeviceRun(multiSliceData, {}),
+    };
+    ASSERT_NO_FATAL_FAILURE(expectWide8DecodeWithSchedule(
+            singleWarpRuns,
+            TransposeSplitSchedule::Warp,
+            /*expectTiled=*/false));
+    ASSERT_NO_FATAL_FAILURE(expectWide8DecodeWithSchedule(
+            multiWarpRuns,
+            TransposeSplitSchedule::Warp,
+            /*expectTiled=*/false));
 }
 
 TEST(DecodeTransposeSplitCudaTest, ReusesBlockGridPastTheGridCap)

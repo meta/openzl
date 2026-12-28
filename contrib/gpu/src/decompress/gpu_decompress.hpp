@@ -494,10 +494,16 @@ class DCtx {
     DCtx& operator=(DCtx&&) noexcept;
     ~DCtx();
 
-    /// The device is referenced, not owned. It must outlive this context.
-    void refDevice(Device& device)
+    /**
+     * Same as @c ZL_GPU_DCtx_refDevice. Rejects changing or detaching the
+     * device while frames are prepared, keeping the current device and plan.
+     */
+    ZL_Report refDevice(Device* device);
+
+    /// Same as @c refDevice(&device).
+    ZL_Report refDevice(Device& device)
     {
-        device_ = &device;
+        return refDevice(&device);
     }
 
     /// Same as @c ZL_GPU_DCtx_refExecutor.

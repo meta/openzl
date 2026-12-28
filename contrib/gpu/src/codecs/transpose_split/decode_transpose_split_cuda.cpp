@@ -1,6 +1,8 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+//
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
@@ -11,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <optional>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -18,8 +21,11 @@
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split.cuh"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_binding.hpp"
 #include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_staged.cuh"
+#include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_wide.cuh"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/common/cuda_error.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
+#include "contrib/gpu/src/common/cuda_target_probe.hpp"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_errors.h"
@@ -396,6 +402,20 @@ poly::span<const DecodeKernel> kernels()
     return kKernels;
 }
 
+bool useWideStores(const CudaTarget& target) noexcept
+{
+#if CUDART_VERSION >= 12090
+    return target.runtimeVersion >= 12090 && target.computeCapabilityMajor == 10
+            && target.computeCapabilityMinor == 0
+            && detail::transposeSplitWideBuiltFor(
+                    target.computeCapabilityMajor,
+                    target.computeCapabilityMinor);
+#else
+    (void)target;
+    return false;
+#endif
+}
+
 } // namespace
 
 TransposeSplitLaunch planDescribedTransposeSplitLaunch(
@@ -407,40 +427,20 @@ TransposeSplitLaunch planDescribedTransposeSplitLaunch(
             choices, inspectDescriptors(descriptors_h, choices), wideStores);
 }
 
-std::optional<bool> queryTransposeSplitWideStores(int ordinal)
+bool transposeSplitWideStoresOnCurrentDevice()
 {
 #if CUDART_VERSION >= 12090
-    int runtime, major, minor;
-    if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) {
-        return std::nullopt;
-    }
-    if (runtime < 12090) {
-        return false;
-    }
-    if (cudaDeviceGetAttribute(
-                &major, cudaDevAttrComputeCapabilityMajor, ordinal)
-                != cudaSuccess
-        || cudaDeviceGetAttribute(
-                   &minor, cudaDevAttrComputeCapabilityMinor, ordinal)
-                != cudaSuccess) {
-        return std::nullopt;
-    }
-    return major == 10 && minor == 0;
+    const std::optional<CudaTarget> target = probeCurrentCudaTarget();
+    return target.has_value() && useWideStores(*target);
 #else
-    (void)ordinal;
     return false;
 #endif
 }
 
-bool transposeSplitWideStoresOnCurrentDevice()
+poly::span<const DecodeKernel> transposeSplitCudaKernels(
+        const CudaTarget& target)
 {
-#if CUDART_VERSION >= 12090
-    int ordinal;
-    return cudaGetDevice(&ordinal) == cudaSuccess
-            && queryTransposeSplitWideStores(ordinal).value_or(false);
-#else
-    return false;
-#endif
+    return transposeSplitCudaKernels(useWideStores(target));
 }
 
 poly::span<const DecodeKernel> transposeSplitCudaKernels(bool allowWideStores)

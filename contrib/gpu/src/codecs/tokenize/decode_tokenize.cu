@@ -11,13 +11,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 
 #include "contrib/gpu/src/common/cuda_error.cuh"
+#include "contrib/gpu/src/common/cuda_target.hpp"
+#include "contrib/gpu/src/common/cuda_target_probe.hpp"
 
 namespace openzl::gpu {
 namespace {
@@ -1501,44 +1503,25 @@ auto tokenizeTiledKernel(TokenizeTilePath path)
 
 } // namespace
 
-bool tokenizeSectorStoresAvailable()
+bool tokenizeSectorStoresBuiltFor(int major, int minor) noexcept
 {
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13
-    int device = 0;
-    ZL_CUDA_CHECK(cudaGetDevice(&device));
-    // Cache per device ordinal: hardware compute capability and the loaded
-    // binary's compiled PTX version stay fixed for the process lifetime.
-    constexpr int kCachedDevices = 64;
-    static std::atomic<uint8_t> kCached[kCachedDevices];
-    if (device >= 0 && device < kCachedDevices) {
-        const uint8_t state = kCached[device].load(std::memory_order_relaxed);
-        if (state != 0) {
-            return state == 2;
-        }
-    }
-    int major = 0;
-    ZL_CUDA_CHECK(cudaDeviceGetAttribute(
-            &major, cudaDevAttrComputeCapabilityMajor, device));
-    bool available = false;
-    if (major >= 10) {
-        // Guard against JIT-compiled compute_80/90 PTX running on SM 100+:
-        // sector-store code is compiled only when __CUDA_ARCH__ >= 1000.
-        cudaFuncAttributes attr{};
-        ZL_CUDA_CHECK(cudaFuncGetAttributes(
-                &attr,
-                reinterpret_cast<const void*>(
-                        decodeTokenizeRuns<true, TokenizeShortPath::generic>)));
-        available = attr.ptxVersion >= 100;
-    }
-    if (device >= 0 && device < kCachedDevices) {
-        kCached[device].store(
-                available ? uint8_t{ 2 } : uint8_t{ 1 },
-                std::memory_order_relaxed);
-    }
-    return available;
+    return cudaBuildSupportsMinArch(1000, major, minor);
 #else
+    (void)major;
+    (void)minor;
     return false;
 #endif
+}
+
+bool tokenizeSectorStoresPreferredOnCurrentDevice()
+{
+    const std::optional<CudaTarget> target = probeCurrentCudaTarget();
+    return target.has_value() && target->runtimeVersion >= 13000
+            && target->computeCapabilityMajor >= 10
+            && tokenizeSectorStoresBuiltFor(
+                    target->computeCapabilityMajor,
+                    target->computeCapabilityMinor);
 }
 
 template <bool SectorStores>
@@ -1550,12 +1533,6 @@ void launchTokenizeRuns(
 {
     if (numRuns == 0) {
         return;
-    }
-    if constexpr (SectorStores) {
-        if (!tokenizeSectorStoresAvailable()) {
-            launchTokenizeRuns<false>(runs_d, numRuns, stream, path);
-            return;
-        }
     }
     const unsigned runsPerBlock =
             SectorStores && path == TokenizeShortPath::compactFixed2
@@ -1578,11 +1555,6 @@ void launchTokenizeRuns(
 template <bool SectorStores>
 KernelLaunchInfo tokenizeDecodeLaunchInfo(TokenizeShortPath path)
 {
-    if constexpr (SectorStores) {
-        if (!tokenizeSectorStoresAvailable()) {
-            return tokenizeDecodeLaunchInfo<false>(path);
-        }
-    }
     const auto kernel = tokenizeShortKernel<SectorStores>(path);
     return launchInfoFor(reinterpret_cast<const void*>(kernel), kThreads);
 }
@@ -1597,12 +1569,6 @@ void launchTokenizeTiles(
     if (numTiles == 0) {
         return;
     }
-    if constexpr (SectorStores) {
-        if (!tokenizeSectorStoresAvailable()) {
-            launchTokenizeTiles<false>(tiles_d, numTiles, stream, path);
-            return;
-        }
-    }
     // Sustained runs benefit from more queued work than the short path.
     constexpr uint32_t kTileGridWaves = 8;
     const auto kernel                 = tokenizeTiledKernel<SectorStores>(path);
@@ -1616,11 +1582,6 @@ void launchTokenizeTiles(
 template <bool SectorStores>
 KernelLaunchInfo tokenizeTileLaunchInfo(TokenizeTilePath path)
 {
-    if constexpr (SectorStores) {
-        if (!tokenizeSectorStoresAvailable()) {
-            return tokenizeTileLaunchInfo<false>(path);
-        }
-    }
     return launchInfoFor(
             reinterpret_cast<const void*>(
                     tokenizeTiledKernel<SectorStores>(path)),

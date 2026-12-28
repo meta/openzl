@@ -103,7 +103,10 @@ cpp_library(
         ":decode_zigzag_binding",
         ":zigzag",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        "../../common:cuda_target",
+    ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 

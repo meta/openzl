@@ -7,20 +7,29 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <utility>
 #include <vector>
 
-#include "contrib/gpu/src/codecs/transpose_split/decode_transpose_split_cuda.hpp"
-#include "contrib/gpu/src/device/cuda_capability_cache.hpp"
+#include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
+#include "contrib/gpu/src/common/cuda_target_probe.hpp"
+#include "contrib/gpu/src/common/jump_table_format.hpp"
+#include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_gather_jump_tables.cuh"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "contrib/gpu/src/device/cuda_pinned_staging_cache.hpp"
+#include "contrib/gpu/src/device/device.hpp"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
+#include "openzl/cpp/poly/Span.hpp"
+#include "openzl/zl_errors.h"
 
 static_assert(
         CUDART_VERSION >= 12080,
@@ -39,20 +48,15 @@ void clearLastError()
     (void)cudaGetLastError();
 }
 
-#if CUDART_VERSION >= 12090
-bool supportsTransposeSplitWideStores(int ordinal)
+/// Clears a CUDA error produced by this call only when the caller had no
+/// pending CUDA error beforehand. Never clears a caller error by comparing two
+/// error codes.
+void clearOwnError(cudaError_t pending) noexcept
 {
-    static auto& cache = *new detail::CudaCapabilityCache();
-    return cache.supports(ordinal, [](int device) {
-        const auto pending   = cudaPeekAtLastError();
-        const auto supported = queryTransposeSplitWideStores(device);
-        if (!supported.has_value() && cudaPeekAtLastError() != pending) {
-            clearLastError();
-        }
-        return supported;
-    });
+    if (pending == cudaSuccess && cudaPeekAtLastError() != cudaSuccess) {
+        clearLastError();
+    }
 }
-#endif
 
 ZL_Report copyToHostOnCurrentDevice(
         poly::span<const DeviceToHostCopy> copies,
@@ -586,66 +590,75 @@ ZL_Report gatherJumpTablesOnCurrentDevice(
     return ZL_returnSuccess();
 }
 
+bool isSpecialCudaStream(cudaStream_t stream) noexcept
+{
+    return stream == nullptr || stream == cudaStreamLegacy
+            || stream == cudaStreamPerThread;
+}
+
+ZL_Report queryCudaTarget(int ordinal, CudaTarget& target)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    const cudaError_t err = queryCudaTargetStatus(ordinal, target);
+    if (err != cudaSuccess) {
+        ZL_ERR_IF(
+                err == cudaErrorInvalidDevice,
+                parameter_invalid,
+                "Invalid CUDA device ordinal %d: %s",
+                ordinal,
+                cudaGetErrorString(err));
+        ZL_ERR(GENERIC,
+               "Querying CUDA device %d failed: %s",
+               ordinal,
+               cudaGetErrorString(err));
+    }
+    return ZL_returnSuccess();
+}
+
 class CudaDevice final : public Device {
    public:
-    explicit CudaDevice(const CudaDeviceOptions& options)
-            : Device(cudaKernelTable(options)), options_(options)
+    CudaDevice(int ordinal, DeviceKernelTable kernels) noexcept
+            : Device(std::move(kernels)), ordinal_(ordinal)
     {
     }
 
    protected:
-    ZL_Report doBindStream(void* native, const DeviceKernelTable*& kernels)
-            override
+    ZL_Report doBindStream(void* native, const DeviceKernelTable*&) override
     {
-        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-        int ordinal = 0;
-        if (native != nullptr) {
-            ZL_ERR_IF_ERR(checkStreamDevice(
-                    static_cast<cudaStream_t>(native), ordinal));
-        }
-#if CUDART_VERSION >= 12090
-        if (native == nullptr) {
-            const auto pending = cudaPeekAtLastError();
-            if (cudaGetDevice(&ordinal) != cudaSuccess) {
-                if (cudaPeekAtLastError() != pending) {
-                    clearLastError();
-                }
-                return ZL_returnSuccess();
-            }
-        }
-        try {
-            if (supportsTransposeSplitWideStores(ordinal)) {
-                const DeviceKernelTable* wide =
-                        wideKernelsPtr_.load(std::memory_order_acquire);
-                if (wide == nullptr) {
-                    const std::lock_guard<std::mutex> lock(wideKernelsMutex_);
-                    wide = wideKernelsPtr_.load(std::memory_order_relaxed);
-                    if (wide == nullptr) {
-                        wideKernels_ =
-                                std::make_unique<const DeviceKernelTable>(
-                                        cudaKernelTable(options_, true));
-                        wide = wideKernels_.get();
-                        wideKernelsPtr_.store(wide, std::memory_order_release);
-                    }
-                }
-                kernels = wide;
-            }
-        } catch (const std::bad_alloc&) {
-            // The baseline table decodes every run, so keep it on OOM.
-        }
-#else
-        (void)kernels;
-#endif
-        return ZL_returnSuccess();
+        return checkStreamDevice(
+                static_cast<cudaStream_t>(native),
+                ordinal_,
+                cudaPeekAtLastError());
     }
 
-    static ZL_Report checkStreamDevice(cudaStream_t stream, int& currentDevice)
+    static ZL_Report checkStreamDevice(
+            cudaStream_t stream,
+            int expectedOrdinal,
+            cudaError_t pending)
     {
         ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        int currentDevice           = 0;
+        const cudaError_t devResult = cudaGetDevice(&currentDevice);
+        if (devResult != cudaSuccess) {
+            clearOwnError(pending);
+            ZL_ERR(GENERIC,
+                   "cudaGetDevice failed: %s",
+                   cudaGetErrorString(devResult));
+        }
+        ZL_ERR_IF_NE(
+                currentDevice,
+                expectedOrdinal,
+                parameter_invalid,
+                "The device targets CUDA device %d, but device %d is current",
+                expectedOrdinal,
+                currentDevice);
+        if (isSpecialCudaStream(stream)) {
+            return ZL_returnSuccess();
+        }
         int streamDevice         = 0;
         cudaError_t const result = cudaStreamGetDevice(stream, &streamDevice);
         if (result != cudaSuccess) {
-            clearLastError();
+            clearOwnError(pending);
             // Other failures, such as a driver older than CUDA 12.8, are not
             // the caller's stream.
             ZL_ERR_IF(
@@ -658,17 +671,14 @@ class CudaDevice final : public Device {
                    "cudaStreamGetDevice failed: %s",
                    cudaGetErrorString(result));
         }
-        if (cudaGetDevice(&currentDevice) != cudaSuccess) {
-            clearLastError();
-            ZL_ERR(GENERIC, "cudaGetDevice failed");
-        }
         ZL_ERR_IF_NE(
                 streamDevice,
-                currentDevice,
+                expectedOrdinal,
                 parameter_invalid,
-                "The stream belongs to device %d, but device %d is current",
+                "The stream belongs to device %d, but the device targets "
+                "device %d",
                 streamDevice,
-                currentDevice);
+                expectedOrdinal);
         return ZL_returnSuccess();
     }
 
@@ -689,8 +699,8 @@ class CudaDevice final : public Device {
             FailureOutputs failure,
             void* native) override
     {
-        // Clears only an error that the batch set. An error that the caller
-        // left pending before the call stays for the caller.
+        // Clears an error that the batch set only when the caller left no
+        // error pending before the call.
         cudaError_t const pending = cudaPeekAtLastError();
         ZL_Report const result    = Device::doLaunchBatch(
                 kernel,
@@ -700,9 +710,7 @@ class CudaDevice final : public Device {
                 scratchBytes,
                 failure,
                 native);
-        if (cudaPeekAtLastError() != pending) {
-            clearLastError();
-        }
+        clearOwnError(pending);
         return result;
     }
 
@@ -787,9 +795,7 @@ class CudaDevice final : public Device {
                 failure.reports_d,
                 static_cast<cudaStream_t>(native));
         if (result != cudaSuccess) {
-            if (cudaPeekAtLastError() != pending) {
-                clearLastError();
-            }
+            clearOwnError(pending);
             ZL_ERR(GENERIC,
                    "Initializing CUDA decode statuses failed: %s",
                    cudaGetErrorString(result));
@@ -811,9 +817,7 @@ class CudaDevice final : public Device {
                 failure.reports_d,
                 static_cast<cudaStream_t>(native));
         if (result != cudaSuccess) {
-            if (cudaPeekAtLastError() != pending) {
-                clearLastError();
-            }
+            clearOwnError(pending);
             ZL_ERR(GENERIC,
                    "Finishing CUDA decode statuses failed: %s",
                    cudaGetErrorString(result));
@@ -835,24 +839,40 @@ class CudaDevice final : public Device {
     }
 
    private:
-    [[maybe_unused]] const CudaDeviceOptions options_;
-#if CUDART_VERSION >= 12090
-    std::mutex wideKernelsMutex_;
-    std::atomic<const DeviceKernelTable*> wideKernelsPtr_{ nullptr };
-    std::unique_ptr<const DeviceKernelTable> wideKernels_;
-#endif
+    const int ordinal_;
 };
 
 } // namespace
 
+Result<std::unique_ptr<Device>> makeCudaDevice(
+        int ordinal,
+        const CudaDeviceOptions& options)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    CudaTarget target{};
+    ZL_ERR_IF_ERR(queryCudaTarget(ordinal, target));
+    try {
+        std::unique_ptr<Device> device = std::make_unique<CudaDevice>(
+                ordinal, cudaKernelTable(options, target));
+        return device;
+    } catch (const std::bad_alloc&) {
+        ZL_ERR(allocation, "CUDA device allocation failed");
+    }
+}
+
 std::unique_ptr<Device> makeCurrentCudaDevice(const CudaDeviceOptions& options)
 {
-    // The constructor builds the kernel table, which can throw.
-    try {
-        return std::make_unique<CudaDevice>(options);
-    } catch (const std::bad_alloc&) {
+    const cudaError_t pending = cudaPeekAtLastError();
+    int ordinal               = 0;
+    if (cudaGetDevice(&ordinal) != cudaSuccess) {
+        clearOwnError(pending);
         return nullptr;
     }
+    Result<std::unique_ptr<Device>> created = makeCudaDevice(ordinal, options);
+    if (created.isError()) {
+        return nullptr;
+    }
+    return std::move(created).value();
 }
 
 } // namespace openzl::gpu

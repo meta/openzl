@@ -89,6 +89,7 @@ cpp_library(
         "../../common:codec_decode_execution",
         "../../common:cuda_launch",
         "../../common:cuda_raii",
+        "../../common:cuda_target",
         ":float_deconstruct_bf16",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],

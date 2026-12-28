@@ -15,6 +15,7 @@
 #include "contrib/gpu/src/codecs/divide_by/divide_by.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/common/codec_decode_planning.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_errors.h"
@@ -196,8 +197,9 @@ ZL_Report launchRuns(
 
 } // namespace
 
-poly::span<const DecodeKernel> divideByCudaKernels()
+poly::span<const DecodeKernel> divideByCudaKernels(const CudaTarget& target)
 {
+    (void)target;
     static constexpr DecodeKernel kKernels[] = {
         { .name     = kName,
           .accepts  = isDivideByCodecRun,

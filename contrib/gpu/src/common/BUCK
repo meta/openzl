@@ -122,6 +122,24 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Generic CUDA hardware and runtime facts passed to codec kernel factories.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_target",
+    headers = relative_headers(["cuda_target.hpp"]),
+    header_namespace = "",
+)
+
+# Pending-error-safe probes of CUDA compute capability and runtime version.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_target_probe",
+    headers = relative_headers(["cuda_target_probe.hpp"]),
+    header_namespace = "",
+    exported_deps = [":cuda_target"],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # Device bit operations, like OpenZL's shared/bits.h.
 cpp_library(
     # @autodeps-skip

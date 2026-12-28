@@ -578,6 +578,88 @@ TEST(GpuDecompressEndToEndTest, FramesRejectAFrameWithoutACopy)
     EXPECT_EQ(frameStatus, 0xffffffffu);
 }
 
+std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)>
+createCurrentPublicCudaDevice()
+{
+    int ordinal = 0;
+    ZL_CUDA_CHECK(cudaGetDevice(&ordinal));
+    ZL_GPU_Device* raw  = nullptr;
+    const ZL_Report res = ZL_GPU_Device_createCuda(&raw, ordinal);
+    EXPECT_FALSE(ZL_isError(res)) << ZL_ErrorCode_toString(ZL_errorCode(res));
+    return { raw, &ZL_GPU_Device_free };
+}
+
+TEST(GpuDecompressEndToEndTest,
+     CreateCudaDeviceValidatesArgumentsAndSharesAcrossContexts)
+{
+    int count   = 0;
+    int ordinal = 0;
+    ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
+    ZL_CUDA_CHECK(cudaGetDevice(&ordinal));
+    ASSERT_GT(count, 0);
+
+    // Null output pointer returns parameter_invalid.
+    EXPECT_EQ(
+            ZL_errorCode(ZL_GPU_Device_createCuda(nullptr, ordinal)),
+            ZL_ErrorCode_parameter_invalid);
+
+    // Invalid ordinal sets *out = nullptr and returns parameter_invalid without
+    // leaking a CUDA error.
+    for (const int badOrdinal : { -1, count }) {
+        ZL_GPU_Device* out = reinterpret_cast<ZL_GPU_Device*>(uintptr_t{ 1 });
+        EXPECT_EQ(
+                ZL_errorCode(ZL_GPU_Device_createCuda(&out, badOrdinal)),
+                ZL_ErrorCode_parameter_invalid);
+        EXPECT_EQ(out, nullptr);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+
+    // Two independent contexts share one immutable ZL_GPU_Device.
+    const auto device = createCurrentPublicCudaDevice();
+    ASSERT_NE(device, nullptr);
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> first{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> second{
+        ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
+    };
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(first.get(), device.get())));
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(second.get(), device.get())));
+
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string inputA(16384, 'a');
+    const std::string inputB(24576, 'b');
+    const std::string frameA = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(inputA.data(), inputA.size()));
+    const std::string frameB = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(inputB.data(), inputB.size()));
+    const CudaStream streamA;
+    const CudaStream streamB;
+    ZL_ErrorCode codeA         = ZL_ErrorCode_no_error;
+    ZL_ErrorCode codeB         = ZL_ErrorCode_no_error;
+    const std::string decodedA = testkit::decompressOnGpuWithDCtx(
+            first.get(), streamA.get(), frameA, inputA.size(), codeA);
+    const std::string decodedB = testkit::decompressOnGpuWithDCtx(
+            second.get(), streamB.get(), frameB, inputB.size(), codeB);
+    ASSERT_EQ(codeA, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(codeA);
+    ASSERT_EQ(codeB, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(codeB);
+    EXPECT_EQ(decodedA, inputA);
+    EXPECT_EQ(decodedB, inputB);
+
+    // Null dctx fails refDevice; null device detaches an idle context.
+    EXPECT_EQ(
+            ZL_errorCode(ZL_GPU_DCtx_refDevice(nullptr, device.get())),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(second.get(), nullptr)));
+}
+
 TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
 {
     // One context decodes two frames on a device from
@@ -595,11 +677,11 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
     const std::vector<std::string> inputs{ pattern(70000, 7),
                                            pattern(30000, 5) };
     const CudaStream stream;
-    ZL_GPU_Device* const device = ZL_GPU_Device_createCuda();
+    const auto device = createCurrentPublicCudaDevice();
     ASSERT_NE(device, nullptr);
     ZL_GPU_DCtx* const dctx = ZL_GPU_DCtx_create();
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx, device);
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx, device.get())));
 
     for (const std::string& input : inputs) {
         const std::string frame = testkit::makeFrameWithGraph(
@@ -615,7 +697,6 @@ TEST(GpuDecompressEndToEndTest, DecodesTwoFramesWithOneDCtx)
         EXPECT_EQ(decoded, input);
     }
     ZL_GPU_DCtx_free(dctx);
-    ZL_GPU_Device_free(device);
 }
 
 /// A stored frame of @p input, as host bytes.
@@ -857,9 +938,7 @@ ZL_Report decodeHostFrameWithDCtx(
     const ZL_GPU_Frame source{ .src_d   = nullptr,
                                .src_h   = frame_h.data(),
                                .srcSize = frame_h.size() };
-    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
-        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
-    };
+    const auto device = createCurrentPublicCudaDevice();
     const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
         ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
     };
@@ -867,7 +946,10 @@ ZL_Report decodeHostFrameWithDCtx(
         ADD_FAILURE() << "Cannot create the device or the context";
         return ZL_returnError(ZL_ErrorCode_allocation);
     }
-    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    const ZL_Report attached = ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    if (ZL_isError(attached)) {
+        return attached;
+    }
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory);
     return ZL_GPU_DCtx_decompress(
             dctx.get(),
@@ -1363,15 +1445,13 @@ TEST(GpuDecompressEndToEndTest, FollowsTheChecksumParametersOfItsContext)
         { {}, ZL_TernaryParam_disable, 0 },
     };
     const CudaStream stream;
-    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
-        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
-    };
+    const auto device = createCurrentPublicCudaDevice();
     ASSERT_NE(device, nullptr);
     const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
         ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
     };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), device.get())));
 
     for (size_t i = 0; i < steps.size(); ++i) {
         for (const auto& [param, value] : steps[i].set) {
@@ -1421,15 +1501,14 @@ TEST(GpuDecompressEndToEndTest,
     // when one flag is off, or if any GPU status or decoded byte disagrees with
     // core's CPU decoder.
     const CudaStream stream;
-    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
-        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
-    };
+    const auto device = createCurrentPublicCudaDevice();
     ASSERT_NE(device, nullptr);
     const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> gpuDctx{
         ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
     };
     ASSERT_NE(gpuDctx, nullptr);
-    ZL_GPU_DCtx_refDevice(gpuDctx.get(), device.get());
+    ASSERT_FALSE(
+            ZL_isError(ZL_GPU_DCtx_refDevice(gpuDctx.get(), device.get())));
 
     const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpuDctx{
         ZL_DCtx_create(), &ZL_DCtx_free
@@ -1618,15 +1697,13 @@ TEST(GpuDecompressEndToEndTest,
     // frame fails planning. Fails if a call error clears parameters or a
     // planning-only failure leaks parameters into the next call.
     const CudaStream stream;
-    const std::unique_ptr<ZL_GPU_Device, decltype(&ZL_GPU_Device_free)> device{
-        ZL_GPU_Device_createCuda(), &ZL_GPU_Device_free
-    };
+    const auto device = createCurrentPublicCudaDevice();
     ASSERT_NE(device, nullptr);
     const std::unique_ptr<ZL_GPU_DCtx, decltype(&ZL_GPU_DCtx_free)> dctx{
         ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free
     };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), device.get());
+    ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), device.get())));
 
     ASSERT_FALSE(ZL_isError(ZL_GPU_DCtx_setParameter(
             dctx.get(),
@@ -2170,7 +2247,7 @@ size_t requestedDeviceBytes(
     const std::unique_ptr<Device> device = makeCurrentCudaDevice(options);
     SizeRecordingProvider memory;
     DCtx dctx;
-    dctx.refDevice(*device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(*device)));
     dctx.refMemoryProvider(&memory);
     const DevicePtr<std::byte> dst_d = deviceAlloc<std::byte>(expected.size());
     const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);

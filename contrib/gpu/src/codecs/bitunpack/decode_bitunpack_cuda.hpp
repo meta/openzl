@@ -3,6 +3,7 @@
 #pragma once
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu {
@@ -14,6 +15,7 @@ namespace openzl::gpu {
  * numeric widths (1, 2, 4, 8 bytes) and bit widths (`0..8 * eltWidth`), and
  * accepts inputs and outputs at any byte offset.
  */
-poly::span<const DecodeKernel> bitunpackCudaKernels();
+poly::span<const DecodeKernel> bitunpackCudaKernels(
+        const CudaTarget& target = {});
 
 } // namespace openzl::gpu

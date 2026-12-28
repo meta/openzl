@@ -295,13 +295,14 @@ using F16Batch  = RunBatch<F16Tag>;
 
 const DecodeKernel& kernelNamed(const char* name)
 {
-    for (const DecodeKernel& kernel : floatDeconstructCudaKernels()) {
+    const auto kernels = floatDeconstructCudaKernels();
+    for (const DecodeKernel& kernel : kernels) {
         if (std::string{ kernel.name } == name) {
             return kernel;
         }
     }
     ADD_FAILURE() << "missing kernel " << name;
-    return floatDeconstructCudaKernels().front();
+    return kernels.front();
 }
 
 const std::vector<size_t> kUnevenSizes{ 50000, 1, 200000, 12345, 7 };
@@ -346,7 +347,8 @@ TEST(DecodeFloatDeconstructCudaTest, ListsOneKernelForEachElementType)
     // Dispatch chooses kernels from floatDeconstructCudaKernels(). Fails if
     // any float_deconstruct element type is missing or renamed.
     std::vector<std::string> names;
-    for (const DecodeKernel& kernel : floatDeconstructCudaKernels()) {
+    const auto kernels = floatDeconstructCudaKernels();
+    for (const DecodeKernel& kernel : kernels) {
         names.emplace_back(kernel.name);
     }
 

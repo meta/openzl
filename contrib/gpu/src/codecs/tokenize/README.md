@@ -110,14 +110,21 @@ In the block group, each block handles one range at a time:
   at most 256 alphabet entries and a planned size of at most 4,096 elements.
 - **All other block ranges** → `decodeTokenizeTiles<SectorStores>`.
 
-`tokenize.cuda` selects `SectorStores` at launch time for the calling thread's
-current CUDA device rather than at device creation. Sector-store kernels
-require an SM 100 or newer GPU, NVCC 13 or newer, and a device image compiled
-for `sm_100` or newer. Because the default CMake configuration targets only
-`sm_80`, pass `-DCMAKE_CUDA_ARCHITECTURES=100` (or a list containing `100`,
-such as `"80;100"`) to include the Blackwell sector-store kernels; otherwise
-the launcher selects the portable path. The low-latency block launch is
-available on the portable path as well.
+`tokenizeCudaKernels(const CudaTarget&)` selects `SectorStores` once when CUDA
+device creation builds the immutable kernel table. `launchTokenizeRuns` and
+`launchTokenizeTiles` launch the preselected variant without probing the
+device. Sector-store selection prefers `SectorStores = true` when the target
+reports SM 100 or newer, CUDA runtime 13 or newer, and the tokenize CUDA
+translation unit compiled with NVCC 13 or newer and a qualifying SM 100+
+virtual architecture (`<=` target SM) in `__CUDA_ARCH_LIST__`. Selection does
+not inspect which cubin or PTX image the CUDA driver loads; if a mixed-arch
+build JIT-compiles an older PTX image, the `SectorStores = true` instantiation
+executes its portable device fallback and produces identical decoded bytes.
+Because the default CMake configuration targets only `sm_80`, pass
+`-DCMAKE_CUDA_ARCHITECTURES=100` (or a list containing `100`, such as
+`"80;100"`) to include the Blackwell sector-store kernels; otherwise setup
+selects the portable path. The low-latency block launch is available on the
+portable path as well.
 
 ## 3. Inside the launch: aligned and fallback gathers
 

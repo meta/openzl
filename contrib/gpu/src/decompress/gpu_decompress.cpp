@@ -2689,6 +2689,17 @@ std::optional<ZL_DParam> toCoreDParam(DParam param) noexcept
 
 } // namespace
 
+ZL_Report DCtx::refDevice(Device* device)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (prepared_ != nullptr && device != device_) {
+        ZL_ERR(parameter_invalid,
+               "Cannot change or detach device while frames are prepared");
+    }
+    device_ = device;
+    return ZL_returnSuccess();
+}
+
 ZL_Report DCtx::setParameter(DParam param, int value)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -3074,9 +3085,17 @@ extern "C" void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx)
     delete dctx;
 }
 
-extern "C" void ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device)
+extern "C" ZL_Report ZL_GPU_DCtx_refDevice(
+        ZL_GPU_DCtx* dctx,
+        ZL_GPU_Device* device)
 {
-    dctx->dctx.refDevice(*device->device);
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_NULL(dctx, parameter_invalid);
+    if (device == nullptr) {
+        return dctx->dctx.refDevice(nullptr);
+    }
+    ZL_ERR_IF_NULL(device->device.get(), parameter_invalid);
+    return dctx->dctx.refDevice(device->device.get());
 }
 
 extern "C" void ZL_GPU_DCtx_refExecutor(

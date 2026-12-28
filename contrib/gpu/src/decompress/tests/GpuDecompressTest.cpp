@@ -474,7 +474,7 @@ OneFrameOutcome decodeOneFrame(
     const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
     OneFrameOutcome outcome;
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
     outcome.result = dctx.decompress(
             { &dst_d, 1 },
             {},
@@ -784,7 +784,7 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameThatRunsPastTheAddressSpace)
     // The decoder reads a jump table from the end of a frame, so a size that
     // wraps around must fail before any read.
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     const std::byte sentinel{};
     const ZL_GPU_Frame source{
@@ -933,7 +933,7 @@ TEST(GPUDecompressTest, DCtxCopiesAStoredFrameOnItsDevice)
                     Input::refSerial(values.data(), values.size())));
     std::string decoded(values.size(), '\0');
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     const ZL_GPU_Frame source{
         .src_d   = src.data(),
@@ -1092,7 +1092,7 @@ TEST(GPUDecompressTest, DCtxDecodesAFrameThatHasOnlyAHostCopy)
         .srcSize = frame.size(),
     };
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
     size_t dstSize = 0;
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
@@ -1130,7 +1130,7 @@ TEST(GPUDecompressTest, DCtxPlansFromTheHostCopyAndDecodesTheDeviceCopy)
         .srcSize = frame.size(),
     };
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result           = dctx.decompress(
@@ -1195,7 +1195,7 @@ TEST(GPUDecompressTest, DCtxWritesStatusesWhenItRejectsEveryFrame)
     uint64_t failure        = 3;
     CountingDevice device{ {}, true };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
                                       .frameStatuses_d = statuses,
@@ -1261,7 +1261,7 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameAndDecodesTheOthers)
     std::vector<uint32_t> cpuFallback(5, 9);
     uint64_t failure = 0;
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
                                       .frameStatuses_d = statuses.data(),
@@ -1320,7 +1320,7 @@ TEST(GPUDecompressTest, DCtxUploadsAdjacentHostFramesInOneCopy)
     };
     CountingDevice device;
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -1361,7 +1361,7 @@ std::vector<std::string> decodeHostFrames(
                 reinterpret_cast<std::byte*>(output.data()), output.size());
     }
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
     uint64_t failure = 0;
     std::vector<uint32_t> statuses(srcs.size(), UINT32_MAX);
     ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
@@ -1473,7 +1473,7 @@ TEST(GPUDecompressTest, DCtxDecodesHostFramesByTheTrailerRemovalRule)
     uint64_t failure = 0;
     CountingDevice device{ {}, true };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     ZL_GPU_DecodeStatus decodeStatus{ .failure_d       = &failure,
                                       .frameStatuses_d = statuses.data(),
@@ -1503,7 +1503,7 @@ TEST(GPUDecompressTest, DCtxRejectsAFrameWithoutACopy)
                                .srcSize = 8 };
     poly::span<std::byte> dst_d{};
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result           = dctx.decompress(
@@ -1538,7 +1538,7 @@ TEST(GPUDecompressTest, DCtxDecodesEachFrameIntoItsOwnOutput)
     };
     std::vector<size_t> sizes(2);
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -1720,7 +1720,7 @@ TEST(GPUDecompressTest, DCtxDecodesWithContextsThatAnEarlierCallUsed)
     const std::vector<std::string> values{ std::string(70000, 'a'),
                                            patternOf(30000, 5) };
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     for (const std::string& value : values) {
         const std::string frame = makeStoredFrame(value);
@@ -1773,7 +1773,7 @@ TEST(GPUDecompressTest, DCtxKeepsNoDeviceMemoryBetweenCalls)
     CountingDevice device;
     {
         gpu::DCtx dctx;
-        dctx.refDevice(device);
+        EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
         for (size_t call = 1; call <= 2; ++call) {
             ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
@@ -1799,7 +1799,7 @@ TEST(GPUDecompressTest, DCtxTakesDeviceMemoryFromTheProviderThatItReferences)
     const poly::span<std::byte> dst_d{ output.data(), output.size() };
     RecordingProvider deviceMemory;
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
     dctx.refMemoryProvider(&deviceMemory);
 
     for (size_t call = 1; call <= 2; ++call) {
@@ -1830,7 +1830,7 @@ TEST(GPUDecompressTest, DCtxCallsNoProviderWhenACallNeedsNoDeviceMemory)
     };
     NoMemoryProvider deviceMemory;
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
     dctx.refMemoryProvider(&deviceMemory);
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
@@ -1886,7 +1886,7 @@ TEST(GPUDecompressTest, DCtxDecodesTwoHostFramesAndTwoDeviceFramesWithOnePlan)
             gpu::testkit::makeHostMemoryDevice(&roundTrips);
     ASSERT_NE(device, nullptr);
     gpu::DCtx dctx;
-    dctx.refDevice(*device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(*device)));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -1929,7 +1929,7 @@ TEST(GPUDecompressTest, CApiDecodesADeviceFrameAndAHostFrameWithOnePlan)
     ZL_GPU_DCtx* const dctx      = ZL_GPU_DCtx_create();
     ASSERT_NE(dctx, nullptr);
     ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
-    ZL_GPU_DCtx_refDevice(dctx, &device);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx, &device)));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result           = ZL_GPU_DCtx_decompress(
@@ -1980,7 +1980,7 @@ GpuDCtxPtr makeHostCDCtx(ZL_GPU_MemoryProvider* memory)
 {
     GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     if (dctx != nullptr) {
-        dctx->dctx.refDevice(hostDevice());
+        EXPECT_FALSE(ZL_isError(dctx->dctx.refDevice(hostDevice())));
         ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory);
     }
     return dctx;
@@ -2030,7 +2030,7 @@ TEST(GPUDecompressTest, RejectsMissingOrMismatchedArraysBeforeAnyWork)
     ZL_GPU_Device_s cDevice{ std::move(countingDevice) };
     const GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice)));
 
     ZL_Report const nullStatus = ZL_GPU_DCtx_decompress(
             dctx.get(),
@@ -2090,7 +2090,7 @@ TEST(GPUDecompressTest, CApiNullProviderReturnsToTheBuiltInProvider)
     ZL_GPU_Device_s cDevice{ std::move(countingDevice) };
     const GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), &cDevice)));
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory.get());
     ASSERT_FALSE(ZL_isError(decodeHostFrameWithCApi(dctx.get())));
 
@@ -2233,7 +2233,7 @@ TEST(GPUDecompressTest, DCtxDecodesOnTheCallersExecutor)
     const GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     ASSERT_NE(dctx, nullptr);
     ZL_GPU_Device_s device{ gpu::testkit::makeHostMemoryDevice() };
-    ZL_GPU_DCtx_refDevice(dctx.get(), &device);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), &device)));
     ZL_GPU_DCtx_refExecutor(dctx.get(), &countingExec);
 
     for (int call = 0; call < 2; ++call) {
@@ -2484,7 +2484,7 @@ TEST(GPUDecompressTest, DCtxDecodesEachPlanningTaskIntoTheOutputsOfItsFrames)
     }
     std::vector<size_t> sizes(values.size());
     gpu::DCtx dctx;
-    dctx.refDevice(hostDevice());
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(hostDevice())));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -2620,7 +2620,7 @@ TEST(GPUDecompressTest, PlansWithEachStreamsKernelTable)
     const poly::span<std::byte> dsts_d[]{ output_d };
     StreamTableDevice device{ floatDeconstructTestKernels(launchNothing) };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     void* const streams[]{ nullptr, device.alternateStream(), nullptr };
     for (void* native : streams) {
@@ -2671,7 +2671,7 @@ TEST(GPUDecompressTest, DecompressPreparedPlansAgainForAStreamWithOtherKernels)
     const poly::span<std::byte> dsts_d[]{ output_d };
     StreamTableDevice device{ floatDeconstructTestKernels(launchNothing) };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     for (const auto& [prepareOn, launchOn] :
          { std::pair<void*, void*>{ nullptr, device.alternateStream() },
@@ -2751,7 +2751,7 @@ TEST(GPUDecompressTest, PlanningCallsAFrameBrokenOnlyIfTheCpuRejectsItToo)
     }
     CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
     const std::unique_ptr<ZL_DCtx, decltype(&ZL_DCtx_free)> cpu{
         ZL_DCtx_create(), ZL_DCtx_free
     };
@@ -3148,7 +3148,7 @@ TEST(GPUDecompressTest, CApiReleasesTheCallersBlockAlsoAfterAnError)
             floatDeconstructTestKernels(launchFails)) };
     const GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), &device);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), &device)));
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory.get());
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
@@ -3199,7 +3199,7 @@ TEST(GPUDecompressTest, DCtxTakesOneBlockAndOneUploadForAllPlanningTasks)
     }
     CountingDevice device{ floatDeconstructTestKernels(launchNothing) };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     ZL_GPU_DecodeStatus decodeStatus = statusOutputs();
     ZL_Report const result =
@@ -3245,7 +3245,7 @@ TEST(GPUDecompressTest, DCtxRejectsBadFailureOutputsBeforeAnyWork)
     };
     CountingDevice device;
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
 
     for (const ZL_GPU_DecodeStatus& decodeStatus : badOutputs) {
         ZL_Report const result =
@@ -3299,7 +3299,7 @@ TEST(GPUDecompressTest, CApiGivesTheKernelsTheCallersFailureWord)
             floatDeconstructTestKernels(launchAndReportFrame7)) };
     const GpuDCtxPtr dctx{ ZL_GPU_DCtx_create(), &ZL_GPU_DCtx_free };
     ASSERT_NE(dctx, nullptr);
-    ZL_GPU_DCtx_refDevice(dctx.get(), &device);
+    EXPECT_FALSE(ZL_isError(ZL_GPU_DCtx_refDevice(dctx.get(), &device)));
     ZL_GPU_DCtx_refMemoryProvider(dctx.get(), memory.get());
     uint64_t failure = 0;
 
@@ -3419,7 +3419,7 @@ std::pair<uint32_t, uint64_t> statusOfCall(
         ZL_TernaryParam compressedCheck = ZL_TernaryParam_auto)
 {
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
     EXPECT_FALSE(ZL_isError(dctx.setParameter(
             DParam::CheckCompressedChecksum, compressedCheck)));
     const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
@@ -3970,7 +3970,7 @@ TEST(GPUDecompressTest, DCtxReportsPlanningAndKernelErrorsInOneArray)
         floatDeconstructTestKernels(launchAndReportFrames2And4), true
     };
     gpu::DCtx dctx;
-    dctx.refDevice(device);
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(device)));
     std::vector<std::string> decoded;
     std::vector<poly::span<std::byte>> dsts_d;
     decoded.reserve(capacities.size());

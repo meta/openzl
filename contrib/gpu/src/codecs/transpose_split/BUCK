@@ -58,6 +58,7 @@ cpp_library(
     deps = [
         "../../common:cuda_error",
         "../../common:cuda_launch",
+        "../../common:cuda_target",
     ],
     exported_deps = [":decode_transpose_split_binding"],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
@@ -72,10 +73,14 @@ cpp_library(
     deps = [
         "../../../../..:zstronglib",
         "../../common:cuda_error",
+        "../../common:cuda_target_probe",
         ":decode_transpose_split",
         ":decode_transpose_split_binding",
     ],
-    exported_deps = ["../../common:codec_decode_execution"],
+    exported_deps = [
+        "../../common:codec_decode_execution",
+        "../../common:cuda_target",
+    ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 

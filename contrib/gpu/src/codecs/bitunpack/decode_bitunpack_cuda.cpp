@@ -14,6 +14,7 @@
 #include "contrib/gpu/src/codecs/bitunpack/decode_bitunpack_binding.hpp"
 #include "contrib/gpu/src/codecs/bitunpack/decode_bitunpack_kernel.cuh"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
 #include "openzl/zl_errors.h"
 
@@ -322,8 +323,9 @@ ZL_Report launchSlices(
 
 } // namespace
 
-poly::span<const DecodeKernel> bitunpackCudaKernels()
+poly::span<const DecodeKernel> bitunpackCudaKernels(const CudaTarget& target)
 {
+    (void)target;
     static constexpr DecodeKernel kKernels[] = {
         { .name     = kName,
           .accepts  = acceptsRun,
