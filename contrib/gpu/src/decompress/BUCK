@@ -268,7 +268,6 @@ cpp_unittest(
         "../common:cuda_error",
         "../common:cuda_raii",
         "../device:cuda_backend",
-        "../device:cuda_platform",
         "fbsource//third-party/googletest:gtest",
         ":corrupt_frames",
         ":decompress_cuda",

@@ -3,6 +3,8 @@
 
 #include "contrib/gpu/src/device/cuda_platform.hpp"
 
+#include <cuda.h>
+#include <cudaTypedefs.h>
 #include <cuda_runtime_api.h>
 
 #include <atomic>
@@ -28,14 +30,149 @@ static_assert(
 namespace openzl::gpu {
 namespace {
 
+/**
+ * Resolves the driver's @c cuStreamGetCtx v12050 entry point through the CUDA
+ * runtime, avoiding a direct driver library link and any lookup at platform
+ * construction. Caches only a successful lookup.
+ */
+PFN_cuStreamGetCtx_v12050 streamGetCtxFunction(cudaError_t pending) noexcept
+{
+    static std::atomic<PFN_cuStreamGetCtx_v12050> resolved{ nullptr };
+    PFN_cuStreamGetCtx_v12050 fn = resolved.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        return fn;
+    }
+    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+    void* entry                           = nullptr;
+    if (cudaGetDriverEntryPointByVersion(
+                "cuStreamGetCtx", &entry, 12050, cudaEnableDefault, &found)
+                != cudaSuccess
+        || found != cudaDriverEntryPointSuccess || entry == nullptr) {
+        clearOwnCudaError(pending);
+        return nullptr;
+    }
+    fn = reinterpret_cast<PFN_cuStreamGetCtx_v12050>(entry);
+    resolved.store(fn, std::memory_order_release);
+    return fn;
+}
+
+PFN_cuCtxGetId_v12000 contextIdFunction(cudaError_t pending) noexcept
+{
+    static std::atomic<PFN_cuCtxGetId_v12000> resolved{ nullptr };
+    PFN_cuCtxGetId_v12000 fn = resolved.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        return fn;
+    }
+    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+    void* entry                           = nullptr;
+    if (cudaGetDriverEntryPointByVersion(
+                "cuCtxGetId", &entry, 12000, cudaEnableDefault, &found)
+                != cudaSuccess
+        || found != cudaDriverEntryPointSuccess || entry == nullptr) {
+        clearOwnCudaError(pending);
+        return nullptr;
+    }
+    fn = reinterpret_cast<PFN_cuCtxGetId_v12000>(entry);
+    resolved.store(fn, std::memory_order_release);
+    return fn;
+}
+
+PFN_cuCtxFromGreenCtx_v12040 ctxFromGreenCtxFunction(
+        cudaError_t pending) noexcept
+{
+    static std::atomic<PFN_cuCtxFromGreenCtx_v12040> resolved{ nullptr };
+    PFN_cuCtxFromGreenCtx_v12040 fn = resolved.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        return fn;
+    }
+    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+    void* entry                           = nullptr;
+    if (cudaGetDriverEntryPointByVersion(
+                "cuCtxFromGreenCtx", &entry, 12040, cudaEnableDefault, &found)
+                != cudaSuccess
+        || found != cudaDriverEntryPointSuccess || entry == nullptr) {
+        clearOwnCudaError(pending);
+        return nullptr;
+    }
+    fn = reinterpret_cast<PFN_cuCtxFromGreenCtx_v12040>(entry);
+    resolved.store(fn, std::memory_order_release);
+    return fn;
+}
+
+bool computeExecutionContextId(
+        CUcontext ctx,
+        CUgreenCtx greenCtx,
+        cudaError_t pending,
+        ExecutionContextId& out) noexcept
+{
+    if (ctx == nullptr && greenCtx == nullptr) {
+        return false;
+    }
+    const PFN_cuCtxGetId_v12000 getId = contextIdFunction(pending);
+    if (getId == nullptr) {
+        return false;
+    }
+    unsigned long long primaryId = 0;
+    if (ctx != nullptr && getId(ctx, &primaryId) != CUDA_SUCCESS) {
+        return false;
+    }
+    unsigned long long secondaryId = 0;
+    if (greenCtx != nullptr) {
+        // Convert the green context to its CUcontext so cuCtxGetId supplies a
+        // process-unique ID instead of a raw CUgreenCtx handle that the driver
+        // can recycle after destruction.
+        const PFN_cuCtxFromGreenCtx_v12040 fromGreenCtx =
+                ctxFromGreenCtxFunction(pending);
+        if (fromGreenCtx == nullptr) {
+            return false;
+        }
+        CUcontext converted = nullptr;
+        if (fromGreenCtx(&converted, greenCtx) != CUDA_SUCCESS
+            || converted == nullptr) {
+            return false;
+        }
+        if (getId(converted, &secondaryId) != CUDA_SUCCESS) {
+            return false;
+        }
+    }
+    out = ExecutionContextId{
+        .primary   = static_cast<uint64_t>(primaryId),
+        .secondary = static_cast<uint64_t>(secondaryId),
+    };
+    return true;
+}
+
+/**
+ * Materializes the calling thread's CUDA runtime primary context once without
+ * synchronizing. Runs in relaxed capture mode on this thread so another
+ * thread's global capture does not reject or invalidate on context setup. Does
+ * not call @c cudaFree if entering relaxed mode fails, and propagates capture
+ * mode restoration failure.
+ */
+cudaError_t initializeThreadRuntimeContext(cudaError_t pending) noexcept
+{
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const cudaError_t enterRes = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (enterRes != cudaSuccess) {
+        clearOwnCudaError(pending);
+        return enterRes;
+    }
+    const cudaError_t initRes    = cudaFree(nullptr);
+    const cudaError_t restoreRes = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (initRes != cudaSuccess || restoreRes != cudaSuccess) {
+        clearOwnCudaError(pending);
+        return initRes != cudaSuccess ? initRes : restoreRes;
+    }
+    return cudaSuccess;
+}
+
 bool isSpecialCudaStream(cudaStream_t stream) noexcept
 {
     return stream == nullptr || stream == cudaStreamLegacy
             || stream == cudaStreamPerThread;
 }
 
-ZL_Report
-checkStreamOwnership(DeviceId target, cudaStream_t stream, cudaError_t pending)
+ZL_Report checkTargetIsCurrent(DeviceId target, cudaError_t pending)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(
@@ -57,9 +194,85 @@ checkStreamOwnership(DeviceId target, cudaStream_t stream, cudaError_t pending)
             "Device %d is current, but this device handle targets device %d",
             currentDevice,
             *target.ordinal);
-    if (isSpecialCudaStream(stream)) {
-        return ZL_returnSuccess();
+    return ZL_returnSuccess();
+}
+
+ZL_Report querySpecialStreamContext(
+        PFN_cuStreamGetCtx_v12050 getCtx,
+        cudaStream_t specialStream,
+        cudaError_t pending,
+        CUcontext& ctx,
+        CUgreenCtx& greenCtx)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ctx              = nullptr;
+    greenCtx         = nullptr;
+    CUresult queried = getCtx(specialStream, &ctx, &greenCtx);
+    if (queried == CUDA_ERROR_INVALID_CONTEXT
+        || (queried == CUDA_SUCCESS && ctx == nullptr && greenCtx == nullptr)) {
+        // A fresh worker thread can lack a materialized CUDA runtime context
+        // before its first runtime call. Materialize the primary context for
+        // the current device once without synchronizing.
+        const cudaError_t initResult = initializeThreadRuntimeContext(pending);
+        if (initResult != cudaSuccess) {
+            ZL_ERR(GENERIC,
+                   "Initializing CUDA runtime context failed: %s",
+                   cudaGetErrorString(initResult));
+        }
+        queried = getCtx(specialStream, &ctx, &greenCtx);
     }
+    if (queried == CUDA_ERROR_INVALID_HANDLE) {
+        ZL_ERR(parameter_invalid,
+               "The stream is not valid in the current CUDA context");
+    }
+    if (queried != CUDA_SUCCESS || (ctx == nullptr && greenCtx == nullptr)) {
+        ZL_ERR(GENERIC,
+               "Cannot determine current CUDA context: %d",
+               static_cast<int>(queried));
+    }
+    return ZL_returnSuccess();
+}
+
+ZL_Report bindSpecialStream(
+        DeviceId target,
+        cudaStream_t stream,
+        cudaError_t pending,
+        std::optional<ExecutionContextId>& context)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_ERR(checkTargetIsCurrent(target, pending));
+
+    const PFN_cuStreamGetCtx_v12050 getCtx = streamGetCtxFunction(pending);
+    ZL_ERR_IF_NULL(
+            getCtx,
+            GENERIC,
+            "CUDA driver entry point cuStreamGetCtx is unavailable");
+
+    CUcontext ctx       = nullptr;
+    CUgreenCtx greenCtx = nullptr;
+    ZL_ERR_IF_ERR(
+            querySpecialStreamContext(getCtx, stream, pending, ctx, greenCtx));
+
+    ExecutionContextId id{};
+    ZL_ERR_IF(
+            !computeExecutionContextId(ctx, greenCtx, pending, id),
+            GENERIC,
+            "Cannot determine CUDA execution context identity");
+    context = id;
+    return ZL_returnSuccess();
+}
+
+ZL_Report bindExplicitStream(
+        DeviceId target,
+        cudaStream_t stream,
+        cudaError_t pending,
+        std::optional<ExecutionContextId>& context)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            !target.isBound() || *target.ordinal < 0,
+            parameter_invalid,
+            "CUDA device target is not bound to a valid GPU ordinal");
     int streamDevice         = 0;
     cudaError_t const result = cudaStreamGetDevice(stream, &streamDevice);
     if (result != cudaSuccess) {
@@ -76,6 +289,7 @@ checkStreamOwnership(DeviceId target, cudaStream_t stream, cudaError_t pending)
                "cudaStreamGetDevice failed: %s",
                cudaGetErrorString(result));
     }
+    ZL_ERR_IF_ERR(checkTargetIsCurrent(target, pending));
     ZL_ERR_IF_NE(
             streamDevice,
             *target.ordinal,
@@ -84,6 +298,42 @@ checkStreamOwnership(DeviceId target, cudaStream_t stream, cudaError_t pending)
             "device %d",
             streamDevice,
             *target.ordinal);
+
+    const PFN_cuStreamGetCtx_v12050 getCtx = streamGetCtxFunction(pending);
+    ZL_ERR_IF_NULL(
+            getCtx,
+            GENERIC,
+            "CUDA driver entry point cuStreamGetCtx is unavailable");
+
+    CUcontext streamCtx       = nullptr;
+    CUgreenCtx streamGreenCtx = nullptr;
+    const CUresult streamRes  = getCtx(stream, &streamCtx, &streamGreenCtx);
+    if (streamRes == CUDA_ERROR_INVALID_HANDLE) {
+        ZL_ERR(parameter_invalid, "The stream is not a valid CUDA stream");
+    }
+    if (streamRes != CUDA_SUCCESS
+        || (streamCtx == nullptr && streamGreenCtx == nullptr)) {
+        ZL_ERR(GENERIC,
+               "Cannot determine owning CUDA context of stream: %d",
+               static_cast<int>(streamRes));
+    }
+
+    CUcontext currentCtx       = nullptr;
+    CUgreenCtx currentGreenCtx = nullptr;
+    ZL_ERR_IF_ERR(querySpecialStreamContext(
+            getCtx, nullptr, pending, currentCtx, currentGreenCtx));
+
+    ZL_ERR_IF(
+            streamCtx != currentCtx || streamGreenCtx != currentGreenCtx,
+            parameter_invalid,
+            "The stream belongs to another CUDA context");
+
+    ExecutionContextId id{};
+    ZL_ERR_IF(
+            !computeExecutionContextId(streamCtx, streamGreenCtx, pending, id),
+            GENERIC,
+            "Cannot determine CUDA execution context identity");
+    context = id;
     return ZL_returnSuccess();
 }
 
@@ -129,7 +379,7 @@ cudaError_t createPrivatePool(int device, cudaMemPool_t& pool)
  * process. The first allocation on a CUDA device creates its pool. Every later
  * @c CudaPlatform and call reuses the memory that the pool keeps.
  *
- * The platform never destroys a pool, so the reserved memory of a pool does not
+ * The backend never destroys a pool, so the reserved memory of a pool does not
  * shrink until the process exits. Queued work can still use a block whose
  * cudaFreeAsync has not run. The CUDA documentation allows cudaMemPoolDestroy
  * in that state. But after such a destruction, a later cudaMemPoolDestroy of
@@ -427,11 +677,18 @@ ZL_Report joinOnCurrentDevice(
 
 class CudaPlatform final : public Platform {
    public:
-    ZL_Report bindStream(DeviceId target, void* native) override
+    ZL_Report bindStream(
+            DeviceId target,
+            void* native,
+            std::optional<ExecutionContextId>& context) override
     {
+        context                   = std::nullopt;
         const cudaError_t pending = capturePendingCudaError();
-        return checkStreamOwnership(
-                target, static_cast<cudaStream_t>(native), pending);
+        const auto stream         = static_cast<cudaStream_t>(native);
+        if (isSpecialCudaStream(stream)) {
+            return bindSpecialStream(target, stream, pending, context);
+        }
+        return bindExplicitStream(target, stream, pending, context);
     }
 
     ZL_Report

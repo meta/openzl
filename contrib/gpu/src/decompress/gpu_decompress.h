@@ -74,9 +74,7 @@ typedef struct {
      * Tells the provider that the decompression enqueues no more work that
      * uses @p ptr, which `allocate` returned for @p kind and @p stream. This
      * is not a free: the memory must stay valid until the work on @p stream
-     * completes. If @p stream is being captured into a CUDA graph, the memory
-     * must stay valid until every executable graph instantiated from the
-     * capture is destroyed and all of its launches have completed.
+     * completes.
      */
     void (*release)(
             void* opaque,
@@ -151,10 +149,13 @@ void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
  *
  * The device is referenced (not owned) by the DCtx. The caller must ensure the
  * device outlives the DCtx. Passing NULL detaches the current device when no
- * prepared plan is pending.
+ * prepared plan is pending and no prepare or decode call is active on the
+ * context. Re-attaching the already attached device always succeeds.
  *
- * @returns Success, or `parameter_invalid` if @p dctx is NULL or if frames are
- * currently prepared on another device (leaving the prepared plan intact).
+ * @returns Success, or `parameter_invalid` if @p dctx is NULL or if a prepared
+ * plan is pending or a prepare or decode call is active on the context and
+ * @p device differs from the attached device (leaving the attached device and
+ * any prepared plan intact).
  */
 ZL_Report ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
 
@@ -286,8 +287,7 @@ typedef struct {
      * word does not stop or cancel the kernels that follow. The caller must
      * do these steps:
      * - Set the word to 0 on the call's stream before the first call that
-     *   uses it. If the stream is being captured into a graph, set the word
-     *   to 0 inside the graph, or before each launch of the graph.
+     *   uses it.
      * - Keep the word valid until the work of the call completes, also after
      *   an error.
      * - Read the word only after that work completes. A reader on another
@@ -547,11 +547,12 @@ ZL_Report ZL_GPU_DCtx_decompress(
  * `ZL_GPU_DCtx_setParameter`), also if they change before
  * `ZL_GPU_DCtx_decompressPrepared`. The context keeps the plan until
  * `ZL_GPU_DCtx_decompressPrepared` or the next call of this function. After a
- * successful call, every copy of every frame must stay valid and unchanged
- * until the work of `ZL_GPU_DCtx_decompressPrepared` completes, or until the
- * context drops the plan. After an error, every copy must stay valid and
- * unchanged until the work on @p stream completes: the call can fail to wait
- * for the gather, which then still reads the device copies.
+ * successful call, every copy of every frame and the execution context active
+ * on @p stream must stay valid and unchanged until the work of
+ * `ZL_GPU_DCtx_decompressPrepared` completes, or until the context drops the
+ * plan. After an error, every copy must stay valid and unchanged until the work
+ * on @p stream completes: the call can fail to wait for the gather, which then
+ * still reads the device copies.
  *
  * @param decompressedSizes Receives the decompressed size of each planned
  * frame, and 0 for a frame that the call does not plan, or NULL.
@@ -573,11 +574,10 @@ ZL_Report ZL_GPU_DCtx_prepareFrames(
 /**
  * Enqueues the decode that `ZL_GPU_DCtx_prepareFrames` planned, as the second
  * half of `ZL_GPU_DCtx_decompress`, with the same status outputs and the same
- * outcomes for each frame. If an output buffer is too small for its frame, or
- * if @p stream selects other kernels than the stream of
- * `ZL_GPU_DCtx_prepareFrames` (for example a stream of a GPU of another
- * architecture), it plans the frames again with the buffers, from the bytes
- * that `ZL_GPU_DCtx_prepareFrames` copied.
+ * outcomes for each frame. @p stream must belong to the same attached device
+ * and live execution context as in `ZL_GPU_DCtx_prepareFrames`. If an output
+ * buffer is too small for its frame, this call plans the frames again with the
+ * buffers, from the bytes that `ZL_GPU_DCtx_prepareFrames` copied.
  *
  * An error that the call finds before it enqueues work, such as
  * `parameter_invalid`, an error of the new plan for a buffer that is too
@@ -593,9 +593,9 @@ ZL_Report ZL_GPU_DCtx_prepareFrames(
  * @param numFrames The number of prepared frames.
  * @returns The number of frames that planning accepted, or an error of the
  * whole call: `parameter_invalid` if no frames are prepared, if @p numFrames is
- * not the number of prepared frames, if the context references another device
- * than when it prepared them, or for the argument errors of
- * `ZL_GPU_DCtx_decompress`.
+ * not the number of prepared frames, if @p stream belongs to another execution
+ * context than when the context prepared the frames, or for the argument errors
+ * of `ZL_GPU_DCtx_decompress`.
  */
 ZL_Report ZL_GPU_DCtx_decompressPrepared(
         ZL_GPU_DCtx* dctx,

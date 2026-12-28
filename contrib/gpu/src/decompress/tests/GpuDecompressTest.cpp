@@ -2687,6 +2687,64 @@ ZL_Report launchNothing(
     return ZL_returnSuccess();
 }
 
+class ContextTaggedPlatform final : public CountingPlatform {
+   public:
+    ContextTaggedPlatform(
+            std::shared_ptr<CountingState> state,
+            void* secondContextStream) noexcept
+            : CountingPlatform(std::move(state)),
+              secondContextStream_(secondContextStream)
+    {
+    }
+
+    ZL_Report bindStream(
+            gpu::DeviceId,
+            void* native,
+            std::optional<gpu::ExecutionContextId>& context) override
+    {
+        context = gpu::ExecutionContextId{
+            .primary   = native == secondContextStream_ ? 2u : 1u,
+            .secondary = 0u,
+        };
+        return ZL_returnSuccess();
+    }
+
+   private:
+    void* secondContextStream_;
+};
+
+class ContextTaggedDevice final : public CountingDevice {
+   public:
+    explicit ContextTaggedDevice(gpu::DecodeKernelTable kernels)
+            : ContextTaggedDevice(
+                      std::make_shared<CountingState>(),
+                      std::move(kernels))
+    {
+    }
+
+    void* otherContextStream()
+    {
+        return &otherContextStream_;
+    }
+
+   private:
+    ContextTaggedDevice(
+            std::shared_ptr<CountingState> state,
+            gpu::DecodeKernelTable kernels)
+            : CountingDevice(
+                      state,
+                      std::make_unique<ContextTaggedPlatform>(
+                              state,
+                              &otherContextStream_),
+                      gpu::DeviceId{ 1 },
+                      std::move(kernels),
+                      false)
+    {
+    }
+
+    int otherContextStream_ = 0;
+};
+
 TEST(GPUDecompressTest, RefDeviceRejectsChangingDeviceWhileFramesArePrepared)
 {
     // A prepared plan belongs to one immutable Device. Switching to another
@@ -2730,6 +2788,186 @@ TEST(GPUDecompressTest, RefDeviceRejectsChangingDeviceWhileFramesArePrepared)
     EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
 
     // Once the prepared plan has been consumed, switching devices succeeds.
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(second)));
+    EXPECT_FALSE(ZL_isError(dctx.refDevice(nullptr)));
+}
+
+TEST(GPUDecompressTest,
+     DecompressPreparedRejectsDifferentExecutionContextAndKeepsPlanForRetry)
+{
+    // Finishing a prepared plan under a different execution context on the same
+    // device must fail with parameter_invalid before any allocation or launch,
+    // leaving the prepared plan intact for retry on the originating context.
+    constexpr size_t kOutputBytes = 200;
+    const auto frame = makeBf16DeconstructFrame(patternOf(kOutputBytes, 5));
+    const ZL_GPU_Frame source = gpu::testkit::hostFrame(bytes(frame));
+    alignas(16) std::byte output_d[kOutputBytes]{};
+    const poly::span<std::byte> dsts_d[]{ output_d };
+    ContextTaggedDevice device{ floatDeconstructTestKernels<launchNothing>() };
+    const gpu::Result<gpu::Stream> boundPrimary = device.bindStream(nullptr);
+    ASSERT_FALSE(boundPrimary.isError());
+    EXPECT_EQ(
+            boundPrimary.value().executionContext(),
+            (gpu::ExecutionContextId{ 1u, 0u }));
+    std::vector<gpu::Stream> forked;
+    ASSERT_FALSE(ZL_isError(boundPrimary.value().fork(2, forked)));
+    ASSERT_EQ(forked.size(), 2u);
+    EXPECT_EQ(
+            forked[0].executionContext(),
+            boundPrimary.value().executionContext());
+    EXPECT_EQ(
+            forked[1].executionContext(),
+            boundPrimary.value().executionContext());
+    EXPECT_FALSE(ZL_isError(boundPrimary.value().join(forked)));
+
+    gpu::DCtx dctx;
+    ASSERT_FALSE(ZL_isError(dctx.refDevice(device)));
+    ASSERT_FALSE(
+            ZL_isError(dctx.prepareFrames({}, {}, { &source, 1 }, nullptr)));
+
+    uint64_t failure     = 0;
+    uint32_t frameStatus = 0;
+    uint32_t cpuFallback = 0;
+    const ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                      .frameStatuses_d = &frameStatus,
+                                      .cpuFallback_h   = &cpuFallback };
+    size_t decodedSize           = 0;
+    const size_t allocsBefore    = device.allocations;
+    const ZL_Report wrongContext = dctx.decompressPrepared(
+            dsts_d, { &decodedSize, 1 }, status, device.otherContextStream());
+
+    EXPECT_EQ(ZL_errorCode(wrongContext), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(device.allocations, allocsBefore);
+
+    // Retrying on another native stream that shares the original execution
+    // context consumes the retained plan and succeeds.
+    int sameContextStream   = 0;
+    const ZL_Report retried = dctx.decompressPrepared(
+            dsts_d, { &decodedSize, 1 }, status, &sameContextStream);
+    ASSERT_FALSE(ZL_isError(retried))
+            << ZL_ErrorCode_toString(ZL_errorCode(retried));
+    EXPECT_EQ(ZL_validResult(retried), 1u);
+    EXPECT_EQ(decodedSize, kOutputBytes);
+    EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
+}
+
+TEST(GPUDecompressTest,
+     RefDeviceRejectsReentrantSwitchDuringAllocationAndRetainsPlanForRetry)
+{
+    constexpr size_t kOutputBytes = 200;
+    const std::string expected    = patternOf(kOutputBytes, 5);
+    const auto frame              = makeStoredFrame(expected);
+    const ZL_GPU_Frame source     = gpu::testkit::hostFrame(bytes(frame));
+    std::string output(kOutputBytes, '\0');
+    const poly::span<std::byte> dsts_d[]{
+        { reinterpret_cast<std::byte*>(output.data()), output.size() }
+    };
+
+    CountingDevice first{ floatDeconstructTestKernels<launchNothing>(),
+                          /*movesBytes=*/true };
+    CountingDevice second{ floatDeconstructTestKernels<launchNothing>(),
+                           /*movesBytes=*/true };
+    gpu::DCtx dctx;
+    ASSERT_FALSE(ZL_isError(dctx.refDevice(first)));
+    ASSERT_FALSE(
+            ZL_isError(dctx.prepareFrames({}, {}, { &source, 1 }, nullptr)));
+
+    uint64_t failure     = 0;
+    uint32_t frameStatus = ~0u;
+    const ZL_GPU_DecodeStatus status{ .failure_d       = &failure,
+                                      .frameStatuses_d = &frameStatus };
+
+    class ReentrantProvider final : public gpu::DeviceMemoryProvider {
+       public:
+        ReentrantProvider(
+                gpu::DCtx& dctx,
+                gpu::Device& first,
+                gpu::Device& second,
+                const ZL_GPU_Frame& source,
+                poly::span<const poly::span<std::byte>> dsts_d,
+                const ZL_GPU_DecodeStatus& status) noexcept
+                : dctx_{ dctx },
+                  first_{ first },
+                  second_{ second },
+                  source_{ source },
+                  dsts_d_{ dsts_d },
+                  status_{ status }
+        {
+        }
+
+        ZL_Report acquire(
+                const gpu::Stream& stream,
+                size_t size,
+                size_t alignment,
+                std::byte*& block_d) override
+        {
+            checkReentrant();
+            if (failNext_) {
+                failNext_ = false;
+                return ZL_returnError(ZL_ErrorCode_allocation);
+            }
+            return inner_.acquire(stream, size, alignment, block_d);
+        }
+
+        void release(const gpu::Stream& stream, std::byte* block_d) noexcept
+                override
+        {
+            checkReentrant();
+            inner_.release(stream, block_d);
+        }
+
+        size_t checks = 0;
+
+       private:
+        void checkReentrant() noexcept
+        {
+            ++checks;
+            EXPECT_FALSE(ZL_isError(dctx_.refDevice(first_)));
+            EXPECT_EQ(
+                    ZL_errorCode(dctx_.refDevice(second_)),
+                    ZL_ErrorCode_parameter_invalid);
+            EXPECT_EQ(
+                    ZL_errorCode(dctx_.refDevice(nullptr)),
+                    ZL_ErrorCode_parameter_invalid);
+            EXPECT_EQ(
+                    ZL_errorCode(dctx_.prepareFrames(
+                            {}, {}, { &source_, 1 }, nullptr)),
+                    ZL_ErrorCode_parameter_invalid);
+            EXPECT_EQ(
+                    ZL_errorCode(dctx_.decompressPrepared(
+                            dsts_d_, {}, status_, nullptr)),
+                    ZL_ErrorCode_parameter_invalid);
+        }
+
+        gpu::DCtx& dctx_;
+        gpu::Device& first_;
+        gpu::Device& second_;
+        const ZL_GPU_Frame& source_;
+        poly::span<const poly::span<std::byte>> dsts_d_;
+        const ZL_GPU_DecodeStatus& status_;
+        bool failNext_ = true;
+        gpu::PerCallDeviceMemoryProvider inner_;
+    } provider{ dctx, first, second, source, dsts_d, status };
+    dctx.refMemoryProvider(&provider);
+
+    size_t decodedSize = 0;
+    EXPECT_EQ(
+            ZL_errorCode(dctx.decompressPrepared(
+                    dsts_d, { &decodedSize, 1 }, status, nullptr)),
+            ZL_ErrorCode_allocation);
+    EXPECT_EQ(provider.checks, 1u);
+
+    const ZL_Report retried = dctx.decompressPrepared(
+            dsts_d, { &decodedSize, 1 }, status, nullptr);
+    ASSERT_FALSE(ZL_isError(retried))
+            << ZL_ErrorCode_toString(ZL_errorCode(retried));
+    EXPECT_EQ(provider.checks, 3u);
+    EXPECT_EQ(ZL_validResult(retried), 1u);
+    EXPECT_EQ(decodedSize, kOutputBytes);
+    EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
+    EXPECT_EQ(output, expected);
+
+    dctx.refMemoryProvider(nullptr);
     EXPECT_FALSE(ZL_isError(dctx.refDevice(second)));
     EXPECT_FALSE(ZL_isError(dctx.refDevice(nullptr)));
 }
