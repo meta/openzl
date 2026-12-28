@@ -20,6 +20,15 @@ cpp_library(
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
+# Internal-linkage CUDA runtime error-slot guard for CUDA-calling TUs.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_error_guard",
+    headers = relative_headers(["cuda_error_guard.hpp"]),
+    header_namespace = "",
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
+)
+
 # How a report reaches the failure outputs of its call, on the host and on the
 # device.
 cpp_library(

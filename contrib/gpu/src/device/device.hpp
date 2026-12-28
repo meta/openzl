@@ -11,6 +11,7 @@
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/common/jump_table_format.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/zl_errors.h"
 
@@ -20,19 +21,6 @@ namespace openzl::gpu {
 struct DeviceToHostCopy {
     poly::span<std::byte> dst_h;
     const std::byte* src_d;
-};
-
-/** One device-to-device copy of @c size bytes from @c src_d to @c dst_d. */
-struct DeviceToDeviceCopy {
-    std::byte* dst_d;
-    const std::byte* src_d;
-    size_t size;
-};
-
-/** One host-to-device copy of @c src_h.size() bytes to @c dst_d. */
-struct HostToDeviceCopy {
-    std::byte* dst_d;
-    poly::span<const std::byte> src_h;
 };
 
 /** The gathered jump tables of a batch of frames, in host memory. */
