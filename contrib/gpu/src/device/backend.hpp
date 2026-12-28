@@ -40,7 +40,7 @@ class Device;
  *
  * Only a @c Device creates a stream, so a stream cannot reach another device or
  * another backend. A stream owns neither its device nor its native handle, and
- * it lives for one call. Forks preserve the device.
+ * it lives for one call. Forks preserve the device and execution context.
  *
  * Each operation checks argument preconditions before forwarding format-free
  * operations to the device's @c Platform and OpenZL decode operations to
@@ -61,6 +61,14 @@ class Stream {
     void* native() const noexcept
     {
         return native_;
+    }
+
+    /// Opaque execution-context identity captured at @c Device::bindStream
+    /// (preserved by @c Stream::fork; empty on @c Device::unboundStream or when
+    /// the platform reports none).
+    const std::optional<ExecutionContextId>& executionContext() const noexcept
+    {
+        return executionContext_;
     }
 
     /**
@@ -179,13 +187,19 @@ class Stream {
    private:
     friend class Device;
 
-    Stream(const Device& device, void* native) noexcept
-            : device_{ &device }, native_{ native }
+    Stream(const Device& device,
+           void* native,
+           std::optional<ExecutionContextId> executionContext =
+                   std::nullopt) noexcept
+            : device_{ &device },
+              native_{ native },
+              executionContext_{ executionContext }
     {
     }
 
     const Device* device_;
     void* native_;
+    std::optional<ExecutionContextId> executionContext_;
 };
 
 /**
@@ -282,8 +296,8 @@ class Device final {
     }
 
     /**
-     * Validates @p native against this device's @c DeviceId and returns a
-     * per-call @c Stream.
+     * Validates @p native against this device's @c DeviceId and the calling
+     * thread's active execution context, and returns a per-call @c Stream.
      *
      * @param native Native stream handle, or NULL for the default stream.
      * @returns The bound @c Stream, @c parameter_invalid if @p native or the

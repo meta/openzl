@@ -219,7 +219,7 @@ ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
     ZL_ERR_IF_ERR(device_->backend_->platform_->fork(native_, count, natives));
     ZL_ASSERT_EQ(natives.size(), count);
     for (void* const native : natives) {
-        forked.push_back(Stream{ *device_, native });
+        forked.push_back(Stream{ *device_, native, executionContext_ });
     }
     branches = std::move(forked);
     return ZL_returnSuccess();
@@ -318,8 +318,9 @@ Device::Device(
 Result<Stream> Device::bindStream(void* native) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_ERR(backend_->platform_->bindStream(id_, native));
-    return Stream{ *this, native };
+    std::optional<ExecutionContextId> context;
+    ZL_ERR_IF_ERR(backend_->platform_->bindStream(id_, native, context));
+    return Stream{ *this, native, context };
 }
 
 } // namespace openzl::gpu

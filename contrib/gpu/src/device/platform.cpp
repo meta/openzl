@@ -6,8 +6,12 @@
 
 namespace openzl::gpu {
 
-ZL_Report Platform::bindStream(DeviceId, void*)
+ZL_Report Platform::bindStream(
+        DeviceId,
+        void*,
+        std::optional<ExecutionContextId>& context)
 {
+    context = std::nullopt;
     return ZL_returnSuccess();
 }
 

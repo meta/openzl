@@ -10,7 +10,7 @@ namespace openzl::gpu {
 
 /**
  * Creates a format-free CUDA @c Platform that validates streams against a
- * device's fixed CUDA ordinal and the calling thread's current device.
+ * device's fixed CUDA ordinal and the calling thread's active context.
  *
  * Creation and destruction do not access the CUDA runtime. Operations never
  * change the current CUDA device.

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -37,18 +38,32 @@ TEST(CudaPlatformTest, BindsStreamsRejectsUnboundAndInvalidOrdinal)
     const CudaStream stream;
 
     for (const DeviceId badTarget : { DeviceId{}, DeviceId{ -1 } }) {
-        const ZL_Report res = platform->bindStream(badTarget, stream.get());
+        std::optional<ExecutionContextId> context =
+                ExecutionContextId{ 7u, 9u };
+        const ZL_Report res =
+                platform->bindStream(badTarget, stream.get(), context);
         EXPECT_EQ(ZL_errorCode(res), ZL_ErrorCode_parameter_invalid);
+        EXPECT_FALSE(context.has_value());
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 
+    std::optional<ExecutionContextId> expectedContext;
     for (cudaStream_t native :
          std::array<cudaStream_t, 4>{ nullptr,
                                       stream.get(),
                                       cudaStreamLegacy,
                                       cudaStreamPerThread }) {
-        EXPECT_FALSE(
-                ZL_isError(platform->bindStream(DeviceId{ initial }, native)));
+        std::optional<ExecutionContextId> context;
+        EXPECT_FALSE(ZL_isError(
+                platform->bindStream(DeviceId{ initial }, native, context)));
+        ASSERT_TRUE(context.has_value());
+        EXPECT_NE(context->primary, 0u);
+        EXPECT_EQ(context->secondary, 0u);
+        if (!expectedContext.has_value()) {
+            expectedContext = context;
+        } else {
+            EXPECT_EQ(context, expectedContext);
+        }
     }
     EXPECT_EQ(currentDevice(), initial);
 }

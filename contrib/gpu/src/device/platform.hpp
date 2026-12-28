@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -52,8 +53,34 @@ struct DeviceId {
 };
 
 /**
- * Format-free accelerator platform operations: stream validation, memory
- * copies, stream-ordered allocations, and stream fork/join.
+ * Opaque execution-context identity for split calls (@c prepareFrames ->
+ * @c decompressPrepared). Generic layers compare values for equality only
+ * without interpreting runtime handles.
+ *
+ * When a platform supplies lifetime-unique driver context IDs, values do not
+ * collide across destroyed and recreated contexts. The caller must still keep
+ * the execution context active during @c prepareFrames alive until
+ * @c decompressPrepared and its enqueued work complete.
+ */
+struct ExecutionContextId {
+    uint64_t primary   = 0;
+    uint64_t secondary = 0;
+
+    bool operator==(const ExecutionContextId& other) const noexcept
+    {
+        return primary == other.primary && secondary == other.secondary;
+    }
+
+    bool operator!=(const ExecutionContextId& other) const noexcept
+    {
+        return !(*this == other);
+    }
+};
+
+/**
+ * Format-free accelerator platform operations: stream binding and
+ * execution-context identity, memory copies, stream-ordered allocations, and
+ * stream fork/join.
  *
  * A @c Platform carries no OpenZL codec, jump-table, or failure-report types.
  * A platform must be thread-safe: several contexts on different threads can
@@ -68,11 +95,17 @@ class Platform {
     virtual ~Platform()                  = default;
 
     /**
-     * Validates @p native against @p target and the calling thread's current
-     * device. @p native may be null for the runtime's default stream. The
-     * default accepts every stream.
+     * Validates @p native against @p target and the calling thread's active
+     * execution context, and writes an opaque execution-context identity to
+     * @p context when the platform reports one. @p native may be null for the
+     * runtime's default stream. Resets @p context to empty on entry and leaves
+     * it empty on error. The default accepts every stream and leaves @p context
+     * empty.
      */
-    virtual ZL_Report bindStream(DeviceId target, void* native);
+    virtual ZL_Report bindStream(
+            DeviceId target,
+            void* native,
+            std::optional<ExecutionContextId>& context);
 
     virtual ZL_Report
     allocate(size_t size, size_t alignment, void* native, void*& ptr_d) = 0;

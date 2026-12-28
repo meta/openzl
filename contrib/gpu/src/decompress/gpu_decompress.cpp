@@ -2628,6 +2628,28 @@ ChecksumChecks checksumChecksOf(const GDParams& applied)
     };
 }
 
+/// Marks a prepare or decode call active on a @c DCtx so synchronous callbacks
+/// cannot reentrantly switch the device or start a nested call.
+class ActiveCallGuard {
+   public:
+    explicit ActiveCallGuard(bool& active) noexcept : active_{ active }
+    {
+        ZL_ASSERT(!active_);
+        active_ = true;
+    }
+    ActiveCallGuard(const ActiveCallGuard&)            = delete;
+    ActiveCallGuard& operator=(const ActiveCallGuard&) = delete;
+    ActiveCallGuard(ActiveCallGuard&&)                 = delete;
+    ActiveCallGuard& operator=(ActiveCallGuard&&)      = delete;
+    ~ActiveCallGuard()
+    {
+        active_ = false;
+    }
+
+   private:
+    bool& active_;
+};
+
 } // namespace
 
 ZL_Report DCtx::decompress(
@@ -2638,6 +2660,12 @@ ZL_Report DCtx::decompress(
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            activeCall_,
+            parameter_invalid,
+            "Cannot start a decode while another call is active on this "
+            "context");
+    const ActiveCallGuard activeCall{ activeCall_ };
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
     ZL_ERR_IF(frames.empty(), parameter_invalid, "A call needs a frame");
     ZL_ERR_IF_ERR(checkFailureOutputs(failureOutputsOf(status), frames.size()));
@@ -2721,6 +2749,9 @@ void DCtx::resetParameters() noexcept
 /// A batch of frames that @c DCtx::prepareFrames parsed and planned.
 struct PreparedFrames {
     const Device* device = nullptr;
+    /// Collision-free execution context active when @c prepareFrames ran, if
+    /// reported by the device's platform.
+    std::optional<ExecutionContextId> executionContext;
     /// Points into the caller's frames, which must stay valid until the decode
     /// completes.
     ParsedFrames parsed;
@@ -2777,9 +2808,10 @@ DCtx::~DCtx()                          = default;
 ZL_Report DCtx::refDevice(Device* device)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (prepared_ != nullptr && device != device_) {
+    if ((prepared_ != nullptr || activeCall_) && device != device_) {
         ZL_ERR(parameter_invalid,
-               "Cannot change the device while frames are prepared");
+               "Cannot change the device while frames are prepared or a decode "
+               "call is active");
     }
     device_ = device;
     return ZL_returnSuccess();
@@ -2802,6 +2834,12 @@ ZL_Report DCtx::prepareFrames(
         void* stream)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF(
+            activeCall_,
+            parameter_invalid,
+            "Cannot prepare frames while another call is active on this "
+            "context");
+    const ActiveCallGuard activeCall{ activeCall_ };
     dropPrepared();
     ZL_ERR_IF_NULL(device_, parameter_invalid, "The GPU DCtx has no device");
     ZL_ERR_IF(frames.empty(), parameter_invalid, "A call needs a frame");
@@ -2821,9 +2859,10 @@ ZL_Report DCtx::prepareFrames(
 
     GDParams applied{};
     ZL_ERR_IF_ERR(applyParams(params_, applied));
-    auto prepared    = std::make_unique<PreparedFrames>();
-    prepared->device = device_;
-    prepared->checks = checksumChecksOf(applied);
+    auto prepared              = std::make_unique<PreparedFrames>();
+    prepared->device           = device_;
+    prepared->executionContext = gpuStream.executionContext();
+    prepared->checks           = checksumChecksOf(applied);
     ZL_ERR_IF_ERR(parseFrames(
             gpuStream,
             frames,
@@ -2875,6 +2914,14 @@ ZL_Report DCtx::decompressPrepared(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     ZL_ERR_IF(
+            activeCall_,
+            parameter_invalid,
+            "Cannot finish prepared frames while another call is active on "
+            "this context");
+    // Declared before PlanKeeper so activeCall_ stays true until after
+    // PlanKeeper restores prepared_ on any pre-submit error or throw.
+    const ActiveCallGuard activeCall{ activeCall_ };
+    ZL_ERR_IF(
             prepared_ == nullptr, parameter_invalid, "No frames are prepared");
     ZL_ERR_IF(
             prepared_->device != device_,
@@ -2894,6 +2941,11 @@ ZL_Report DCtx::decompressPrepared(
     const Result<Stream> bound = device_->bindStream(stream);
     ZL_ERR_IF_ERR(bound.report());
     const Stream& gpuStream = bound.value();
+    ZL_ERR_IF(
+            prepared_->executionContext != gpuStream.executionContext(),
+            parameter_invalid,
+            "The stream belongs to another execution context than "
+            "prepareFrames");
     // As in DCtx::decompress, the sticky setting of this call decides the
     // reset after a decode.
     GDParams applied{};

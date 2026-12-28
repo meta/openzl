@@ -495,8 +495,10 @@ class DCtx {
 
     /**
      * Attaches @p device (referenced, not owned; must outlive this context).
-     * Rejects switching to a different device while a prepared plan is pending,
-     * leaving that plan intact.
+     * Rejects switching to a different device while a prepared plan is pending
+     * or a prepare or decode call is active on this context, leaving the
+     * attached device and any prepared plan intact. Re-attaching the same
+     * device succeeds.
      */
     ZL_Report refDevice(Device& device)
     {
@@ -505,7 +507,9 @@ class DCtx {
 
     /**
      * Attaches @p device or detaches when @p device is null. Rejects changing
-     * the device while a prepared plan is pending, leaving that plan intact.
+     * or detaching the device while a prepared plan is pending or a prepare or
+     * decode call is active on this context, leaving the attached device and
+     * any prepared plan intact. Re-attaching the same device succeeds.
      */
     ZL_Report refDevice(Device* device);
 
@@ -588,6 +592,8 @@ class DCtx {
     GDParams params_{};
     /// The batch that @c prepareFrames planned, until @c decompressPrepared.
     std::unique_ptr<PreparedFrames> prepared_;
+    /// True while a prepare or decode call is active on this context.
+    bool activeCall_ = false;
 };
 
 } // namespace openzl::gpu

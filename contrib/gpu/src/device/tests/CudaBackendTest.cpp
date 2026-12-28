@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <cuda.h>
@@ -59,6 +61,21 @@ struct PendingCudaErrorGuard {
         (void)cudaGetLastError();
     }
 };
+
+template <typename Fn>
+bool loadDriverFn(const char* name, unsigned long long version, Fn& out)
+{
+    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+    void* entry                            = nullptr;
+    if (cudaGetDriverEntryPointByVersion(
+                name, &entry, version, cudaEnableDefault, &status)
+                != cudaSuccess
+        || status != cudaDriverEntryPointSuccess || entry == nullptr) {
+        return false;
+    }
+    out = reinterpret_cast<std::decay_t<Fn>>(entry);
+    return true;
+}
 
 /// Keeps a stream busy, so work enqueued behind it has not run when the call
 /// that enqueued it returns.
@@ -347,10 +364,13 @@ TEST(CudaBackendTest, UnboundStreamDoesNotInventOrdinalZero)
     EXPECT_EQ(unbound.native(), nullptr);
     EXPECT_FALSE(unbound.deviceId().isBound());
     EXPECT_FALSE(unbound.deviceId().ordinal.has_value());
+    EXPECT_FALSE(unbound.executionContext().has_value());
 }
 
 TEST(CudaBackendTest, ForkPreservesBoundDeviceAndKeepsPendingError)
 {
+    // Only a build that links one CUDA runtime observes pending-error
+    // interference across translation units.
     const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
 
@@ -358,23 +378,28 @@ TEST(CudaBackendTest, ForkPreservesBoundDeviceAndKeepsPendingError)
     const Result<Stream> bound = device->bindStream(native.get());
     ASSERT_FALSE(bound.isError());
     const Stream& stream = bound.value();
+    ASSERT_TRUE(stream.executionContext().has_value());
+
+    const PendingCudaErrorGuard clearOnExit;
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    ASSERT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
 
     std::vector<Stream> branches;
-    ASSERT_FALSE(ZL_isError(stream.fork(2, branches)));
-    ASSERT_EQ(branches.size(), 2u);
-    for (const Stream& branch : branches) {
-        EXPECT_EQ(&branch.device(), device.get());
-        EXPECT_EQ(branch.deviceId(), stream.deviceId());
-        EXPECT_EQ(
-                &branch.device().kernelTable(), &stream.device().kernelTable());
+    const ZL_Report forked = stream.fork(2, branches);
+    EXPECT_FALSE(ZL_isError(forked));
+    EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+    if (!ZL_isError(forked)) {
+        EXPECT_EQ(branches.size(), 2u);
+        for (const Stream& branch : branches) {
+            EXPECT_EQ(&branch.device(), device.get());
+            EXPECT_EQ(branch.deviceId(), stream.deviceId());
+            EXPECT_EQ(
+                    &branch.device().kernelTable(),
+                    &stream.device().kernelTable());
+            EXPECT_EQ(branch.executionContext(), stream.executionContext());
+        }
+        EXPECT_FALSE(ZL_isError(stream.join(branches)));
     }
-    EXPECT_FALSE(ZL_isError(stream.join(branches)));
-
-    // Binding the default stream preserves a caller's pending CUDA error.
-    (void)cudaSetDevice(-1);
-    ASSERT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
-    const Result<Stream> nullStream = device->bindStream(nullptr);
-    EXPECT_FALSE(nullStream.isError());
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 }
 
@@ -1103,9 +1128,10 @@ TEST(CudaBackendTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
 TEST(CudaBackendTest, CreationKeepsPendingCudaErrorAndCurrentDevice)
 {
     // Stateless backend creation and destruction must not access the CUDA
-    // runtime. This fails if makeCudaBackend clears a caller's pending CUDA
-    // error or changes the current device.
+    // runtime. Only a build that links one CUDA runtime observes pending-error
+    // interference across translation units.
     const int callerDevice = currentDevice();
+    const PendingCudaErrorGuard clearOnExit;
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
     {
         const std::unique_ptr<Backend> backend = makeCudaBackend();
@@ -1113,6 +1139,337 @@ TEST(CudaBackendTest, CreationKeepsPendingCudaErrorAndCurrentDevice)
     }
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
     EXPECT_EQ(currentDevice(), callerDevice);
+}
+
+TEST(CudaBackendTest, RejectsExplicitStreamFromAnotherContextOnSameGpu)
+{
+    // Two distinct CUDA contexts on the same physical GPU must not bind each
+    // other's explicit streams.
+    const int dev   = currentDevice();
+    int computeMode = cudaComputeModeDefault;
+    ZL_CUDA_CHECK(
+            cudaDeviceGetAttribute(&computeMode, cudaDevAttrComputeMode, dev));
+    if (computeMode != cudaComputeModeDefault) {
+        GTEST_SKIP() << "Secondary context test requires default compute mode";
+    }
+    ZL_CUDA_CHECK(cudaFree(nullptr));
+
+    PFN_cuCtxCreate_v3020 createCtx    = nullptr;
+    PFN_cuCtxPushCurrent_v4000 pushCtx = nullptr;
+    PFN_cuCtxPopCurrent_v4000 popCtx   = nullptr;
+    PFN_cuCtxDestroy_v4000 destroyCtx  = nullptr;
+    ASSERT_TRUE(loadDriverFn("cuCtxCreate", 3020, createCtx));
+    ASSERT_TRUE(loadDriverFn("cuCtxPushCurrent", 4000, pushCtx));
+    ASSERT_TRUE(loadDriverFn("cuCtxPopCurrent", 4000, popCtx));
+    ASSERT_TRUE(loadDriverFn("cuCtxDestroy", 4000, destroyCtx));
+
+    CUcontext secondaryCtx = nullptr;
+    ASSERT_EQ(createCtx(&secondaryCtx, 0, dev), CUDA_SUCCESS);
+    cudaStream_t secondaryStream = nullptr;
+    struct SecondaryGuard {
+        PFN_cuCtxPushCurrent_v4000 push;
+        PFN_cuCtxPopCurrent_v4000 pop;
+        PFN_cuCtxDestroy_v4000 destroy;
+        CUcontext ctx        = nullptr;
+        cudaStream_t* stream = nullptr;
+        bool pushed          = false;
+        ~SecondaryGuard()
+        {
+            if (stream != nullptr && *stream != nullptr) {
+                if (!pushed && push(ctx) == CUDA_SUCCESS) {
+                    pushed = true;
+                }
+                if (pushed) {
+                    (void)cudaStreamDestroy(*stream);
+                    *stream = nullptr;
+                }
+            }
+            if (pushed) {
+                CUcontext popped = nullptr;
+                (void)pop(&popped);
+                pushed = false;
+            }
+            if (ctx != nullptr) {
+                (void)destroy(ctx);
+            }
+        }
+    } guard{
+        pushCtx, popCtx, destroyCtx, secondaryCtx, &secondaryStream, true
+    };
+
+    ZL_CUDA_CHECK(
+            cudaStreamCreateWithFlags(&secondaryStream, cudaStreamNonBlocking));
+    CUcontext popped = nullptr;
+    ASSERT_EQ(popCtx(&popped), CUDA_SUCCESS);
+    guard.pushed = false;
+    ASSERT_EQ(popped, secondaryCtx);
+
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
+    ASSERT_NE(device, nullptr);
+
+    // Primary context is current on the same GPU; binding secondaryStream must
+    // fail with parameter_invalid without leaving a CUDA error pending.
+    const Result<Stream> primaryBound = device->bindStream(nullptr);
+    ASSERT_FALSE(primaryBound.isError());
+    const std::optional<ExecutionContextId> primaryCtxId =
+            primaryBound.value().executionContext();
+    ASSERT_TRUE(primaryCtxId.has_value());
+
+    const Result<Stream> mismatched = device->bindStream(secondaryStream);
+    EXPECT_TRUE(mismatched.isError());
+    EXPECT_EQ(
+            ZL_errorCode(mismatched.report()), ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+
+    // Switching to secondaryCtx on the same GPU allows binding secondaryStream
+    // and reports a distinct execution context identity.
+    ASSERT_EQ(pushCtx(secondaryCtx), CUDA_SUCCESS);
+    guard.pushed                 = true;
+    const Result<Stream> matched = device->bindStream(secondaryStream);
+    ASSERT_FALSE(matched.isError())
+            << ZL_ErrorCode_toString(ZL_errorCode(matched.report()));
+    EXPECT_EQ(matched.value().deviceId(), DeviceId{ dev });
+    EXPECT_EQ(matched.value().native(), secondaryStream);
+    const std::optional<ExecutionContextId> secondaryCtxId =
+            matched.value().executionContext();
+    ASSERT_TRUE(secondaryCtxId.has_value());
+    EXPECT_NE(*secondaryCtxId, *primaryCtxId);
+}
+
+TEST(CudaBackendTest,
+     GreenContextIdentityDistinguishesPrimaryAndRecreatedContexts)
+{
+    const int dev   = currentDevice();
+    int computeMode = cudaComputeModeDefault;
+    ZL_CUDA_CHECK(
+            cudaDeviceGetAttribute(&computeMode, cudaDevAttrComputeMode, dev));
+    if (computeMode != cudaComputeModeDefault) {
+        GTEST_SKIP() << "Green context test requires default compute mode";
+    }
+    ZL_CUDA_CHECK(cudaFree(nullptr));
+
+    PFN_cuDeviceGetDevResource_v12040 getDevResource = nullptr;
+    PFN_cuDevSmResourceSplitByCount_v12040 splitSm   = nullptr;
+    PFN_cuDevResourceGenerateDesc_v12040 genDesc     = nullptr;
+    PFN_cuGreenCtxCreate_v12040 createGreen          = nullptr;
+    PFN_cuGreenCtxDestroy_v12040 destroyGreen        = nullptr;
+    PFN_cuCtxFromGreenCtx_v12040 fromGreen           = nullptr;
+    PFN_cuGreenCtxStreamCreate_v12050 createStream   = nullptr;
+    PFN_cuCtxPushCurrent_v4000 pushCtx               = nullptr;
+    PFN_cuCtxPopCurrent_v4000 popCtx                 = nullptr;
+    PFN_cuCtxGetId_v12000 getCtxId                   = nullptr;
+    if (!loadDriverFn("cuDeviceGetDevResource", 12040, getDevResource)
+        || !loadDriverFn("cuDevSmResourceSplitByCount", 12040, splitSm)
+        || !loadDriverFn("cuDevResourceGenerateDesc", 12040, genDesc)
+        || !loadDriverFn("cuGreenCtxCreate", 12040, createGreen)
+        || !loadDriverFn("cuGreenCtxDestroy", 12040, destroyGreen)
+        || !loadDriverFn("cuCtxFromGreenCtx", 12040, fromGreen)
+        || !loadDriverFn("cuGreenCtxStreamCreate", 12050, createStream)
+        || !loadDriverFn("cuCtxPushCurrent", 4000, pushCtx)
+        || !loadDriverFn("cuCtxPopCurrent", 4000, popCtx)
+        || !loadDriverFn("cuCtxGetId", 12000, getCtxId)) {
+        GTEST_SKIP() << "CUDA driver green context entry points unavailable";
+    }
+
+    CUdevResource smRes{};
+    const CUresult resQuery =
+            getDevResource(dev, &smRes, CU_DEV_RESOURCE_TYPE_SM);
+    if (resQuery == CUDA_ERROR_NOT_SUPPORTED || smRes.sm.smCount < 2) {
+        GTEST_SKIP() << "Device does not support SM green context partitions";
+    }
+    ASSERT_EQ(resQuery, CUDA_SUCCESS);
+
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
+    ASSERT_NE(device, nullptr);
+    const CudaStream primaryStream;
+    auto queryId = [&](cudaStream_t s) -> ExecutionContextId {
+        const Result<Stream> b = device->bindStream(s);
+        EXPECT_FALSE(b.isError());
+        if (b.isError()) {
+            return ExecutionContextId{};
+        }
+        EXPECT_TRUE(b.value().executionContext().has_value());
+        return b.value().executionContext().value_or(ExecutionContextId{});
+    };
+    const ExecutionContextId primaryId = queryId(primaryStream.get());
+    ASSERT_NE(primaryId.primary, 0u);
+    EXPECT_EQ(primaryId.secondary, 0u);
+
+    struct GreenScope {
+        PFN_cuCtxPopCurrent_v4000 pop;
+        PFN_cuGreenCtxDestroy_v12040 destroy;
+        CUgreenCtx green      = nullptr;
+        CUcontext converted   = nullptr;
+        unsigned long long id = 0;
+        cudaStream_t stream   = nullptr;
+        bool pushed           = false;
+        ~GreenScope()
+        {
+            if (stream != nullptr) {
+                (void)cudaStreamDestroy(stream);
+            }
+            if (pushed) {
+                CUcontext popped = nullptr;
+                (void)pop(&popped);
+            }
+            if (green != nullptr) {
+                (void)destroy(green);
+            }
+        }
+    };
+    auto createScope = [&](GreenScope& out) -> CUresult {
+        CUdevResource split[2]{};
+        CUdevResource rem{};
+        unsigned int groups = 1;
+        CUresult r =
+                splitSm(split,
+                        &groups,
+                        &smRes,
+                        &rem,
+                        0,
+                        smRes.sm.smCount < 8u ? smRes.sm.smCount : 8u);
+        if (r != CUDA_SUCCESS || groups == 0) {
+            return r == CUDA_SUCCESS ? CUDA_ERROR_NOT_SUPPORTED : r;
+        }
+        CUdevResourceDesc desc = nullptr;
+        if ((r = genDesc(&desc, &split[0], 1)) != CUDA_SUCCESS
+            || (r = createGreen(
+                        &out.green, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM))
+                    != CUDA_SUCCESS
+            || (r = fromGreen(&out.converted, out.green)) != CUDA_SUCCESS
+            || (r = getCtxId(out.converted, &out.id)) != CUDA_SUCCESS) {
+            return r;
+        }
+        return createStream(&out.stream, out.green, CU_STREAM_NON_BLOCKING, 0);
+    };
+
+    ExecutionContextId firstGreenId{};
+    {
+        GreenScope gA{ popCtx, destroyGreen };
+        const CUresult r = createScope(gA);
+        if (r == CUDA_ERROR_NOT_SUPPORTED) {
+            GTEST_SKIP() << "Green context creation unsupported on this GPU";
+        }
+        ASSERT_EQ(r, CUDA_SUCCESS);
+        EXPECT_EQ(
+                ZL_errorCode(device->bindStream(gA.stream).report()),
+                ZL_ErrorCode_parameter_invalid);
+
+        ASSERT_EQ(pushCtx(gA.converted), CUDA_SUCCESS);
+        gA.pushed    = true;
+        firstGreenId = queryId(gA.stream);
+        EXPECT_EQ(firstGreenId, queryId(nullptr));
+        EXPECT_NE(firstGreenId, primaryId);
+        EXPECT_EQ(firstGreenId.secondary, static_cast<uint64_t>(gA.id));
+        EXPECT_EQ(
+                ZL_errorCode(device->bindStream(primaryStream.get()).report()),
+                ZL_ErrorCode_parameter_invalid);
+        EXPECT_EQ(
+                ZL_errorCode(device->bindStream(cudaStreamPerThread).report()),
+                ZL_ErrorCode_parameter_invalid);
+    }
+    {
+        GreenScope gB{ popCtx, destroyGreen };
+        ASSERT_EQ(createScope(gB), CUDA_SUCCESS);
+        ASSERT_EQ(pushCtx(gB.converted), CUDA_SUCCESS);
+        gB.pushed                              = true;
+        const ExecutionContextId secondGreenId = queryId(gB.stream);
+        EXPECT_NE(secondGreenId, primaryId);
+        EXPECT_NE(secondGreenId, firstGreenId);
+        EXPECT_EQ(secondGreenId.secondary, static_cast<uint64_t>(gB.id));
+    }
+}
+
+TEST(CudaBackendTest, BindsSpecialStreamsAndCrossThreadPrimaryStream)
+{
+    const int dev = currentDevice();
+    if (dev != 0) {
+        GTEST_SKIP() << "Fresh-worker uninitialized-context test requires "
+                        "device 0";
+    }
+    PFN_cuCtxGetCurrent_v4000 getCurrentCtx = nullptr;
+    ASSERT_TRUE(loadDriverFn("cuCtxGetCurrent", 4000, getCurrentCtx));
+
+    const CudaStream primaryStream;
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
+    ASSERT_NE(device, nullptr);
+    const Result<Stream> mainBound = device->bindStream(primaryStream.get());
+    ASSERT_FALSE(mainBound.isError());
+    const std::optional<ExecutionContextId> mainCtxId =
+            mainBound.value().executionContext();
+    ASSERT_TRUE(mainCtxId.has_value());
+
+    for (cudaStream_t handle : { static_cast<cudaStream_t>(nullptr),
+                                 cudaStreamLegacy,
+                                 cudaStreamPerThread,
+                                 primaryStream.get() }) {
+        CUresult beforeRes  = CUDA_ERROR_UNKNOWN;
+        CUcontext beforeCtx = nullptr;
+        ZL_ErrorCode code   = ZL_ErrorCode_GENERIC;
+        std::optional<ExecutionContextId> workerCtxId;
+        std::thread([&]() {
+            beforeRes                  = getCurrentCtx(&beforeCtx);
+            const Result<Stream> bound = device->bindStream(handle);
+            code = bound.isError() ? ZL_errorCode(bound.report())
+                                   : ZL_ErrorCode_no_error;
+            if (!bound.isError()) {
+                workerCtxId = bound.value().executionContext();
+            }
+        }).join();
+        EXPECT_EQ(beforeRes, CUDA_SUCCESS);
+        EXPECT_EQ(beforeCtx, nullptr);
+        EXPECT_EQ(code, ZL_ErrorCode_no_error) << ZL_ErrorCode_toString(code);
+        EXPECT_EQ(workerCtxId, mainCtxId);
+    }
+}
+
+TEST(CudaBackendTest, PreservesPendingCudaErrorOnPlatformAndGatherFailures)
+{
+    // Clean-entry failures clear our own runtime error slot, while dirty-entry
+    // failures never consume the caller's pre-existing pending CUDA error
+    // (observable across TUs only when linking one CUDA runtime).
+    const CudaStream native;
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
+    ASSERT_NE(device, nullptr);
+    const Result<Stream> bound = device->bindStream(native.get());
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
+
+    void* ptr_d = nullptr;
+    EXPECT_EQ(
+            ZL_errorCode(stream.allocate(
+                    std::numeric_limits<size_t>::max() / 2, 256, ptr_d)),
+            ZL_ErrorCode_allocation);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+
+    const PendingCudaErrorGuard clearOnExit;
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    EXPECT_EQ(
+            ZL_errorCode(stream.allocate(
+                    std::numeric_limits<size_t>::max() / 2, 256, ptr_d)),
+            ZL_ErrorCode_allocation);
+    EXPECT_NE(cudaGetLastError(), cudaSuccess);
+
+    const ZL_Report canGather = stream.canGatherJumpTables();
+    ASSERT_FALSE(ZL_isError(canGather));
+    const bool gatherSupported = ZL_validResult(canGather) != 0;
+    if (gatherSupported) {
+        ZL_CUDA_CHECK(cudaStreamBeginCapture(
+                native.get(), cudaStreamCaptureModeRelaxed));
+    }
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    GatheredJumpTables gathered;
+    EXPECT_EQ(
+            ZL_errorCode(stream.gatherJumpTables(
+                    jump_table::GatherMode::Heads, {}, {}, 0, gathered)),
+            gatherSupported ? ZL_ErrorCode_GENERIC
+                            : ZL_ErrorCode_temporaryLibraryLimitation);
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
+    if (gatherSupported) {
+        cudaGraph_t graph = nullptr;
+        ZL_CUDA_CHECK(cudaStreamEndCapture(native.get(), &graph));
+        ZL_CUDA_CHECK(cudaGraphDestroy(graph));
+    }
 }
 
 } // namespace

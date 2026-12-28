@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #include <memory>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,9 +34,7 @@
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
 #include "contrib/gpu/src/decompress/tests/two_stream_zstd_frame.h"
 #include "contrib/gpu/src/device/cuda_backend.hpp"
-#include "contrib/gpu/src/device/cuda_decode_status.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
-#include "contrib/gpu/src/device/cuda_platform.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/graph_builders.h"
@@ -2407,6 +2407,170 @@ TEST(GpuDecompressEndToEndTest, DecodesAMixedBatchOfJumpTablesAsTheCpuDoes)
                                  : std::string(cpuOutput.size(), 's'))
                 << "frame " << f;
     }
+}
+
+TEST(GpuDecompressEndToEndTest,
+     FreshWorkerDefaultStreamDeviceOnlyPrepareAndFinish)
+{
+    // A fresh worker thread makes no CUDA calls before prepareFrames on the
+    // default stream with a device-only frame. Preparing and finishing must
+    // both succeed and decode the exact bytes.
+    int ordinal = -1;
+    ZL_CUDA_CHECK(cudaGetDevice(&ordinal));
+    if (ordinal != 0) {
+        GTEST_SKIP() << "Requires main thread on CUDA device 0";
+    }
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string input = test::makeCompressibleBytes(100000, 29);
+    const std::string frame = testkit::withJumpTable(
+            testkit::makeFrameWithGraph(
+                    compressor,
+                    graphs::Store{}(),
+                    Input::refSerial(input.data(), input.size())));
+
+    Result<std::unique_ptr<Device>> created = makeCudaDevice(0);
+    ASSERT_FALSE(created.isError())
+            << ZL_ErrorCode_toString(ZL_errorCode(created.report()));
+    const std::unique_ptr<Device> device = std::move(created).value();
+
+    const Result<Stream> mainBound = device->bindStream(nullptr);
+    ASSERT_FALSE(mainBound.isError())
+            << ZL_ErrorCode_toString(ZL_errorCode(mainBound.report()));
+    const ZL_Report canGather = mainBound.value().canGatherJumpTables();
+    ASSERT_FALSE(ZL_isError(canGather))
+            << ZL_ErrorCode_toString(ZL_errorCode(canGather));
+    if (ZL_validResult(canGather) == 0) {
+        GTEST_SKIP() << "Device does not support jump-table gathering";
+    }
+
+    const DevicePtr<std::byte> src_d = deviceAlloc<std::byte>(frame.size());
+    ZL_CUDA_CHECK(cudaMemcpy(
+            src_d.get(), frame.data(), frame.size(), cudaMemcpyHostToDevice));
+    const DevicePtr<std::byte> dst_d     = deviceAlloc<std::byte>(input.size());
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(dst_d.get(), 0, input.size()));
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    ZL_CUDA_CHECK(cudaMemset(statuses_d.get(), 0xff, sizeof(uint32_t)));
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+
+    const ZL_GPU_Frame source{ .src_d   = src_d.get(),
+                               .src_h   = nullptr,
+                               .srcSize = frame.size() };
+    const poly::span<std::byte> dst{ dst_d.get(), input.size() };
+    const ZL_GPU_DecodeStatus status{ .failure_d       = failure_d.get(),
+                                      .frameStatuses_d = statuses_d.get() };
+
+    std::exception_ptr workerException;
+    std::thread worker([&]() {
+        try {
+            DCtx dctx;
+            ASSERT_FALSE(ZL_isError(dctx.refDevice(*device)));
+            size_t preparedSize  = 0;
+            uint32_t cpuFallback = ~0u;
+            const ZL_Report prep = dctx.prepareFrames(
+                    { &preparedSize, 1 },
+                    { &cpuFallback, 1 },
+                    { &source, 1 },
+                    nullptr);
+            ASSERT_FALSE(ZL_isError(prep))
+                    << ZL_ErrorCode_toString(ZL_errorCode(prep));
+            EXPECT_EQ(preparedSize, input.size());
+            EXPECT_EQ(cpuFallback, 0u);
+
+            size_t decodedSize  = 0;
+            const ZL_Report fin = dctx.decompressPrepared(
+                    { &dst, 1 }, { &decodedSize, 1 }, status, nullptr);
+            ASSERT_FALSE(ZL_isError(fin))
+                    << ZL_ErrorCode_toString(ZL_errorCode(fin));
+            EXPECT_EQ(ZL_validResult(fin), 1u);
+            EXPECT_EQ(decodedSize, input.size());
+            ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+        } catch (...) {
+            workerException = std::current_exception();
+        }
+    });
+    worker.join();
+    if (workerException != nullptr) {
+        std::rethrow_exception(workerException);
+    }
+    ASSERT_FALSE(HasFatalFailure());
+
+    EXPECT_EQ(deviceValue(failure_d.get()), 0u);
+    uint32_t frameStatus = ~0u;
+    ZL_CUDA_CHECK(cudaMemcpy(
+            &frameStatus,
+            statuses_d.get(),
+            sizeof(frameStatus),
+            cudaMemcpyDeviceToHost));
+    EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
+    EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input);
+}
+
+TEST(GpuDecompressEndToEndTest, CudaDecompressAndCreateCudaPreservePendingError)
+{
+    int count = 0;
+    ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
+    ASSERT_GT(count, 0);
+    Compressor compressor;
+    compressor.setParameter(CParam::FormatVersion, ZL_MAX_FORMAT_VERSION);
+    const std::string input = test::makeCompressibleBytes(4096, 37);
+    const std::string frame = testkit::makeFrameWithGraph(
+            compressor,
+            graphs::Store{}(),
+            Input::refSerial(input.data(), input.size()));
+
+    const DevicePtr<std::byte> dst_d     = deviceAlloc<std::byte>(input.size());
+    const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
+    const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(1);
+    ZL_CUDA_CHECK(cudaMemset(dst_d.get(), 0, input.size()));
+    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    ZL_CUDA_CHECK(cudaMemset(statuses_d.get(), 0xff, sizeof(uint32_t)));
+    ZL_CUDA_CHECK(cudaDeviceSynchronize());
+
+    const ZL_GPU_Frame source{ nullptr, frame.data(), frame.size() };
+    void* const dstPtr       = dst_d.get();
+    const size_t dstCapacity = input.size();
+    size_t dstSize           = 0;
+    const ZL_GPU_DecodeStatus status{ failure_d.get(),
+                                      statuses_d.get(),
+                                      nullptr };
+
+    struct ErrorDrain {
+        ~ErrorDrain()
+        {
+            (void)cudaGetLastError();
+        }
+    } drain;
+    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
+    ZL_GPU_Device* badDevice = nullptr;
+    EXPECT_EQ(
+            ZL_errorCode(ZL_GPU_Device_createCuda(&badDevice, count)),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(badDevice, nullptr);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+
+    const ZL_Report decoded = ZL_CUDA_decompress(
+            &dstPtr, &dstCapacity, &dstSize, &source, 1, &status, nullptr);
+    EXPECT_FALSE(ZL_isError(decoded))
+            << ZL_ErrorCode_toString(ZL_errorCode(decoded));
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
+    if (!ZL_isError(decoded)) {
+        EXPECT_EQ(ZL_validResult(decoded), 1u);
+        EXPECT_EQ(dstSize, input.size());
+    }
+
+    ZL_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    EXPECT_EQ(deviceValue(failure_d.get()), 0u);
+    uint32_t frameStatus = ~0u;
+    ZL_CUDA_CHECK(cudaMemcpy(
+            &frameStatus,
+            statuses_d.get(),
+            sizeof(frameStatus),
+            cudaMemcpyDeviceToHost));
+    EXPECT_EQ(frameStatus, ZL_ErrorCode_no_error);
+    EXPECT_EQ(deviceBytes(dst_d.get(), input.size()), input);
 }
 
 } // namespace

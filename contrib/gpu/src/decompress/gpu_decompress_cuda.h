@@ -18,11 +18,24 @@ extern "C" {
  * @brief Creates an immutable device handle for CUDA device @p ordinal.
  *
  * Creation queries hardware capabilities for @p ordinal once without calling
- * `cudaSetDevice` and selects the device's immutable codec kernels. At
- * decompression time, the caller makes CUDA device @p ordinal current on the
- * calling thread and passes streams owned by that device and current CUDA
- * context. Decompression never changes the current CUDA device. The CUDA
- * runtime and driver must be version 12.8 or newer.
+ * `cudaSetDevice` and selects the device's immutable codec kernels. Creation
+ * inspects each CUDA query's return status directly and never consumes a
+ * caller's pre-existing pending CUDA error. An unrelated recoverable pending
+ * CUDA error on the calling thread remains in the CUDA error slot and does not
+ * cause creation of a valid ordinal to fail. Invalid ordinals return
+ * `parameter_invalid` even while a caller error is pending. If a CUDA query
+ * fails on a thread with no pending error, creation clears its own CUDA error
+ * before returning.
+ *
+ * At decompression time, the caller makes CUDA device @p ordinal current on the
+ * calling thread and passes standard (non-captured) CUDA streams owned by that
+ * device and current CUDA context. Decompression never changes the current CUDA
+ * device. The caller must keep the active CUDA context (including any green
+ * context) alive across `ZL_GPU_DCtx_prepareFrames`,
+ * `ZL_GPU_DCtx_decompressPrepared`, and all enqueued work. Full decompressions
+ * stage kernel descriptors from temporary host buffers and are not supported
+ * inside CUDA graph capture. The CUDA runtime and driver must be version 12.8
+ * or newer.
  *
  * All CUDA devices of the process share one private memory pool for each CUDA
  * device ordinal. The first allocation on a CUDA device creates its pool, and
@@ -67,6 +80,12 @@ ZL_Report ZL_GPU_Device_createCuda(ZL_GPU_Device** out, int ordinal);
  * provider, which frees its device memory in the order of @p stream before
  * this function returns.
  *
+ * This function inspects each CUDA call's return status directly and never
+ * consumes a caller's pre-existing pending CUDA error. An unrelated recoverable
+ * pending CUDA error on the calling thread remains pending and does not fail a
+ * valid decode. Pass a standard (non-captured) CUDA stream; recording full
+ * decompressions into a CUDA graph is not supported.
+ *
  * Each call creates and frees its own temporary device. The memory pool of the
  * CUDA device outlives that handle, so later calls reuse its memory. To decode
  * many batches without a new device and context for each one, keep one device
@@ -74,8 +93,9 @@ ZL_Report ZL_GPU_Device_createCuda(ZL_GPU_Device** out, int ordinal);
  *
  * @param status The status outputs of the call, with device buffers of the
  * current device, as `ZL_GPU_DCtx_decompress` describes them.
- * @param stream CUDA stream of the current device, NULL for the default
- * stream, `cudaStreamLegacy`, or `cudaStreamPerThread`.
+ * @param stream Standard (non-captured) CUDA stream of the current device and
+ * current CUDA context, NULL for the default stream, `cudaStreamLegacy`, or
+ * `cudaStreamPerThread`.
  * @returns The number of frames that planning accepted, or an error, as
  * `ZL_GPU_DCtx_decompress` returns them.
  */
