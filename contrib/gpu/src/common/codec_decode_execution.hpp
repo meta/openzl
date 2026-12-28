@@ -354,11 +354,14 @@ struct DecodeShard {
 
 /**
  * One device's kernels for each standard codec, indexed by standard transform
- * ID. Each list is in the device's order of preference. A device leaves out
- * the kernels that cannot run in this process.
+ * ID. Each span is in the device's order of preference and borrows static or
+ * otherwise long-lived @c DecodeKernel records that outlive the table. Each
+ * distinct standard transform ID must point to distinct @c DecodeKernel records
+ * so @c chooseDecodeShards keeps runs of different transforms in separate
+ * shards. A device leaves out the kernels that cannot run in this process.
  */
 using DecodeKernelTable =
-        std::array<std::vector<DecodeKernel>, ZL_StandardTransformID_end>;
+        std::array<poly::span<const DecodeKernel>, ZL_StandardTransformID_end>;
 
 /**
  * The kinds of a device's kernels that run no codec. The engine plans the runs

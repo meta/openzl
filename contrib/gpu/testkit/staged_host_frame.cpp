@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "contrib/gpu/testkit/host_frame.h"
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 
 namespace openzl::gpu::testkit {
 
@@ -16,7 +16,7 @@ StagedHostFrame::StagedHostFrame(std::string frame)
 {
     const poly::span<const std::byte> frame_h = StagedHostFrame::frame();
     if (ZL_isError(
-                appendHostFrame(device_->defaultStream(), frame_h, parsed_))) {
+                appendHostFrame(device_->unboundStream(), frame_h, parsed_))) {
         throw std::runtime_error("cannot parse the frame");
     }
     DCtxPool pool;

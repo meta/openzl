@@ -90,9 +90,10 @@ cpp_unittest(
     ),
     deps = [
         "../../../..:zstronglib",
+        "../../testkit:cuda_test_device",
         "../decompress:decompress",
-        "../device:cuda_device",
-        "../device:device",
+        "../device:backend",
+        "../device:cuda_backend",
         "fbsource//third-party/googletest:gtest",
         ":cuda_error",
         ":cuda_launch",

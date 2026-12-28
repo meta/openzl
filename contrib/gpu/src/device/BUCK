@@ -27,12 +27,13 @@ cpp_library(
     ],
 )
 
-# Device-runtime operations used by the host decode code; runtime-agnostic.
+# Backend pairing one Platform with OpenZL kernel tables, decoder services,
+# and bound streams; vendor-agnostic.
 cpp_library(
     # @autodeps-skip
-    name = "device",
-    srcs = ["device.cpp"],
-    headers = relative_headers(["device.hpp"]),
+    name = "backend",
+    srcs = ["backend.cpp"],
+    headers = relative_headers(["backend.hpp"]),
     header_namespace = "",
     deps = [":decode_dispatch"],
     exported_deps = [
@@ -40,11 +41,12 @@ cpp_library(
         "../../../../cpp:openzl_cpp",
         "../common:codec_decode_execution",
         "../common:jump_table_format",
+        "../common:result",
         ":platform",
     ],
 )
 
-# Selects a kernel for each codec run and batches runs by kernel. Every runtime
+# Selects a kernel for each codec run and batches runs by kernel. Every backend
 # shares it.
 cpp_library(
     # @autodeps-skip
@@ -62,6 +64,7 @@ cpp_unittest(
     srcs = ["tests/DecodeDispatchTest.cpp"],
     network_access = network_access_utils.none(),
     deps = [
+        "../common:codec_decode_execution",
         "fbsource//third-party/googletest:gtest",
         ":decode_dispatch",
     ],
@@ -111,16 +114,16 @@ cpp_unittest(
 
 cpp_library(
     # @autodeps-skip
-    name = "cuda_device",
+    name = "cuda_backend",
     srcs = [
+        "cuda_backend.cpp",
         "cuda_decode_status.cu",
-        "cuda_device.cpp",
         "cuda_kernel_table.cpp",
     ],
     headers = relative_headers([
+        "cuda_backend.hpp",
         "cuda_decode_status.hpp",
         "cuda_kernel_table.hpp",
-        "cuda_device.hpp",
     ]),
     header_namespace = "",
     nvcc_flags = get_nvcc_arch_args() + ["-lineinfo"],
@@ -143,10 +146,8 @@ cpp_library(
         ":cuda_platform",
     ],
     exported_deps = [
-        "../codecs/zstd:zstd_frame",
         "../common:cuda_target",
-        "../common:result",
-        ":device",
+        ":backend",
     ],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
@@ -171,6 +172,7 @@ cpp_library(
     srcs = ["cuda_pinned_staging_cache.cpp"],
     headers = relative_headers(["cuda_pinned_staging_cache.hpp"]),
     header_namespace = "",
+    deps = ["../common:cuda_error_guard"],
     exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
@@ -201,8 +203,8 @@ cpp_unittest(
 
 cpp_unittest(
     # @autodeps-skip
-    name = "cuda_device_test",
-    srcs = ["tests/CudaDeviceTest.cpp"],
+    name = "cuda_backend_test",
+    srcs = ["tests/CudaBackendTest.cpp"],
     keep_gpu_sections = True,
     labels = [tpx_labels.serialize]
     + ci.labels(
@@ -225,7 +227,8 @@ cpp_unittest(
         "../common:cuda_raii",
         "../common:cuda_target_probe",
         "fbsource//third-party/googletest:gtest",
-        ":cuda_device",
+        ":cuda_backend",
+        ":decode_dispatch",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
 )

@@ -25,9 +25,10 @@
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/jump_table_frame.h"
@@ -331,10 +332,10 @@ TEST(DecodeDivideByCudaTest, DecodesMixedWidthsSizesAndAlignmentsInOneBatch)
                bytesOf(vals));
     }
 
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     const ZL_Report res                  = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             runs,
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -413,7 +414,7 @@ void verifyOverflowThreshold(
             30);
     const std::array<BoundCodecRun, 3> runs{ r0.run, r1.run, r2.run };
 
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     const DevicePtr<uint32_t> statuses_d = deviceAlloc<uint32_t>(3);
     ZL_CUDA_CHECK(cudaMemset(statuses_d.get(), 0, 3 * sizeof(uint32_t)));
@@ -423,7 +424,7 @@ void verifyOverflowThreshold(
     };
 
     const ZL_Report res =
-            testkit::launchRuns(device->defaultStream(), kernel, runs, failure);
+            testkit::launchRuns(device->unboundStream(), kernel, runs, failure);
     ASSERT_FALSE(ZL_isError(res));
     ZL_CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -492,12 +493,12 @@ TEST(DecodeDivideByCudaTest, IgnoresPendingErrorAndRejectsSliceCountOverflow)
     std::string expected;
     auto devRun = makeRealDeviceRun<uint32_t>(
             test::makeDivisibleValues<uint32_t>(256, 9, 30), 9, 0, 0, expected);
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
     const ZL_Report res = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             { &devRun->run, 1 },
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -603,13 +604,14 @@ TEST(DecodeDivideByCudaTest, EndToEndProvesActualGpuDispatchForAllWidths)
     // Proof 1: Explicitly verify planDecodeExecution on CudaDevice assigns
     // shards specifically to kernel "divide_by.cuda".
     {
-        const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+        const std::unique_ptr<Device> device =
+                testkit::makeCurrentCudaTestDevice();
         const ZL_GPU_Frame hostSrc{ .src_d   = nullptr,
                                     .src_h   = frames[2].data(),
                                     .srcSize = frames[2].size() };
         ParsedFrames parsed;
         ASSERT_FALSE(ZL_isError(
-                parseFrames(device->defaultStream(), { &hostSrc, 1 }, parsed)));
+                parseFrames(device->unboundStream(), { &hostSrc, 1 }, parsed)));
         DCtxPool pool;
         Result<std::vector<PreparedGPUChunk>> prepared =
                 prepareChunksForPlanning(parsed, pool);
@@ -618,7 +620,8 @@ TEST(DecodeDivideByCudaTest, EndToEndProvesActualGpuDispatchForAllWidths)
         for (PreparedGPUChunk& ch : prepared.value()) {
             views.push_back(viewOf(ch));
         }
-        Result<PlannedDecode> planned = planDecodeExecution(*device, views);
+        Result<PlannedDecode> planned =
+                planDecodeExecution(device->kernelTable(), views);
         ASSERT_FALSE(planned.isError());
         bool sawDivideByCuda = false;
         for (const PlannedShard& shard : planned.value().shards) {
@@ -1018,7 +1021,7 @@ TEST(DecodeDivideByCudaTest,
     // dispatch mode misroutes tiles, writes past guard sentinels, misaligns a
     // tile seam, or misses overflow.
     const DecodeKernel& kernel           = divideByCudaKernel();
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
 
     auto runAndVerify =
             [&](std::vector<std::unique_ptr<DeviceDivideByRun>>& owned,
@@ -1031,7 +1034,7 @@ TEST(DecodeDivideByCudaTest,
                 }
                 const DevicePtr<uint64_t> failure_d = clearedFailureWord();
                 const ZL_Report res                 = testkit::launchRuns(
-                        device->defaultStream(),
+                        device->unboundStream(),
                         kernel,
                         runs,
                         testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -1242,7 +1245,7 @@ TEST(DecodeDivideByCudaTest,
             .frameStatuses_d = statuses_d.get(),
         };
         const ZL_Report res = testkit::launchRuns(
-                device->defaultStream(), kernel, runs, failure);
+                device->unboundStream(), kernel, runs, failure);
         ASSERT_FALSE(ZL_isError(res));
         ZL_CUDA_CHECK(cudaDeviceSynchronize());
         const uint64_t word = readDeviceU64(failure_d.get());

@@ -117,13 +117,13 @@ cpp_library(
     exported_deps = [":testkit"],
 )
 
-# Test device whose memory is host memory, so CPU tests can run the host code
+# Test backend whose memory is host memory, so CPU tests can run the host code
 # that reads device memory.
 cpp_library(
     # @autodeps-skip
-    name = "host_memory_device",
-    srcs = ["host_memory_device.cpp"],
-    headers = relative_headers(["host_memory_device.h"]),
+    name = "host_memory_backend",
+    srcs = ["host_memory_backend.cpp"],
+    headers = relative_headers(["host_memory_backend.h"]),
     header_namespace = "",
     deps = [
         "../../..:zstronglib",
@@ -131,7 +131,7 @@ cpp_library(
     ],
     exported_deps = [
         "../src/checksum:checksum_check",
-        "../src/device:device",
+        "../src/device:backend",
     ],
 )
 
@@ -142,7 +142,22 @@ cpp_library(
     srcs = ["launch_runs.cpp"],
     headers = relative_headers(["launch_runs.h"]),
     header_namespace = "",
-    exported_deps = ["../src/device:device"],
+    exported_deps = ["../src/device:backend"],
+)
+
+# Checked CUDA test Device and Stream helpers for GPU tests.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_test_device",
+    headers = relative_headers(["cuda_test_device.h"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../..:zstronglib",
+        "../src/common:result",
+        "../src/device:backend",
+        "../src/device:cuda_backend",
+    ],
+    exported_external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 # Parses a frame that has only a host copy, for the decompression tests.
@@ -153,11 +168,11 @@ cpp_library(
     header_namespace = "",
     exported_deps = [
         "../src/decompress:decompress",
-        "../src/device:device",
+        "../src/device:backend",
     ],
 )
 
-# A frame staged for planning on the host memory device, as decompressChunks
+# A frame staged for planning on the host memory backend, as decompressChunks
 # stages it, for the binding and executor tests.
 cpp_library(
     # @autodeps-skip
@@ -167,11 +182,11 @@ cpp_library(
     header_namespace = "",
     deps = [
         ":host_frame",
-        ":host_memory_device",
+        ":host_memory_backend",
     ],
     exported_deps = [
         "../src/decompress:decompress",
-        "../src/device:device",
+        "../src/device:backend",
     ],
 )
 
@@ -208,14 +223,15 @@ cpp_library(
 
 cpp_unittest(
     # @autodeps-skip
-    name = "host_memory_device_test",
-    srcs = ["tests/HostMemoryDeviceTest.cpp"],
+    name = "host_memory_backend_test",
+    srcs = ["tests/HostMemoryBackendTest.cpp"],
     network_access = network_access_utils.none(),
     deps = [
         "../src/common:jump_table_format",
-        "../src/device:device",
+        "../src/device:backend",
+        "../src/device:decode_dispatch",
         "fbsource//third-party/googletest:gtest",
-        ":host_memory_device",
+        ":host_memory_backend",
     ],
 )
 

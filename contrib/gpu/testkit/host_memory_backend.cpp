@@ -1,6 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -9,6 +9,7 @@
 #include <new>
 
 #include "contrib/gpu/src/common/failure_report.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
 #include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/shared/xxhash.h"
@@ -188,10 +189,59 @@ jt::GatherSlot gatherRanges(
     return { static_cast<uint32_t>(jt::GatherStatus::Ok), 0, pos, 0 };
 }
 
-class HostMemoryDevice final : public Device {
+class HostMemoryPlatform final : public Platform {
    public:
-    HostMemoryDevice(size_t* roundTrips, size_t* bytesToHost)
-            : Device(kernelTable()),
+    ZL_Report allocate(size_t size, size_t alignment, void*, void*& ptr_d)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        if (size == 0) {
+            ptr_d = nullptr;
+            return ZL_returnSuccess();
+        }
+        // std::aligned_alloc needs a size that is a multiple of the alignment.
+        size_t const roundedSize =
+                (size + alignment - 1) / alignment * alignment;
+        ZL_ERR_IF_LT(roundedSize, size, allocation);
+        void* const allocation = std::aligned_alloc(alignment, roundedSize);
+        ZL_ERR_IF_NULL(allocation, allocation);
+        ptr_d = allocation;
+        return ZL_returnSuccess();
+    }
+
+    void deallocate(void* ptr_d, void*) noexcept override
+    {
+        std::free(ptr_d);
+    }
+
+    ZL_Report copyDeviceToDevice(
+            poly::span<const DeviceToDeviceCopy> copies,
+            void*) override
+    {
+        for (const DeviceToDeviceCopy& copy : copies) {
+            if (copy.size != 0) {
+                std::memcpy(copy.dst_d, copy.src_d, copy.size);
+            }
+        }
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy> copies, void*)
+            override
+    {
+        for (const HostToDeviceCopy& copy : copies) {
+            if (!copy.src_h.empty()) {
+                std::memcpy(copy.dst_d, copy.src_h.data(), copy.src_h.size());
+            }
+        }
+        return ZL_returnSuccess();
+    }
+};
+
+class HostMemoryBackend final : public Backend {
+   public:
+    HostMemoryBackend(size_t* roundTrips, size_t* bytesToHost)
+            : Backend(std::make_unique<HostMemoryPlatform>()),
               roundTrips_(roundTrips),
               bytesToHost_(bytesToHost)
     {
@@ -229,67 +279,6 @@ class HostMemoryDevice final : public Device {
             size_t numFrames) override
     {
         finishStatusesOnHost(failure, numFrames);
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doCopyToHostAndSynchronize(
-            poly::span<const DeviceToHostCopy> copies,
-            void*) override
-    {
-        countRoundTrip();
-        for (const DeviceToHostCopy& copy : copies) {
-            if (!copy.dst_h.empty()) {
-                std::memcpy(copy.dst_h.data(), copy.src_d, copy.dst_h.size());
-                countBytesToHost(copy.dst_h.size());
-            }
-        }
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doAllocate(size_t size, size_t alignment, void*, void*& ptr_d)
-            override
-    {
-        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-        if (size == 0) {
-            ptr_d = nullptr;
-            return ZL_returnSuccess();
-        }
-        // std::aligned_alloc needs a size that is a multiple of the alignment.
-        size_t const roundedSize =
-                (size + alignment - 1) / alignment * alignment;
-        ZL_ERR_IF_LT(roundedSize, size, allocation);
-        void* const allocation = std::aligned_alloc(alignment, roundedSize);
-        ZL_ERR_IF_NULL(allocation, allocation);
-        ptr_d = allocation;
-        return ZL_returnSuccess();
-    }
-
-    void doDeallocate(void* ptr_d, void*) noexcept override
-    {
-        std::free(ptr_d);
-    }
-
-    ZL_Report doCopyDeviceToDevice(
-            poly::span<const DeviceToDeviceCopy> copies,
-            void*) override
-    {
-        for (const DeviceToDeviceCopy& copy : copies) {
-            if (copy.size != 0) {
-                std::memcpy(copy.dst_d, copy.src_d, copy.size);
-            }
-        }
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doCopyHostToDevice(
-            poly::span<const HostToDeviceCopy> copies,
-            void*) override
-    {
-        for (const HostToDeviceCopy& copy : copies) {
-            if (!copy.src_h.empty()) {
-                std::memcpy(copy.dst_d, copy.src_h.data(), copy.src_h.size());
-            }
-        }
         return ZL_returnSuccess();
     }
 
@@ -366,12 +355,34 @@ const DecodeKernel& hostChecksumKernel(ZL_ErrorCode code)
             : HostChecksumKernel<ZL_ErrorCode_compressedChecksumWrong>::kKernel;
 }
 
+std::unique_ptr<Backend> makeHostMemoryBackend(
+        size_t* roundTrips,
+        size_t* bytesToHost)
+{
+    try {
+        return std::make_unique<HostMemoryBackend>(roundTrips, bytesToHost);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+
 std::unique_ptr<Device> makeHostMemoryDevice(
         size_t* roundTrips,
         size_t* bytesToHost)
 {
-    return std::unique_ptr<Device>{ new (std::nothrow) HostMemoryDevice{
-            roundTrips, bytesToHost } };
+    try {
+        std::unique_ptr<Backend> backend =
+                makeHostMemoryBackend(roundTrips, bytesToHost);
+        if (backend == nullptr) {
+            return nullptr;
+        }
+        return std::make_unique<Device>(
+                std::move(backend),
+                DeviceId{},
+                HostMemoryBackend::kernelTable());
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
 }
 
 } // namespace openzl::gpu::testkit

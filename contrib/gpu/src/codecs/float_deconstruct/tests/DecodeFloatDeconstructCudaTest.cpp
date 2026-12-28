@@ -19,7 +19,9 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
+#include "contrib/gpu/src/device/decode_dispatch.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/codecs/float_deconstruct/decode_float_deconstruct_kernel.h"
 #include "openzl/common/wire_format.h"
@@ -330,10 +332,10 @@ ZL_Report decodeBatch(
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs)
 {
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ZL_Report const result               = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             runs,
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -533,7 +535,7 @@ TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
     // Fails if launch reports an error or clears it.
     const DecodeKernel& kernel = kernelNamed("float_deconstruct.bf16.cuda");
     const Bf16Batch batch{ { 1000 }, { 0 }, 0 };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const DevicePtr<uint64_t> failure_d = clearedFailureWord();
     const FailureOutputs failure =
@@ -542,7 +544,7 @@ TEST(DecodeFloatDeconstructCudaTest, IgnoresAnErrorThatTheCallerLeftPending)
     ASSERT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
 
     ZL_Report const result = testkit::launchRuns(
-            device->defaultStream(), kernel, batch.runs, failure);
+            device->unboundStream(), kernel, batch.runs, failure);
 
     EXPECT_FALSE(ZL_isError(result));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
@@ -785,11 +787,12 @@ TEST(DecodeFloatDeconstructCudaTest, SplitsBf16F32AndF16RunsIntoThreeBatches)
     for (const BoundCodecRun& run : runs) {
         infos.push_back(run.info);
     }
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     std::vector<DecodeShard> shards;
 
-    ASSERT_FALSE(ZL_isError(device->chooseDecodeShards(infos, shards)));
+    ASSERT_FALSE(ZL_isError(
+            chooseDecodeShards(device->kernelTable(), infos, shards)));
 
     ASSERT_EQ(shards.size(), 3);
     EXPECT_EQ(

@@ -20,9 +20,14 @@
 
 #include "contrib/gpu/src/allocation/decode_resources.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
+#include "contrib/gpu/src/execution/decode_binding.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
+#include "contrib/gpu/src/planning/decode_plan.hpp"
+#include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "contrib/gpu/testkit/staged_host_frame.h"
 #include "contrib/gpu/testkit/thread_pool_executor.h"
@@ -337,17 +342,19 @@ constexpr DecodeKernel kSmall{
     .launch   = launchSmall,
 };
 
-/// @p kernel for every codec of the float frame below, except @p missing.
-DecodeKernelTable tableOf(
-        const DecodeKernel& kernel,
-        std::optional<ZL_IDType> missing = std::nullopt)
+/// @c kRecorded for every codec of the float frame below, except @p missing.
+DecodeKernelTable tableOf(std::optional<ZL_IDType> missing = std::nullopt)
 {
+    static constexpr DecodeKernel kConstantRecorded = kRecorded;
+    static constexpr DecodeKernel kFloatRecorded    = kRecorded;
     DecodeKernelTable table{};
-    for (const ZL_IDType trid : { ZL_StandardTransformID_constant_serial,
-                                  ZL_StandardTransformID_float_deconstruct }) {
-        if (trid != missing) {
-            table[trid] = { kernel };
-        }
+    if (missing != ZL_StandardTransformID_constant_serial) {
+        table[ZL_StandardTransformID_constant_serial] = { &kConstantRecorded,
+                                                          1 };
+    }
+    if (missing != ZL_StandardTransformID_float_deconstruct) {
+        table[ZL_StandardTransformID_float_deconstruct] = { &kFloatRecorded,
+                                                            1 };
     }
     return table;
 }
@@ -358,25 +365,130 @@ DecodeKernelTable tableOf(
  */
 DecodeKernelTable variantTable()
 {
-    DecodeKernelTable table                       = tableOf(kRecorded);
-    table[ZL_StandardTransformID_constant_serial] = { kSmall, kRecorded };
+    static constexpr DecodeKernel kVariantKernels[] = { kSmall, kRecorded };
+    DecodeKernelTable table                         = tableOf();
+    table[ZL_StandardTransformID_constant_serial]   = kVariantKernels;
     return table;
 }
 
 /**
- * A device over host memory that records each call, and whose kernels record
- * each launch and decode nothing.
+ * A host-memory platform that records each platform call.
  *
  * Device-to-device copies run with memcpy, so a test can read what reached
- * the destination. Device-to-host copies are only recorded.
+ * the destination.
  */
-class RecordingDevice final : public Device {
+class RecordingPlatform final : public Platform {
    public:
-    explicit RecordingDevice(DecodeKernelTable table = tableOf(kRecorded))
-            : Device(kernelTable(std::move(table))), events(recordedEvents())
+    explicit RecordingPlatform(std::vector<std::string>& events) noexcept
+            : events_(events)
+    {
+    }
+
+    ZL_Report fork(void*, size_t count, std::vector<void*>& branches) override
+    {
+        events_.push_back("fork " + std::to_string(count));
+        branches.clear();
+        for (size_t i = 0; i < count; ++i) {
+            branches.push_back(&branchMarkers().at(i));
+        }
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report join(void*, poly::span<void* const> branches) noexcept override
+    {
+        events_.push_back("join " + std::to_string(branches.size()));
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report allocate(size_t size, size_t alignment, void*, void*& ptr_d)
+            override
+    {
+        events_.emplace_back("allocate");
+        size_t const rounded = (size + alignment - 1) / alignment * alignment;
+        ptr_d                = std::aligned_alloc(alignment, rounded);
+        return ZL_returnSuccess();
+    }
+
+    void deallocate(void* ptr_d, void*) noexcept override
+    {
+        events_.emplace_back(
+                ptr_d == nullptr ? "deallocate null" : "deallocate");
+        std::free(ptr_d);
+    }
+
+    ZL_Report copyDeviceToDevice(
+            poly::span<const DeviceToDeviceCopy> copies,
+            void*) override
+    {
+        events_.emplace_back("copy " + std::to_string(copies.size()));
+        for (const DeviceToDeviceCopy& copy : copies) {
+            std::memcpy(copy.dst_d, copy.src_d, copy.size);
+        }
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report copyHostToDevice(poly::span<const HostToDeviceCopy>, void*)
+            override
+    {
+        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+        ZL_ERR(logicError, "The executor copies no host memory");
+    }
+
+   private:
+    std::vector<std::string>& events_;
+};
+
+class RecordingBackend final : public Backend {
+   public:
+    explicit RecordingBackend(std::vector<std::string>& events)
+            : Backend(std::make_unique<RecordingPlatform>(events)),
+              events_(events)
+    {
+    }
+
+   protected:
+    ZL_Report doInitializeDecodeStatuses(
+            const FailureOutputs&,
+            poly::span<const uint32_t>,
+            uint64_t,
+            void*,
+            size_t) override
+    {
+        events_.emplace_back("initializeDecodeStatuses");
+        return ZL_returnSuccess();
+    }
+
+    ZL_Report doFinishDecodeStatuses(const FailureOutputs&, void*, size_t)
+            override
+    {
+        events_.emplace_back("finishDecodeStatuses");
+        return ZL_returnSuccess();
+    }
+
+   private:
+    std::vector<std::string>& events_;
+};
+
+class RecordingDevice final {
+   public:
+    explicit RecordingDevice(DecodeKernelTable table = tableOf())
+            : events(recordedEvents()),
+              device_(std::make_unique<RecordingBackend>(events),
+                      DeviceId{},
+                      kernelTable(std::move(table)))
     {
         events.clear();
         recordingAnswers() = {};
+    }
+
+    Stream unboundStream() const noexcept
+    {
+        return device_.unboundStream();
+    }
+
+    const DeviceKernelTable& kernelTable() const noexcept
+    {
+        return device_.kernelTable();
     }
 
     std::vector<std::string>& events;
@@ -390,82 +502,8 @@ class RecordingDevice final : public Device {
         return kernels;
     }
 
-   protected:
-    ZL_Report doFork(void*, size_t count, std::vector<void*>& branches) override
-    {
-        events.push_back("fork " + std::to_string(count));
-        branches.clear();
-        for (size_t i = 0; i < count; ++i) {
-            branches.push_back(&branchMarkers().at(i));
-        }
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doJoin(void*, poly::span<const Stream> branches) noexcept override
-    {
-        events.push_back("join " + std::to_string(branches.size()));
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doCopyToHostAndSynchronize(
-            poly::span<const DeviceToHostCopy>,
-            void*) override
-    {
-        events.emplace_back("copyToHost");
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doAllocate(size_t size, size_t alignment, void*, void*& ptr_d)
-            override
-    {
-        events.emplace_back("allocate");
-        size_t const rounded = (size + alignment - 1) / alignment * alignment;
-        ptr_d                = std::aligned_alloc(alignment, rounded);
-        return ZL_returnSuccess();
-    }
-
-    void doDeallocate(void* ptr_d, void*) noexcept override
-    {
-        events.emplace_back(
-                ptr_d == nullptr ? "deallocate null" : "deallocate");
-        std::free(ptr_d);
-    }
-
-    ZL_Report doCopyDeviceToDevice(
-            poly::span<const DeviceToDeviceCopy> copies,
-            void*) override
-    {
-        events.emplace_back("copy " + std::to_string(copies.size()));
-        for (const DeviceToDeviceCopy& copy : copies) {
-            std::memcpy(copy.dst_d, copy.src_d, copy.size);
-        }
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doCopyHostToDevice(poly::span<const HostToDeviceCopy>, void*)
-            override
-    {
-        ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-        ZL_ERR(logicError, "The executor copies no host memory");
-    }
-
-    ZL_Report doInitializeDecodeStatuses(
-            const FailureOutputs&,
-            poly::span<const uint32_t>,
-            uint64_t,
-            void*,
-            size_t) override
-    {
-        events.emplace_back("initializeDecodeStatuses");
-        return ZL_returnSuccess();
-    }
-
-    ZL_Report doFinishDecodeStatuses(const FailureOutputs&, void*, size_t)
-            override
-    {
-        events.emplace_back("finishDecodeStatuses");
-        return ZL_returnSuccess();
-    }
+   private:
+    Device device_;
 };
 
 template <typename T>
@@ -654,7 +692,7 @@ TEST(DecodeExecutorTest, MeasuresEveryShardWhilePlanning)
     RecordingDevice device;
 
     const PlannedDecode decode =
-            valueOf(planDecodeExecution(device, frame.views()));
+            valueOf(planDecodeExecution(device.kernelTable(), frame.views()));
 
     ASSERT_EQ(decode.shards.size(), 2);
     EXPECT_EQ(decode.shards[0].codecRuns.size(), 2);
@@ -682,8 +720,8 @@ TEST(DecodeExecutorTest, RanksEachRunInCoresDecodeOrder)
               .content      = true,
               .chunkSize    = 16,
               .afterContent = 4 });
-    const PlannedDecode decode =
-            valueOf(planDecodeExecution(device, frame.views(), checksums));
+    const PlannedDecode decode = valueOf(planDecodeExecution(
+            device.kernelTable(), frame.views(), checksums));
     ASSERT_EQ(decode.checks.size(), decode.checkRuns.size());
 
     std::vector<std::pair<uint64_t, std::string>> runs;
@@ -728,11 +766,11 @@ TEST(DecodeExecutorTest, LaunchesEachBatchInWaveOrder)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     device.events.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -757,10 +795,10 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
     recordingAnswers().extraBytes = 1000;
     recordingAnswers().alignment  = 512;
     const DecodeWithBuffers first{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers second{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const PlannedDecode* const decodes[] = { &first.decode, &second.decode };
     const MergedBatches merged           = valueOf(mergeDecodeShards(decodes));
@@ -770,7 +808,7 @@ TEST(DecodeExecutorTest, MergesTheShardsOfOneWaveAcrossDecodes)
     device.events.clear();
 
     ZL_Report const result = launchDecodes(
-            device.defaultStream(),
+            device.unboundStream(),
             merged,
             launches,
             scratch.span(),
@@ -810,19 +848,21 @@ TEST(DecodeExecutorTest, LaunchesTheCompressedChecksFirstInWaveZero)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers unchecked{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     // The recording kernel reads no bytes, so any chunk with room for its
     // checksum does.
     const std::vector<ChunkChecksums> checksums(
             frame.views().size(), { .compressed = true, .chunkSize = 4 });
     const DecodeWithBuffers checked{
-        frame, valueOf(planDecodeExecution(device, frame.views(), checksums))
+        frame,
+        valueOf(planDecodeExecution(
+                device.kernelTable(), frame.views(), checksums))
     };
     device.events.clear();
 
     ZL_Report const result =
-            mergeAndLaunch(device.defaultStream(), { &unchecked, &checked });
+            mergeAndLaunch(device.unboundStream(), { &unchecked, &checked });
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -871,15 +911,18 @@ TEST(DecodeExecutorTest,
           .afterContent = 4 },
     };
     const DecodeWithBuffers d0{
-        frame, valueOf(planDecodeExecution(device, frame.views(), contentOnly))
+        frame,
+        valueOf(planDecodeExecution(
+                device.kernelTable(), frame.views(), contentOnly))
     };
     const DecodeWithBuffers d1{
-        frame, valueOf(planDecodeExecution(device, frame.views(), both))
+        frame,
+        valueOf(planDecodeExecution(device.kernelTable(), frame.views(), both))
     };
 
     device.events.clear();
     ASSERT_FALSE(
-            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d1 })));
+            ZL_isError(mergeAndLaunch(device.unboundStream(), { &d0, &d1 })));
     const std::vector<std::string> expectedMixed{
         "checksum" + tridsOf(0, 1),
         "content_checksum" + tridsOf(0, 2),
@@ -889,7 +932,7 @@ TEST(DecodeExecutorTest,
 
     device.events.clear();
     ASSERT_FALSE(
-            ZL_isError(mergeAndLaunch(device.defaultStream(), { &d0, &d0 })));
+            ZL_isError(mergeAndLaunch(device.unboundStream(), { &d0, &d0 })));
     const std::vector<std::string> expectedContentOnly{
         "content_checksum" + tridsOf(0, 2),
         "copy 2",
@@ -906,7 +949,9 @@ TEST(DecodeExecutorTest,
     };
     EXPECT_EQ(
             ZL_errorCode(planDecodeExecution(
-                                 device, frame.views(), overflowAfterContent)
+                                 device.kernelTable(),
+                                 frame.views(),
+                                 overflowAfterContent)
                                  .report()),
             ZL_ErrorCode_srcSize_tooSmall);
 }
@@ -920,20 +965,20 @@ TEST(DecodeExecutorTest, BindsTheDecodesOnTheExecutor)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers first{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers second{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers third{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers* const decodes[] = { &first, &second, &third };
     testkit::ThreadPoolExecutor pool{ 3 };
     device.events.clear();
 
     ZL_Report const result = mergeAndLaunch(
-            device.defaultStream(),
+            device.unboundStream(),
             { &first, &second, &third },
             Executor{ pool.executor() });
 
@@ -961,10 +1006,10 @@ TEST(DecodeExecutorTest, LaunchesNothingWhenADecodeFailsToDescribe)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers first{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers second{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     recordingAnswers().failDescribeBuffers = {
         second.output_d,
@@ -973,7 +1018,7 @@ TEST(DecodeExecutorTest, LaunchesNothingWhenADecodeFailsToDescribe)
     device.events.clear();
 
     ZL_Report const result =
-            mergeAndLaunch(device.defaultStream(), { &first, &second });
+            mergeAndLaunch(device.unboundStream(), { &first, &second });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     EXPECT_TRUE(device.events.empty());
@@ -987,7 +1032,7 @@ TEST(DecodeExecutorTest, RejectsAnAlignmentThatIsNotAPowerOfTwo)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const PlannedDecode decode =
-            valueOf(planDecodeExecution(device, frame.views()));
+            valueOf(planDecodeExecution(device.kernelTable(), frame.views()));
     const PlannedDecode* const decodes[] = { &decode };
     recordingAnswers().alignment         = 24;
 
@@ -1011,15 +1056,15 @@ TEST(DecodeExecutorTest, KeepsEachKernelOfAWaveInItsOwnMergedBatch)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
     const DecodeWithBuffers first{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const DecodeWithBuffers second{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     device.events.clear();
 
     ZL_Report const result =
-            mergeAndLaunch(device.defaultStream(), { &first, &second });
+            mergeAndLaunch(device.unboundStream(), { &first, &second });
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1046,7 +1091,7 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const PlannedDecode* const decodes[] = { &only.decode };
     const MergedBatches merged           = valueOf(mergeDecodeShards(decodes));
@@ -1058,7 +1103,7 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
 
     EXPECT_EQ(
             ZL_errorCode(launchDecodes(
-                    device.defaultStream(),
+                    device.unboundStream(),
                     merged,
                     launches,
                     scratch.span(),
@@ -1066,7 +1111,7 @@ TEST(DecodeExecutorTest, RejectsAScratchBufferThatIsTooSmall)
             ZL_ErrorCode_parameter_invalid);
     EXPECT_EQ(
             ZL_errorCode(launchDecodes(
-                    device.defaultStream(),
+                    device.unboundStream(),
                     merged,
                     launches,
                     { nullScratch_d, merged.scratch.bytes },
@@ -1085,7 +1130,7 @@ TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     const PlannedDecode* const decodes[] = { &only.decode };
     const MergedBatches merged           = valueOf(mergeDecodeShards(decodes));
@@ -1116,7 +1161,7 @@ TEST(DecodeExecutorTest, RejectsBadFailureOutputs)
 
     for (const FailureOutputs& failure : badOutputs) {
         ZL_Report const result = launchDecodes(
-                device.defaultStream(),
+                device.unboundStream(),
                 merged,
                 launches,
                 scratch.span(),
@@ -1132,7 +1177,7 @@ TEST(DecodeExecutorTest, EmptyBatchSkipsDescriptorPaddingAndDeviceLaunch)
     // Wave 0 has 32 descriptor bytes; wave 1 measures 0 descriptors and chooses
     // alignment 2^63. This fails if placeShards pads host descriptors for the
     // empty batch, or if launchBatch invokes the kernel for empty descriptors.
-    constexpr DecodeKernel kEmptyHugeAlign{
+    static constexpr DecodeKernel kEmptyHugeAlign{
         .name    = "empty.huge_align",
         .accepts = acceptsRecorded,
         .measure =
@@ -1152,18 +1197,18 @@ TEST(DecodeExecutorTest, EmptyBatchSkipsDescriptorPaddingAndDeviceLaunch)
         .launch   = launchRecorded,
     };
     DecodeKernelTable table{};
-    table[ZL_StandardTransformID_constant_serial]   = { kRecorded };
-    table[ZL_StandardTransformID_float_deconstruct] = { kEmptyHugeAlign };
+    table[ZL_StandardTransformID_constant_serial]   = { &kRecorded, 1 };
+    table[ZL_StandardTransformID_float_deconstruct] = { &kEmptyHugeAlign, 1 };
 
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ std::move(table) };
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     device.events.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     ASSERT_FALSE(ZL_isError(result))
             << ZL_ErrorCode_toString(ZL_errorCode(result));
@@ -1182,12 +1227,12 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchThrows)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     recordingAnswers().throwSmall = true;
     device.events.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_allocation);
     const std::vector<std::string> expected{ "fork 2", "join 2" };
@@ -1203,12 +1248,12 @@ TEST(DecodeExecutorTest, JoinsTheBranchesWhenABatchFails)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device{ variantTable() };
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     recordingAnswers().failSmall = true;
     device.events.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_transform_executionFailure);
     const std::vector<std::string> expected{ "fork 2", "join 2" };
@@ -1225,7 +1270,7 @@ TEST(DecodeExecutorTest, PlanningRejectsARunThatNoKernelAccepts)
     recordingAnswers().accepts = false;
 
     Result<PlannedDecode> const decode =
-            planDecodeExecution(device, frame.views());
+            planDecodeExecution(device.kernelTable(), frame.views());
 
     EXPECT_EQ(
             ZL_errorCode(decode.report()),
@@ -1239,11 +1284,10 @@ TEST(DecodeExecutorTest, PlanningRejectsACodecThatTheDeviceLacks)
     // only the first wave, or leaves the check to launchDecodes.
     std::vector<float> values;
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
-    RecordingDevice device{ tableOf(
-            kRecorded, ZL_StandardTransformID_float_deconstruct) };
+    RecordingDevice device{ tableOf(ZL_StandardTransformID_float_deconstruct) };
 
     Result<PlannedDecode> const decode =
-            planDecodeExecution(device, frame.views());
+            planDecodeExecution(device.kernelTable(), frame.views());
 
     EXPECT_EQ(
             ZL_errorCode(decode.report()),
@@ -1259,7 +1303,7 @@ TEST(DecodeExecutorTest, PlansAStoredFrameOnADeviceWithNoKernels)
     const std::unique_ptr<Device> device = testkit::makeHostMemoryDevice();
 
     Result<PlannedDecode> const decode =
-            planDecodeExecution(*device, frame.views());
+            planDecodeExecution(device->kernelTable(), frame.views());
 
     EXPECT_FALSE(decode.isError());
 }
@@ -1274,10 +1318,10 @@ TEST(DecodeExecutorTest, CopiesAStoredOutputIntoTheDestination)
     const StagedHostFrame frame{ makeStoredSerialFrame(values) };
     RecordingDevice device;
     const DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(ZL_validResult(result), values.size());
@@ -1295,7 +1339,7 @@ TEST(DecodeExecutorTest, DecodesACopyOfTheChunksAtOtherAddresses)
     const StagedHostFrame frame{ makeStoredSerialFrame(values) };
     RecordingDevice device;
     DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
 
     std::vector<std::byte> copy(frame.frame().begin(), frame.frame().end());
@@ -1314,7 +1358,7 @@ TEST(DecodeExecutorTest, DecodesACopyOfTheChunksAtOtherAddresses)
                    - frame.frame().data()));
     }
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     ASSERT_FALSE(ZL_isError(result));
     EXPECT_EQ(only.dstString(), changed);
@@ -1328,11 +1372,11 @@ TEST(DecodeExecutorTest, RejectsTheWrongNumberOfChunkAddresses)
     const StagedHostFrame frame{ makeStoredSerialFrame(values) };
     RecordingDevice device;
     DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     only.chunks_d.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     EXPECT_TRUE(device.events.empty());
@@ -1345,11 +1389,11 @@ TEST(DecodeExecutorTest, RejectsADestinationThatIsTooSmall)
     const StagedHostFrame frame{ makeStoredSerialFrame(values) };
     RecordingDevice device;
     DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     only.output_d = only.output_d.subspan(0, only.output_d.size() - 1);
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_dstCapacity_tooSmall);
     EXPECT_TRUE(device.events.empty());
@@ -1364,16 +1408,55 @@ TEST(DecodeExecutorTest, RejectsAMisalignedDestination)
     const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
     RecordingDevice device;
     DecodeWithBuffers only{
-        frame, valueOf(planDecodeExecution(device, frame.views()))
+        frame, valueOf(planDecodeExecution(device.kernelTable(), frame.views()))
     };
     std::vector<std::byte> misaligned(only.dst.size() + 1);
     only.output_d = { misaligned.data() + 1, only.dst.size() };
     device.events.clear();
 
-    ZL_Report const result = mergeAndLaunch(device.defaultStream(), { &only });
+    ZL_Report const result = mergeAndLaunch(device.unboundStream(), { &only });
 
     EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_parameter_invalid);
     EXPECT_TRUE(device.events.empty());
+}
+
+TEST(DecodeExecutorTest, PlansAndLaunchesCodecKernelsAgainstSelectedKernelTable)
+{
+    // Physical planning binds logical runs to the provided DeviceKernelTable,
+    // rejects unsupported tables without side effects, and launches the
+    // scheduled codec kernels when executed.
+    std::vector<float> values;
+    const StagedHostFrame frame{ makeConstantExponentFloatFrame(values) };
+
+    const Result<PlannedDecode> unsupported =
+            planDecodeExecution(DeviceKernelTable{}, frame.views());
+    EXPECT_EQ(
+            ZL_errorCode(unsupported.report()),
+            ZL_ErrorCode_temporaryLibraryLimitation);
+
+    RecordingDevice backend;
+    Result<PlannedDecode> scheduled =
+            planDecodeExecution(backend.kernelTable(), frame.views());
+    ASSERT_FALSE(scheduled.isError());
+    ASSERT_FALSE(scheduled.value().waves.empty());
+    ASSERT_FALSE(scheduled.value().shards.empty());
+    EXPECT_EQ(
+            scheduled.value().outputSizes,
+            (std::vector<size_t>{ values.size() * sizeof(float) }));
+
+    DecodeWithBuffers planned{ frame, std::move(scheduled).value() };
+    backend.events.clear();
+    ZL_Report const launched =
+            mergeAndLaunch(backend.unboundStream(), { &planned });
+    ASSERT_FALSE(ZL_isError(launched))
+            << ZL_ErrorCode_toString(ZL_errorCode(launched));
+    const bool launchedCodec = std::any_of(
+            backend.events.begin(),
+            backend.events.end(),
+            [](const std::string& event) {
+                return event.rfind("recorded ", 0) == 0;
+            });
+    EXPECT_TRUE(launchedCodec);
 }
 
 } // namespace

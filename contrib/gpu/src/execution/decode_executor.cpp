@@ -274,8 +274,10 @@ ZL_Report addCheckShards(
     return ZL_returnSuccess();
 }
 
-Result<PlannedDecode> planExecution(
+Result<PlannedDecode> scheduleExecution(
         const DeviceKernelTable& kernels,
+        DecodePlan plan,
+        DecodeInfo info,
         poly::span<const PreparedGpuChunkView> chunks,
         poly::span<const ChunkChecksums> checksums,
         size_t* failedChunk)
@@ -285,16 +287,12 @@ Result<PlannedDecode> planExecution(
         *failedChunk = chunks.size();
     }
     PlannedDecode decode;
-    Result<DecodePlan> plan = planDecode(chunks, failedChunk);
-    ZL_ERR_IF_ERR(plan.report());
-    decode.plan = std::move(plan).value();
+    decode.plan = std::move(plan);
+    decode.info = std::move(info);
 
     Result<WorkSchedule> schedule = buildDecodeWorkSchedule(decode.plan);
     ZL_ERR_IF_ERR(schedule.report());
 
-    Result<DecodeInfo> info = buildDecodeInfo(decode.plan, chunks);
-    ZL_ERR_IF_ERR(info.report());
-    decode.info = std::move(info).value();
     Result<std::vector<PlannedShard>> shards =
             planDecodeShards(kernels, schedule.value(), decode.info);
     ZL_ERR_IF_ERR(shards.report());
@@ -329,6 +327,29 @@ Result<PlannedDecode> planExecution(
     decode.outputSizes =
             outputSizesOf(decode.layout, decode.plan.numFinalOutputs());
     return decode;
+}
+
+Result<PlannedDecode> planExecution(
+        const DeviceKernelTable& kernels,
+        poly::span<const PreparedGpuChunkView> chunks,
+        poly::span<const ChunkChecksums> checksums,
+        size_t* failedChunk)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (failedChunk != nullptr) {
+        *failedChunk = chunks.size();
+    }
+    Result<DecodePlan> plan = planDecode(chunks, failedChunk);
+    ZL_ERR_IF_ERR(plan.report());
+    Result<DecodeInfo> info = buildDecodeInfo(plan.value(), chunks);
+    ZL_ERR_IF_ERR(info.report());
+    return scheduleExecution(
+            kernels,
+            std::move(plan).value(),
+            std::move(info).value(),
+            chunks,
+            checksums,
+            failedChunk);
 }
 
 /**

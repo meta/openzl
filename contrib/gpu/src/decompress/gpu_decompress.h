@@ -16,8 +16,8 @@ extern "C" {
 #endif
 
 /**
- * A device that GPU decompression runs on. Each runtime backend has its own
- * creator, such as `ZL_GPU_Device_createCuda`.
+ * An immutable GPU hardware handle targeting one physical device. Each runtime
+ * has its own creator, such as `ZL_GPU_Device_createCuda`.
  *
  * A device is thread-safe: several contexts can reference one device and
  * decompress at the same time on different threads. Do not call one context
@@ -28,7 +28,7 @@ typedef struct ZL_GPU_Device_s ZL_GPU_Device;
 /**
  * @brief Frees a device.
  *
- * Does nothing if @p device is NULL.
+ * Does nothing if @p device is NULL. Never accesses the GPU runtime.
  */
 void ZL_GPU_Device_free(ZL_GPU_Device* device);
 
@@ -147,17 +147,14 @@ ZL_GPU_DCtx* ZL_GPU_DCtx_create(void);
 void ZL_GPU_DCtx_free(ZL_GPU_DCtx* dctx);
 
 /**
- * @brief Attach or detach the device that decompresses for the context.
+ * @brief Attaches the device that decompresses for the context.
  *
  * The device is referenced (not owned) by the DCtx. The caller must ensure the
- * device outlives the DCtx until it is detached or replaced. Passing NULL
- * detaches the device when no frames are prepared. Reattaching the same device
- * while frames are prepared succeeds without changing the plan. Changing or
- * detaching the device while frames are prepared fails with
- * `parameter_invalid` and keeps the attached device and prepared plan.
+ * device outlives the DCtx. Passing NULL detaches the current device when no
+ * prepared plan is pending.
  *
- * @return Success, or `parameter_invalid` if @p dctx is NULL or if changing or
- * detaching the device while frames are prepared.
+ * @returns Success, or `parameter_invalid` if @p dctx is NULL or if frames are
+ * currently prepared on another device (leaving the prepared plan intact).
  */
 ZL_Report ZL_GPU_DCtx_refDevice(ZL_GPU_DCtx* dctx, ZL_GPU_Device* device);
 

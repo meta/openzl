@@ -22,10 +22,10 @@
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/gpu_jump_table.h"
 #include "contrib/gpu/src/decompress/jump_table.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/host_frame.h"
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/CParam.hpp"
 #include "openzl/cpp/poly/Span.hpp"
@@ -276,7 +276,7 @@ JumpTable walkedTableOf(const std::string& frame)
     ParsedFrames walked;
     if (ZL_isError(
                 testkit::appendHostFrame(
-                        device->defaultStream(), bytesOf(frame), walked))) {
+                        device->unboundStream(), bytesOf(frame), walked))) {
         throw std::runtime_error("The walk rejects the frame");
     }
     DCtxPool pool;

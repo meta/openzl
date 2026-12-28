@@ -130,11 +130,12 @@ cpp_unittest(
         yes = ["ovr_config//:none"],
     ),
     deps = [
+        "../../../testkit:cuda_test_device",
         "../../../testkit:launch_runs",
         "../../common:cuda_error",
         "../../common:cuda_raii",
         "../../common:unread_frame_statuses",
-        "../../device:cuda_device",
+        "../../device:cuda_backend",
         "fbsource//third-party/googletest:gtest",
         ":decode_zigzag_cuda",
         ":zigzag_test_frames",

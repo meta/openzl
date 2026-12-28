@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "contrib/gpu/src/common/result.hpp"
@@ -143,6 +144,27 @@ TEST(ResultTest, KeepsStaticInfo)
     EXPECT_STRNE(
             ZL_E_str(ZL_RES_error(result.report())),
             ZL_ErrorCode_toString(ZL_ErrorCode_srcSize_tooLarge));
+}
+
+struct NonDefaultConstructibleHandle {
+    explicit NonDefaultConstructibleHandle(int v) noexcept : value(v) {}
+    int value;
+};
+
+TEST(ResultTest, HoldsTriviallyCopyableNonDefaultConstructibleHandle)
+{
+    static_assert(std::is_trivially_copyable_v<NonDefaultConstructibleHandle>);
+    static_assert(
+            !std::is_default_constructible_v<NonDefaultConstructibleHandle>);
+    const Result<NonDefaultConstructibleHandle> ok =
+            NonDefaultConstructibleHandle{ 42 };
+    ASSERT_FALSE(ok.isError());
+    EXPECT_EQ(ok.value().value, 42);
+
+    const Result<NonDefaultConstructibleHandle> err =
+            ZL_returnError(ZL_ErrorCode_parameter_invalid);
+    ASSERT_TRUE(err.isError());
+    EXPECT_EQ(ZL_errorCode(err.report()), ZL_ErrorCode_parameter_invalid);
 }
 
 } // namespace
