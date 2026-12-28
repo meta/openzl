@@ -28,6 +28,7 @@ zs_cxxlibrary(
         "tests/serialization/GraphBuilder.h": "GraphBuilder.h",
     },
     exported_deps = [
+        "..:constants",
         "../../cpp:openzl_cpp",
         "../datagen:datagen",
         "../registry:openzl_components",

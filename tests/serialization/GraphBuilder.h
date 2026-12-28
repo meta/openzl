@@ -2,9 +2,11 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <vector>
 
 #include "openzl/cpp/Compressor.hpp"
+#include "tests/constants.h"
 #include "tests/datagen/DataGen.h"
 #include "tests/registry/OpenZLComponent.h"
 
@@ -15,7 +17,7 @@ namespace openzl::tests {
  */
 struct GraphBuilderConfig {
     /// Maximum depth of the graph
-    size_t maxDepth = 10;
+    size_t maxDepth = kMaxGraphDepth;
 
     /// Probability of terminating graph with store (0.0 to 1.0)
     float stopProbability = 0.1f;
@@ -24,7 +26,7 @@ struct GraphBuilderConfig {
     float nodeProbability = 0.5f;
 
     /// The maximum number of nodes to include in a graph
-    size_t maxNodesInGraph = 20;
+    size_t maxNodesInGraph = kMaxNodesInGraph;
 
     size_t numGeneratedComponents = 3;
 
