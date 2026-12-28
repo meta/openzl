@@ -13,6 +13,20 @@ load("../../../../defs.bzl", "relative_headers")
 
 oncall("data_compression")
 
+# Format-free accelerator platform operations and physical device identity;
+# runtime- and codec-agnostic.
+cpp_library(
+    # @autodeps-skip
+    name = "platform",
+    srcs = ["platform.cpp"],
+    headers = relative_headers(["platform.hpp"]),
+    header_namespace = "",
+    exported_deps = [
+        "../../../..:zstronglib",
+        "../../../../cpp:openzl_cpp",
+    ],
+)
+
 # Device-runtime operations used by the host decode code; runtime-agnostic.
 cpp_library(
     # @autodeps-skip
@@ -26,6 +40,7 @@ cpp_library(
         "../../../../cpp:openzl_cpp",
         "../common:codec_decode_execution",
         "../common:jump_table_format",
+        ":platform",
     ],
 )
 
@@ -50,6 +65,48 @@ cpp_unittest(
         "fbsource//third-party/googletest:gtest",
         ":decode_dispatch",
     ],
+)
+
+# Format-free CUDA platform operations (stream validation, copies, pools,
+# fork/join). Depends on no OpenZL codecs, jump-table, or failure-report types.
+cpp_library(
+    # @autodeps-skip
+    name = "cuda_platform",
+    srcs = ["cuda_platform.cpp"],
+    headers = relative_headers(["cuda_platform.hpp"]),
+    header_namespace = "",
+    deps = [
+        "../../../..:zstronglib",
+        "../common:cuda_error_guard",
+    ],
+    exported_deps = [":platform"],
+    external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+cpp_unittest(
+    # @autodeps-skip
+    name = "cuda_platform_test",
+    srcs = ["tests/CudaPlatformTest.cpp"],
+    labels = [tpx_labels.serialize]
+    + ci.labels(
+        ci.replace({ci.linux(ci.dev()): ci.linux(ci.mode("fbcode//mode/dev-nosan"))}),
+        ci.remove(ci.linux(ci.coverage(ci.mode("fbcode//mode/dev-cov")))),
+    ),
+    network_access = network_access_utils.none(),
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        use_case = "tpx-default",
+    ),
+    target_compatible_with = sanitizers.sanitizer_enabled(
+        no = [],
+        yes = ["ovr_config//:none"],
+    ),
+    deps = [
+        "../common:cuda_raii",
+        "fbsource//third-party/googletest:gtest",
+        ":cuda_platform",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy")],
 )
 
 cpp_library(
@@ -77,11 +134,13 @@ cpp_library(
         "../codecs/transpose_split:decode_transpose_split_cuda",
         "../codecs/zigzag:decode_zigzag_cuda",
         "../codecs/zstd:decode_zstd_cuda",
+        "../common:cuda_error_guard",
         "../common:cuda_launch",
         "../common:cuda_target_probe",
         "../common:failure_report",
         ":cuda_gather_jump_tables",
         ":cuda_pinned_staging_cache",
+        ":cuda_platform",
     ],
     exported_deps = [
         "../codecs/zstd:zstd_frame",
