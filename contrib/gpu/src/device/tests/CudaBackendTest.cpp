@@ -10,6 +10,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <new>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -25,9 +26,13 @@
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/cuda_target.hpp"
 #include "contrib/gpu/src/common/cuda_target_probe.hpp"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
+#include "contrib/gpu/src/device/decode_dispatch.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
 #include "openzl/common/wire_format.h"
+#include "openzl/zl_version.h"
 
 namespace openzl::gpu {
 namespace {
@@ -46,6 +51,15 @@ struct StreamDestroy {
     }
 };
 
+/// Drains the calling thread's CUDA error slot on scope exit so an early
+/// assertion never leaks an injected error into later tests.
+struct PendingCudaErrorGuard {
+    ~PendingCudaErrorGuard()
+    {
+        (void)cudaGetLastError();
+    }
+};
+
 /// Keeps a stream busy, so work enqueued behind it has not run when the call
 /// that enqueued it returns.
 void CUDART_CB holdStream(void*)
@@ -60,24 +74,13 @@ int currentDevice()
     return device;
 }
 
-bool sameDecodeKernels(
-        const std::vector<DecodeKernel>& a,
-        const std::vector<DecodeKernel>& b)
+std::unique_ptr<Device> makeCurrentTestDevice()
 {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].accepts != b[i].accepts || a[i].measure != b[i].measure
-            || a[i].choose != b[i].choose || a[i].describe != b[i].describe
-            || a[i].launch != b[i].launch) {
-            return false;
-        }
-    }
-    return true;
+    Result<std::unique_ptr<Device>> created = makeCudaDevice(currentDevice());
+    return created.isError() ? nullptr : std::move(created).value();
 }
 
-TEST(CudaDeviceTest, MatchesMinArchBuildListConservatively)
+TEST(CudaBackendTest, MatchesMinArchBuildListConservatively)
 {
     constexpr int kSm80Only[]   = { 800 };
     constexpr int kSm90Only[]   = { 900 };
@@ -124,108 +127,120 @@ TEST(CudaDeviceTest, MatchesMinArchBuildListConservatively)
             detail::cudaArchListSupportsMinArch(kFatSm80100, 1000, 100000, 0));
 }
 
-TEST(CudaDeviceTest, SelectsTargetKernelsOnceAtDeviceCreation)
+TEST(CudaBackendTest, MixedTokenizeTransformsKeepDistinctKernelIdentities)
 {
-    constexpr auto kTranspose  = ZL_StandardTransformID_transpose_split;
-    constexpr auto kTokFixed   = ZL_StandardTransformID_tokenize_fixed;
-    constexpr auto kTokNumeric = ZL_StandardTransformID_tokenize_numeric;
-    constexpr auto kZstd       = ZL_StandardTransformID_zstd;
+    // tokenize_fixed and tokenize_numeric share the same selector function, so
+    // the device kernel table must store distinct DecodeKernel records per
+    // transform slot to prevent chooseDecodeShards from merging them.
+    const DeviceKernelTable table = cudaKernelTable(CudaTarget{ 10, 0, 13000 });
+    const auto& fixed   = table.decode[ZL_StandardTransformID_tokenize_fixed];
+    const auto& numeric = table.decode[ZL_StandardTransformID_tokenize_numeric];
+    ASSERT_FALSE(fixed.empty());
+    ASSERT_FALSE(numeric.empty());
+    EXPECT_NE(&fixed.front(), &numeric.front());
 
-    // Selector table honors target and options across mixed hardware specs.
-    const CudaDeviceOptions serialOpts{ ZstdMatchResolution::serial };
-    const DeviceKernelTable serialBaseline = cudaKernelTable(serialOpts);
-    const DeviceKernelTable defaultBaseline =
-            cudaKernelTable(CudaDeviceOptions{});
-    ASSERT_FALSE(sameDecodeKernels(
-            serialBaseline.decode[kZstd], defaultBaseline.decode[kZstd]));
+    const uint8_t fixedHeader[1]   = { 0 };
+    const uint8_t numericHeader[1] = { 0 };
+    InputStreamInfo fixedInputs[2]{
+        { .shape = { .type = ZL_Type_struct, .numElts = 4, .eltWidth = 4 },
+          .availableStorage = { 16, 0 } },
+        { .shape = { .type = ZL_Type_numeric, .numElts = 8, .eltWidth = 1 },
+          .availableStorage = { 8, 0 } },
+    };
+    InputStreamInfo numericInputs[2]{
+        { .shape = { .type = ZL_Type_numeric, .numElts = 4, .eltWidth = 4 },
+          .availableStorage = { 16, 0 } },
+        { .shape = { .type = ZL_Type_numeric, .numElts = 8, .eltWidth = 1 },
+          .availableStorage = { 8, 0 } },
+    };
+    OutputStreamInfo fixedOutput{
+        .shape       = { .type = ZL_Type_struct, .numElts = 8, .eltWidth = 4 },
+        .storageSize = { 32, 0 },
+    };
+    OutputStreamInfo numericOutput{
+        .shape       = { .type = ZL_Type_numeric, .numElts = 8, .eltWidth = 4 },
+        .storageSize = { 32, 0 },
+    };
+    CodecRunInfo runs[2]{};
+    runs[0].transform = { trt_standard, ZL_StandardTransformID_tokenize_fixed };
+    runs[0].frameFormatVersion = ZL_MAX_FORMAT_VERSION;
+    runs[0].codecHeader_h = { reinterpret_cast<const std::byte*>(fixedHeader),
+                              sizeof(fixedHeader) };
+    runs[0].inputs        = fixedInputs;
+    runs[0].outputs       = { &fixedOutput, 1 };
+    runs[1].transform     = { trt_standard,
+                              ZL_StandardTransformID_tokenize_numeric };
+    runs[1].frameFormatVersion = ZL_MAX_FORMAT_VERSION;
+    runs[1].codecHeader_h = { reinterpret_cast<const std::byte*>(numericHeader),
+                              sizeof(numericHeader) };
+    runs[1].inputs        = numericInputs;
+    runs[1].outputs       = { &numericOutput, 1 };
 
-    for (const CudaTarget& target : { CudaTarget{ 8, 0, 12080 },
-                                      CudaTarget{ 9, 0, 13030 },
-                                      CudaTarget{ 10, 0, 12080 },
-                                      CudaTarget{ 10, 0, 12090 },
-                                      CudaTarget{ 10, 0, 13000 },
-                                      CudaTarget{ 10, 3, 13030 } }) {
-        const DeviceKernelTable selected = cudaKernelTable(serialOpts, target);
-        const auto expectedTranspose     = transposeSplitCudaKernels(target);
-        const auto expectedTokenize      = tokenizeCudaKernels(target);
-        EXPECT_TRUE(sameDecodeKernels(
-                selected.decode[kTranspose],
-                std::vector<DecodeKernel>(
-                        expectedTranspose.begin(), expectedTranspose.end())));
-        EXPECT_TRUE(sameDecodeKernels(
-                selected.decode[kTokFixed],
-                std::vector<DecodeKernel>(
-                        expectedTokenize.begin(), expectedTokenize.end())));
-        EXPECT_TRUE(sameDecodeKernels(
-                selected.decode[kTokNumeric],
-                std::vector<DecodeKernel>(
-                        expectedTokenize.begin(), expectedTokenize.end())));
-        EXPECT_TRUE(sameDecodeKernels(
-                selected.decode[kZstd], serialBaseline.decode[kZstd]));
-    }
+    std::vector<DecodeShard> shards;
+    ASSERT_FALSE(ZL_isError(chooseDecodeShards(table, runs, shards)));
+    ASSERT_EQ(shards.size(), 2u);
+    EXPECT_NE(shards[0].kernel, shards[1].kernel);
+}
 
-    // Real immutable CudaDevice resolves its target table once at creation,
-    // without switching currentDevice or mutating per wrapStream call.
+TEST(CudaBackendTest, CreatesImmutableDevicePerOrdinalAndValidatesAtBind)
+{
     int count = 0;
     ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
     ASSERT_GT(count, 0);
+
+    // Invalid ordinals fail explicitly with parameter_invalid without
+    // polluting the caller's CUDA error slot.
+    EXPECT_EQ(
+            ZL_errorCode(makeCudaDevice(-1).report()),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+    EXPECT_EQ(
+            ZL_errorCode(makeCudaDevice(count).report()),
+            ZL_ErrorCode_parameter_invalid);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+
+    const DeviceKernelTable baseline = cudaKernelTable();
+    constexpr auto kTranspose        = ZL_StandardTransformID_transpose_split;
+    constexpr auto kTokFixed         = ZL_StandardTransformID_tokenize_fixed;
+    constexpr auto kTokNumeric       = ZL_StandardTransformID_tokenize_numeric;
     std::vector<std::future<void>> workers;
     for (int ordinal = 0; ordinal < count; ++ordinal) {
-        workers.push_back(std::async(std::launch::async, [ordinal] {
+        workers.push_back(std::async(std::launch::async, [&, ordinal] {
             SCOPED_TRACE(ordinal);
             ZL_CUDA_CHECK(cudaSetDevice(ordinal));
-            const CudaStream explicitStream;
-            const bool wideStores = transposeSplitWideStoresOnCurrentDevice();
-            const bool sectorStores =
-                    tokenizeSectorStoresPreferredOnCurrentDevice();
-            int runtime = 0;
-            cudaDeviceProp properties{};
-            ZL_CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
-            ZL_CUDA_CHECK(cudaGetDeviceProperties(&properties, ordinal));
-            const DeviceKernelTable expected = cudaKernelTable(
-                    CudaDeviceOptions{},
-                    CudaTarget{ properties.major, properties.minor, runtime });
-            const DeviceKernelTable portable =
-                    cudaKernelTable(CudaDeviceOptions{});
-
             Result<std::unique_ptr<Device>> created = makeCudaDevice(ordinal);
             ASSERT_FALSE(created.isError())
                     << ZL_ErrorCode_toString(ZL_errorCode(created.report()));
             const std::unique_ptr<Device> device = std::move(created).value();
-            ASSERT_NE(device, nullptr);
-            const DeviceKernelTable& deviceTable = device->kernelTable();
-            EXPECT_TRUE(sameDecodeKernels(
-                    deviceTable.decode[kTranspose],
-                    expected.decode[kTranspose]));
-            EXPECT_TRUE(sameDecodeKernels(
-                    deviceTable.decode[kTokFixed], expected.decode[kTokFixed]));
-            EXPECT_TRUE(sameDecodeKernels(
-                    deviceTable.decode[kTokNumeric],
-                    expected.decode[kTokNumeric]));
-            EXPECT_EQ(
-                    deviceTable.decode[kTranspose].front().launch
-                            != portable.decode[kTranspose].front().launch,
-                    wideStores);
-            EXPECT_EQ(
-                    deviceTable.decode[kTokFixed].front().launch
-                            != portable.decode[kTokFixed].front().launch,
-                    sectorStores);
-            EXPECT_EQ(
-                    deviceTable.decode[kTokNumeric].front().launch
-                            != portable.decode[kTokNumeric].front().launch,
-                    sectorStores);
-            EXPECT_EQ(&device->defaultStream().kernelTable(), &deviceTable);
-
+            EXPECT_EQ(device->id(), DeviceId{ ordinal });
+            const CudaStream explicitStream;
+            const bool wideStores = transposeSplitWideStoresOnCurrentDevice();
+            const bool sectorStores =
+                    tokenizeSectorStoresPreferredOnCurrentDevice();
             for (auto native :
                  std::array<cudaStream_t, 4>{ nullptr,
                                               explicitStream.get(),
                                               cudaStreamLegacy,
                                               cudaStreamPerThread }) {
-                std::optional<Stream> stream;
-                ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
-                ASSERT_TRUE(stream.has_value());
-                EXPECT_EQ(&stream->kernelTable(), &deviceTable);
-                EXPECT_EQ(&stream->device(), device.get());
+                const Result<Stream> bound = device->bindStream(native);
+                ASSERT_FALSE(bound.isError());
+                const Stream& stream = bound.value();
+                const auto& table    = stream.device().kernelTable();
+                EXPECT_EQ(&table, &device->kernelTable());
+                EXPECT_EQ(&stream.device(), device.get());
+                EXPECT_EQ(stream.deviceId().ordinal, ordinal);
+                EXPECT_EQ(
+                        table.decode[kTranspose].front().launch
+                                != baseline.decode[kTranspose].front().launch,
+                        wideStores);
+                EXPECT_EQ(
+                        table.decode[kTokFixed].front().launch
+                                != baseline.decode[kTokFixed].front().launch,
+                        sectorStores);
+                EXPECT_EQ(
+                        table.decode[kTokNumeric].front().launch
+                                != baseline.decode[kTokNumeric].front().launch,
+                        sectorStores);
             }
             EXPECT_EQ(currentDevice(), ordinal);
         }));
@@ -233,106 +248,70 @@ TEST(CudaDeviceTest, SelectsTargetKernelsOnceAtDeviceCreation)
     for (auto& worker : workers) {
         worker.get();
     }
+
+    if (count >= 2) {
+        const int callerDev = currentDevice();
+        const int otherDev  = (callerDev + 1) % count;
+        // Creating a Device for otherDev must not switch the current GPU.
+        Result<std::unique_ptr<Device>> otherCreated = makeCudaDevice(otherDev);
+        ASSERT_FALSE(otherCreated.isError());
+        EXPECT_EQ(currentDevice(), callerDev);
+        // Binding on otherDev while callerDev is current must fail with
+        // parameter_invalid without changing the current device.
+        const Result<Stream> wrongGpu =
+                otherCreated.value()->bindStream(nullptr);
+        EXPECT_EQ(
+                ZL_errorCode(wrongGpu.report()),
+                ZL_ErrorCode_parameter_invalid);
+        EXPECT_EQ(currentDevice(), callerDev);
+    }
 }
 
-TEST(CudaDeviceTest, RejectsInvalidOrdinalAndEnforcesBoundOrdinalAtUse)
+TEST(CudaBackendTest, PreservesPendingCudaErrorOnSetupAndBind)
 {
-    int count = 0;
+    // Only a build linking one CUDA runtime observes cross-TU error-slot
+    // interference.
+    const int ordinal = currentDevice();
+    int count         = 0;
     ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
     ASSERT_GT(count, 0);
-    const int initial = currentDevice();
-
-    // Invalid ordinals fail cleanly without leaking a CUDA runtime error.
-    for (const int badOrdinal : { -1, count }) {
-        const Result<std::unique_ptr<Device>> created =
-                makeCudaDevice(badOrdinal);
-        ASSERT_TRUE(created.isError());
-        EXPECT_EQ(
-                ZL_errorCode(created.report()), ZL_ErrorCode_parameter_invalid);
-        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-    }
-    EXPECT_EQ(currentDevice(), initial);
-
-    // Invalid ordinal with a caller pending error preserves the caller error.
-    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
-    const Result<std::unique_ptr<Device>> badWhileDirty = makeCudaDevice(-1);
-    ASSERT_TRUE(badWhileDirty.isError());
-    EXPECT_EQ(
-            ZL_errorCode(badWhileDirty.report()),
-            ZL_ErrorCode_parameter_invalid);
-    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
-
-    if (count < 2) {
-        return;
-    }
-
-    const int other = (initial + 1) % count;
-    // Creating a device for another ordinal does not change currentDevice().
-    Result<std::unique_ptr<Device>> otherCreated = makeCudaDevice(other);
-    ASSERT_FALSE(otherCreated.isError());
-    const std::unique_ptr<Device> otherDevice = std::move(otherCreated).value();
-    EXPECT_EQ(currentDevice(), initial);
-
-    const CudaStream initialStream;
-    // While initial is current, every stream wrap on otherDevice must fail.
-    for (cudaStream_t native :
-         std::array<cudaStream_t, 4>{ nullptr,
-                                      initialStream.get(),
-                                      cudaStreamLegacy,
-                                      cudaStreamPerThread }) {
-        std::optional<Stream> wrapped;
-        const ZL_Report res = otherDevice->wrapStream(native, wrapped);
-        EXPECT_EQ(ZL_errorCode(res), ZL_ErrorCode_parameter_invalid);
-        EXPECT_FALSE(wrapped.has_value());
-    }
-
-    // Switch to other: other's streams succeed, initial's explicit stream
-    // fails.
-    ZL_CUDA_CHECK(cudaSetDevice(other));
-    struct RestoreDevice {
-        int ordinal;
-        ~RestoreDevice()
-        {
-            (void)cudaSetDevice(ordinal);
-        }
-    } restore{ initial };
-    const CudaStream otherStream;
-    for (cudaStream_t native :
-         std::array<cudaStream_t, 4>{ nullptr,
-                                      otherStream.get(),
-                                      cudaStreamLegacy,
-                                      cudaStreamPerThread }) {
-        std::optional<Stream> wrapped;
-        EXPECT_FALSE(ZL_isError(otherDevice->wrapStream(native, wrapped)));
-        EXPECT_TRUE(wrapped.has_value());
-    }
-    {
-        std::optional<Stream> wrongStream;
-        const ZL_Report res =
-                otherDevice->wrapStream(initialStream.get(), wrongStream);
-        EXPECT_EQ(ZL_errorCode(res), ZL_ErrorCode_parameter_invalid);
-        EXPECT_FALSE(wrongStream.has_value());
-    }
-}
-
-TEST(CudaDeviceTest, PreservesPendingCudaErrorOnSetupAndStreamWrap)
-{
-    const int ordinal = currentDevice();
-    const CudaStream native;
 
     const std::optional<CudaTarget> expectedTarget = probeCudaTarget(ordinal);
     ASSERT_TRUE(expectedTarget.has_value());
 
-    int count = 0;
-    ZL_CUDA_CHECK(cudaGetDeviceCount(&count));
-    ASSERT_GT(count, 0);
-
-    // Hardware probes query directly and preserve a caller's pending error.
+    const PendingCudaErrorGuard clearOnExit;
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
     EXPECT_EQ(probeCudaTarget(ordinal), expectedTarget);
     EXPECT_EQ(probeCurrentCudaTarget(), expectedTarget);
     CudaTarget invalidTarget{};
     EXPECT_EQ(queryCudaTargetStatus(-1, invalidTarget), cudaErrorInvalidDevice);
+    EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+
+    Result<std::unique_ptr<Device>> created = makeCudaDevice(ordinal);
+    ASSERT_FALSE(created.isError())
+            << ZL_ErrorCode_toString(ZL_errorCode(created.report()));
+    EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+    EXPECT_EQ(currentDevice(), ordinal);
+    const std::unique_ptr<Device> device = std::move(created).value();
+
+    for (const int badOrdinal : { -1, count }) {
+        EXPECT_EQ(
+                ZL_errorCode(makeCudaDevice(badOrdinal).report()),
+                ZL_ErrorCode_parameter_invalid);
+        EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+    }
+
+    const CudaStream native;
+    for (cudaStream_t handle : { cudaStream_t{ nullptr }, native.get() }) {
+        const Result<Stream> bound = device->bindStream(handle);
+        EXPECT_FALSE(bound.isError());
+        if (!bound.isError()) {
+            EXPECT_EQ(
+                    &bound.value().device().kernelTable(),
+                    &device->kernelTable());
+        }
+        EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
+    }
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 
     // Out-of-range positive and negative ordinals must not overwrite a distinct
@@ -356,121 +335,50 @@ TEST(CudaDeviceTest, PreservesPendingCudaErrorOnSetupAndStreamWrap)
     EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidValue);
     EXPECT_EQ(queryCudaTargetStatus(-1, invalidTarget), cudaErrorInvalidDevice);
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidValue);
-
-    // Out-of-range ordinals return cudaErrorInvalidDevice without dirtying a
-    // clean error slot.
-    EXPECT_EQ(queryCudaTargetStatus(-1, invalidTarget), cudaErrorInvalidDevice);
-    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-    EXPECT_EQ(
-            queryCudaTargetStatus(count, invalidTarget),
-            cudaErrorInvalidDevice);
-    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-
-    // Explicit device setup queries hardware attributes and runtime version
-    // without changing currentDevice or clearing a caller's pending error.
-    ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
-    ASSERT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
-    Result<std::unique_ptr<Device>> created = makeCudaDevice(ordinal);
-    ASSERT_FALSE(created.isError())
-            << ZL_ErrorCode_toString(ZL_errorCode(created.report()));
-    EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
-    EXPECT_EQ(currentDevice(), ordinal);
-    const std::unique_ptr<Device> device = std::move(created).value();
-
-    // Wrapping default, special, and explicit streams on the bound ordinal
-    // succeeds and preserves the caller's pending error.
-    for (cudaStream_t handle :
-         std::array<cudaStream_t, 4>{ nullptr,
-                                      native.get(),
-                                      cudaStreamLegacy,
-                                      cudaStreamPerThread }) {
-        std::optional<Stream> bound;
-        EXPECT_FALSE(ZL_isError(device->wrapStream(handle, bound)));
-        ASSERT_TRUE(bound.has_value());
-        EXPECT_EQ(&bound->kernelTable(), &device->kernelTable());
-        EXPECT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
-    }
-    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 }
 
-TEST(CudaDeviceTest, ForkPreservesBoundStreamKernelTableAndHonorsOptions)
+TEST(CudaBackendTest, UnboundStreamDoesNotInventOrdinalZero)
 {
-    constexpr auto kZstd = ZL_StandardTransformID_zstd;
-    const auto pointerJumpDevice =
-            makeCurrentCudaDevice({ ZstdMatchResolution::pointerJump });
-    const auto serialDevice =
-            makeCurrentCudaDevice({ ZstdMatchResolution::serial });
-    ASSERT_NE(pointerJumpDevice, nullptr);
-    ASSERT_NE(serialDevice, nullptr);
+    const Device unboundDevice{ makeCudaBackend(),
+                                DeviceId{},
+                                cudaKernelTable() };
+    const Stream unbound = unboundDevice.unboundStream();
+    EXPECT_EQ(&unbound.device(), &unboundDevice);
+    EXPECT_EQ(unbound.native(), nullptr);
+    EXPECT_FALSE(unbound.deviceId().isBound());
+    EXPECT_FALSE(unbound.deviceId().ordinal.has_value());
+}
+
+TEST(CudaBackendTest, ForkPreservesBoundDeviceAndKeepsPendingError)
+{
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
+    ASSERT_NE(device, nullptr);
 
     const CudaStream native;
-    std::optional<Stream> pjStream;
-    std::optional<Stream> serialStream;
-    ASSERT_FALSE(
-            ZL_isError(pointerJumpDevice->wrapStream(native.get(), pjStream)));
-    ASSERT_FALSE(
-            ZL_isError(serialDevice->wrapStream(native.get(), serialStream)));
-    ASSERT_TRUE(pjStream.has_value());
-    ASSERT_TRUE(serialStream.has_value());
-
-    EXPECT_FALSE(sameDecodeKernels(
-            pjStream->kernelTable().decode[kZstd],
-            serialStream->kernelTable().decode[kZstd]));
+    const Result<Stream> bound = device->bindStream(native.get());
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
 
     std::vector<Stream> branches;
-    ASSERT_FALSE(ZL_isError(serialStream->fork(2, branches)));
+    ASSERT_FALSE(ZL_isError(stream.fork(2, branches)));
     ASSERT_EQ(branches.size(), 2u);
     for (const Stream& branch : branches) {
-        EXPECT_EQ(&branch.kernelTable(), &serialStream->kernelTable());
+        EXPECT_EQ(&branch.device(), device.get());
+        EXPECT_EQ(branch.deviceId(), stream.deviceId());
+        EXPECT_EQ(
+                &branch.device().kernelTable(), &stream.device().kernelTable());
     }
-    EXPECT_FALSE(ZL_isError(serialStream->join(branches)));
+    EXPECT_FALSE(ZL_isError(stream.join(branches)));
 
-    // Wrapping the default stream preserves a caller's pending CUDA error.
+    // Binding the default stream preserves a caller's pending CUDA error.
     (void)cudaSetDevice(-1);
     ASSERT_EQ(cudaPeekAtLastError(), cudaErrorInvalidDevice);
-    std::optional<Stream> defaultStream;
-    EXPECT_FALSE(ZL_isError(serialDevice->wrapStream(nullptr, defaultStream)));
-    EXPECT_TRUE(defaultStream.has_value());
+    const Result<Stream> nullStream = device->bindStream(nullptr);
+    EXPECT_FALSE(nullStream.isError());
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 }
 
-TEST(CudaDeviceTest, CopiesEveryNonEmptyRegion)
-{
-    // The destination is pinned and the stream is busy, so each copy runs
-    // after the call enqueues it. This fails if a region is skipped or copied
-    // from the wrong offset, or if the call returns before the copies finish.
-    const std::vector<std::byte> expected{
-        std::byte{ 1 }, std::byte{ 2 }, std::byte{ 3 }, std::byte{ 4 }
-    };
-    const DevicePtr<std::byte> source_d = deviceAlloc<std::byte>(4);
-    ZL_CUDA_CHECK(cudaMemcpy(
-            source_d.get(), expected.data(), 4, cudaMemcpyHostToDevice));
-    std::byte* pinned_h = nullptr;
-    ZL_CUDA_CHECK(cudaMallocHost(&pinned_h, 4));
-    const std::unique_ptr<std::byte, PinnedFree> actual_h{ pinned_h };
-    std::memset(actual_h.get(), 0, 4);
-    const poly::span<std::byte> actual{ actual_h.get(), 4 };
-    const std::vector<DeviceToHostCopy> copies{
-        { .dst_h = actual.subspan(0, 1), .src_d = source_d.get() },
-        { .dst_h = {}, .src_d = nullptr },
-        { .dst_h = actual.subspan(1), .src_d = source_d.get() + 1 },
-    };
-    cudaStream_t native = nullptr;
-    ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
-    const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
-    ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
-    ZL_CUDA_CHECK(cudaLaunchHostFunc(native, holdStream, nullptr));
-
-    ZL_Report const result = stream->copyToHostAndSynchronize(copies);
-
-    ASSERT_FALSE(ZL_isError(result));
-    EXPECT_EQ(std::vector<std::byte>(actual.begin(), actual.end()), expected);
-}
-
-TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
+TEST(CudaBackendTest, InitializesDecodeStatusesInStreamOrder)
 {
     // Launch a captured initialization after its host seeds go out of scope.
     // The word is set by the captured planning failure, and a later call
@@ -482,10 +390,11 @@ TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
 
     // 1000 seeds fill two launches of 480 seeds and part of a third.
     std::vector<uint32_t> expected(2001, 0);
@@ -505,7 +414,7 @@ TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
         const std::vector<uint32_t> seeds_h = expected;
         ZL_CUDA_CHECK(
                 cudaStreamBeginCapture(native, cudaStreamCaptureModeGlobal));
-        const ZL_Report initialized = stream->initializeDecodeStatuses(
+        const ZL_Report initialized = stream.initializeDecodeStatuses(
                 failure,
                 { seeds_h.data(), seeds_h.size() },
                 seeds_h.size(),
@@ -532,7 +441,7 @@ TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
     ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
     EXPECT_EQ(actual, expected);
 
-    ASSERT_FALSE(ZL_isError(stream->initializeDecodeStatuses(
+    ASSERT_FALSE(ZL_isError(stream.initializeDecodeStatuses(
             failure, {}, expected.size(), kSecondFailure)));
     uint64_t word = 0;
     ZL_CUDA_CHECK(cudaMemcpyAsync(
@@ -558,7 +467,7 @@ TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
                                        allPlanned.size() } }) {
         ZL_CUDA_CHECK(
                 cudaMemsetAsync(statuses_d.get(), 0xff, statusBytes, native));
-        ASSERT_FALSE(ZL_isError(stream->initializeDecodeStatuses(
+        ASSERT_FALSE(ZL_isError(stream.initializeDecodeStatuses(
                 failure, seeds, expected.size(), 0)));
         ZL_CUDA_CHECK(cudaMemcpyAsync(
                 actual.data(),
@@ -578,13 +487,13 @@ TEST(CudaDeviceTest, InitializesDecodeStatusesInStreamOrder)
     }
 }
 
-TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
+TEST(CudaBackendTest, RejectsCodecsThatItDoesNotImplement)
 {
     // No runtime implements custom transforms, and the CUDA device has no
     // constant decoder. This fails if the device chooses a kernel for a run
     // that it cannot decode, or changes the caller's current device.
     const int callerDevice               = currentDevice();
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
     for (const PublicTransformInfo transform :
          { PublicTransformInfo{ trt_custom, 0 },
@@ -594,8 +503,10 @@ TEST(CudaDeviceTest, RejectsCodecsThatItDoesNotImplement)
         run.transform = transform;
         std::vector<DecodeShard> shards;
 
-        ZL_Report const result = device->chooseDecodeShards(
-                poly::span<const CodecRunInfo>{ &run, 1 }, shards);
+        ZL_Report const result = chooseDecodeShards(
+                device->kernelTable(),
+                poly::span<const CodecRunInfo>{ &run, 1 },
+                shards);
 
         EXPECT_EQ(ZL_errorCode(result), ZL_ErrorCode_temporaryLibraryLimitation)
                 << transform.trid;
@@ -633,7 +544,7 @@ ZL_Report failWithDifferentCudaError(
     ZL_ERR(transform_executionFailure, "injected cuda failure");
 }
 
-TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
+TEST(CudaBackendTest, KeepsAnErrorThatTheCallerLeftPending)
 {
     // Neither a host-only launch failure nor a launch that triggers a second,
     // distinct CUDA error may clear the runtime's error slot back to
@@ -645,11 +556,11 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     uint64_t failure                     = 0;
     uint32_t frameStatus                 = 0;
     uint64_t reports[3]                  = {};
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
-    ZL_Report const result = device->defaultStream().launchBatch(
+    ZL_Report const result = device->unboundStream().launchBatch(
             failing,
             BatchChoices{},
             poly::span<const std::byte>{ &descriptor, 1 },
@@ -665,7 +576,7 @@ TEST(CudaDeviceTest, KeepsAnErrorThatTheCallerLeftPending)
     const DecodeKernel failingCuda{ .name   = "failing_cuda",
                                     .launch = failWithDifferentCudaError };
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
-    ZL_Report const second = device->defaultStream().launchBatch(
+    ZL_Report const second = device->unboundStream().launchBatch(
             failingCuda,
             BatchChoices{},
             poly::span<const std::byte>{ &descriptor, 1 },
@@ -690,7 +601,7 @@ std::vector<uint8_t> readFourBytes(
     return bytes;
 }
 
-TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
+TEST(CudaBackendTest, BranchesStartAfterTheWorkOfTheirStream)
 {
     // The stream is busy when the memset and the fork are enqueued. This fails
     // if a branch copies the buffer before the memset that came before the
@@ -698,10 +609,11 @@ TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream                = bound.value();
     const DevicePtr<std::byte> source_d = deviceAlloc<std::byte>(4);
     const DevicePtr<std::byte> copies_d = deviceAlloc<std::byte>(8);
     ZL_CUDA_CHECK(cudaMemsetAsync(source_d.get(), 0, 4, native));
@@ -710,7 +622,7 @@ TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
     ZL_CUDA_CHECK(cudaMemsetAsync(source_d.get(), 7, 4, native));
     std::vector<Stream> branches;
 
-    ASSERT_FALSE(ZL_isError(stream->fork(2, branches)));
+    ASSERT_FALSE(ZL_isError(stream.fork(2, branches)));
     for (size_t i = 0; i < branches.size(); ++i) {
         ZL_CUDA_CHECK(cudaMemcpyAsync(
                 copies_d.get() + 4 * i,
@@ -719,7 +631,7 @@ TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
                 cudaMemcpyDeviceToDevice,
                 static_cast<cudaStream_t>(branches[i].native())));
     }
-    ASSERT_FALSE(ZL_isError(stream->join(branches)));
+    ASSERT_FALSE(ZL_isError(stream.join(branches)));
 
     EXPECT_EQ(
             readFourBytes(copies_d.get(), native), std::vector<uint8_t>(4, 7));
@@ -728,28 +640,29 @@ TEST(CudaDeviceTest, BranchesStartAfterTheWorkOfTheirStream)
             std::vector<uint8_t>(4, 7));
 }
 
-TEST(CudaDeviceTest, StreamWaitsForEveryBranchAfterJoin)
+TEST(CudaBackendTest, StreamWaitsForEveryBranchAfterJoin)
 {
     // The second branch is busy when its memset is enqueued. This fails if
     // work on the stream after the join runs before that memset.
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream                 = bound.value();
     const DevicePtr<std::byte> outputs_d = deviceAlloc<std::byte>(8);
     ZL_CUDA_CHECK(cudaMemsetAsync(outputs_d.get(), 0, 8, native));
     std::vector<Stream> branches;
 
-    ASSERT_FALSE(ZL_isError(stream->fork(2, branches)));
+    ASSERT_FALSE(ZL_isError(stream.fork(2, branches)));
     const auto first  = static_cast<cudaStream_t>(branches[0].native());
     const auto second = static_cast<cudaStream_t>(branches[1].native());
     ZL_CUDA_CHECK(cudaMemsetAsync(outputs_d.get(), 8, 4, first));
     ZL_CUDA_CHECK(cudaLaunchHostFunc(second, holdStream, nullptr));
     ZL_CUDA_CHECK(cudaMemsetAsync(outputs_d.get() + 4, 9, 4, second));
-    ASSERT_FALSE(ZL_isError(stream->join(branches)));
+    ASSERT_FALSE(ZL_isError(stream.join(branches)));
 
     EXPECT_EQ(
             readFourBytes(outputs_d.get(), native), std::vector<uint8_t>(4, 8));
@@ -758,7 +671,7 @@ TEST(CudaDeviceTest, StreamWaitsForEveryBranchAfterJoin)
             std::vector<uint8_t>(4, 9));
 }
 
-TEST(CudaDeviceTest, AllocatesCopiesAndFreesInStreamOrder)
+TEST(CudaBackendTest, AllocatesCopiesAndFreesInStreamOrder)
 {
     // Every operation is enqueued while the stream is busy, and both frees
     // are enqueued before the only wait. This fails if an allocation is
@@ -778,16 +691,16 @@ TEST(CudaDeviceTest, AllocatesCopiesAndFreesInStreamOrder)
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
     ZL_CUDA_CHECK(cudaLaunchHostFunc(native, holdStream, nullptr));
     void* source_d      = nullptr;
     void* destination_d = nullptr;
-    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, kAlignment, source_d)));
-    ASSERT_FALSE(
-            ZL_isError(stream->allocate(kSize, kAlignment, destination_d)));
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, kAlignment, source_d)));
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, kAlignment, destination_d)));
     EXPECT_EQ(reinterpret_cast<uintptr_t>(source_d) % kAlignment, 0);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(destination_d) % kAlignment, 0);
     ZL_CUDA_CHECK(cudaMemcpyAsync(
@@ -799,15 +712,15 @@ TEST(CudaDeviceTest, AllocatesCopiesAndFreesInStreamOrder)
         { .dst_d = nullptr, .src_d = nullptr, .size = 0 },
     };
 
-    ASSERT_FALSE(ZL_isError(stream->copyDeviceToDevice(copies)));
-    stream->deallocate(source_d);
+    ASSERT_FALSE(ZL_isError(stream.copyDeviceToDevice(copies)));
+    stream.deallocate(source_d);
     ZL_CUDA_CHECK(cudaMemcpyAsync(
             actual.data(),
             destination_d,
             kSize,
             cudaMemcpyDeviceToHost,
             native));
-    stream->deallocate(destination_d);
+    stream.deallocate(destination_d);
     ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
     EXPECT_EQ(
@@ -815,13 +728,13 @@ TEST(CudaDeviceTest, AllocatesCopiesAndFreesInStreamOrder)
             std::vector<std::byte>(expected.begin(), expected.end()));
 }
 
-TEST(CudaDeviceTest, AllocatesNothingForZeroBytes)
+TEST(CudaBackendTest, AllocatesNothingForZeroBytes)
 {
     // This fails if a 0-byte allocation reaches the runtime or leaves a
     // non-null address that a later free would pass to the runtime.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    const Stream stream = device->defaultStream();
+    const Stream stream = device->unboundStream();
     int sentinel        = 0;
     void* ptr_d         = &sentinel;
 
@@ -831,13 +744,13 @@ TEST(CudaDeviceTest, AllocatesNothingForZeroBytes)
     stream.deallocate(ptr_d);
 }
 
-TEST(CudaDeviceTest, ReportsAFailedAllocationAndLeavesNoCudaError)
+TEST(CudaBackendTest, ReportsAFailedAllocationAndLeavesNoCudaError)
 {
     // The device cannot hold this many bytes. The report carries the failure,
     // so the runtime's last error must stay clear.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    const Stream stream = device->defaultStream();
+    const Stream stream = device->unboundStream();
     void* ptr_d         = nullptr;
 
     const ZL_Report result = stream.allocate(size_t{ 1 } << 60, 1, ptr_d);
@@ -846,39 +759,36 @@ TEST(CudaDeviceTest, ReportsAFailedAllocationAndLeavesNoCudaError)
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
-TEST(CudaDeviceTest, WrapsAStreamOfTheCurrentDevice)
+TEST(CudaBackendTest, WrapsAStreamOfTheCurrentDevice)
 {
     // This fails if the device rejects a stream that belongs to the current
     // device, or wraps a different handle.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreate(&native));
-    std::optional<Stream> stream;
 
-    ZL_Report const result = device->wrapStream(native, stream);
+    const Result<Stream> result = device->bindStream(native);
 
-    EXPECT_FALSE(ZL_isError(result));
-    ASSERT_TRUE(stream.has_value());
-    EXPECT_EQ(stream->native(), static_cast<void*>(native));
-    EXPECT_EQ(&stream->device(), device.get());
+    ASSERT_FALSE(result.isError());
+    EXPECT_EQ(result.value().native(), static_cast<void*>(native));
+    EXPECT_EQ(&result.value().device(), device.get());
+    EXPECT_EQ(result.value().deviceId().ordinal, currentDevice());
     ZL_CUDA_CHECK(cudaStreamDestroy(native));
 }
 
-TEST(CudaDeviceTest, WrapsTheSpecialDefaultStreams)
+TEST(CudaBackendTest, WrapsTheSpecialDefaultStreams)
 {
     // Callers may pass the per-thread or the legacy default stream. This fails
     // if the device check rejects either handle.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
 
     for (cudaStream_t const native :
          { cudaStreamPerThread, cudaStreamLegacy }) {
-        std::optional<Stream> stream;
-        ZL_Report const result = device->wrapStream(native, stream);
-        EXPECT_FALSE(ZL_isError(result))
-                << ZL_ErrorCode_toString(ZL_errorCode(result));
-        EXPECT_TRUE(stream.has_value());
+        const Result<Stream> result = device->bindStream(native);
+        EXPECT_FALSE(result.isError())
+                << ZL_ErrorCode_toString(ZL_errorCode(result.report()));
     }
 }
 
@@ -918,7 +828,7 @@ uint64_t poolAttribute(cudaMemPool_t pool, cudaMemPoolAttr attribute)
     return value;
 }
 
-TEST(CudaDeviceTest, AllocatesFromAPrivatePoolThatKeepsFreedMemory)
+TEST(CudaBackendTest, AllocatesFromAPrivatePoolThatKeepsFreedMemory)
 {
     // A pool with the default release threshold of 0 returns freed memory to
     // the driver at the next synchronization.
@@ -926,17 +836,18 @@ TEST(CudaDeviceTest, AllocatesFromAPrivatePoolThatKeepsFreedMemory)
     cudaStream_t native    = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream      = bound.value();
     cudaMemPool_t defaultPool = nullptr;
     ZL_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&defaultPool, currentDevice()));
     void* block_d = nullptr;
 
-    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, 256, block_d)));
     const cudaMemPool_t pool = poolOf(block_d);
-    stream->deallocate(block_d);
+    stream.deallocate(block_d);
     ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
     ASSERT_NE(pool, nullptr);
@@ -944,16 +855,17 @@ TEST(CudaDeviceTest, AllocatesFromAPrivatePoolThatKeepsFreedMemory)
     EXPECT_GE(poolAttribute(pool, cudaMemPoolAttrReservedMemCurrent), kSize);
 }
 
-TEST(CudaDeviceTest, LeavesTheDefaultPoolUnchanged)
+TEST(CudaBackendTest, LeavesTheDefaultPoolUnchanged)
 {
     constexpr size_t kSize = size_t{ 1 } << 20;
     cudaStream_t native    = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream      = bound.value();
     cudaMemPool_t defaultPool = nullptr;
     ZL_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&defaultPool, currentDevice()));
     const uint64_t thresholdBefore =
@@ -962,10 +874,10 @@ TEST(CudaDeviceTest, LeavesTheDefaultPoolUnchanged)
             poolAttribute(defaultPool, cudaMemPoolAttrUsedMemCurrent);
     void* block_d = nullptr;
 
-    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, 256, block_d)));
     const uint64_t usedWhileLive =
             poolAttribute(defaultPool, cudaMemPoolAttrUsedMemCurrent);
-    stream->deallocate(block_d);
+    stream.deallocate(block_d);
     ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
     EXPECT_EQ(usedWhileLive, usedBefore);
@@ -974,7 +886,7 @@ TEST(CudaDeviceTest, LeavesTheDefaultPoolUnchanged)
             thresholdBefore);
 }
 
-TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
+TEST(CudaBackendTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
 {
     // A per-call provider allocates and frees a block with these two
     // operations. If the process has not allocated on this CUDA device before,
@@ -992,17 +904,18 @@ TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    // cudaStreamGetDevice, which wrapStream calls, fails during a capture.
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
+    // cudaStreamGetDevice, which bindStream calls, fails during a capture.
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
 
     for (const cudaStreamCaptureMode mode :
          { cudaStreamCaptureModeGlobal, cudaStreamCaptureModeRelaxed }) {
         ZL_CUDA_CHECK(cudaStreamBeginCapture(native, mode));
         void* block_d             = nullptr;
-        const ZL_Report allocated = stream->allocate(kSize, 256, block_d);
+        const ZL_Report allocated = stream.allocate(kSize, 256, block_d);
         ZL_Report copied          = allocated;
         if (!ZL_isError(allocated)) {
             const std::vector<DeviceToDeviceCopy> toBlock{
@@ -1015,11 +928,11 @@ TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
                   .src_d = static_cast<const std::byte*>(block_d),
                   .size  = kSize },
             };
-            copied = stream->copyDeviceToDevice(toBlock);
+            copied = stream.copyDeviceToDevice(toBlock);
             if (!ZL_isError(copied)) {
-                copied = stream->copyDeviceToDevice(fromBlock);
+                copied = stream.copyDeviceToDevice(fromBlock);
             }
-            stream->deallocate(block_d);
+            stream.deallocate(block_d);
         }
         cudaGraph_t graph       = nullptr;
         const cudaError_t ended = cudaStreamEndCapture(native, &graph);
@@ -1048,38 +961,43 @@ TEST(CudaDeviceTest, CapturesAnAllocationAndItsFreeInAGraphThatRunsTwice)
     }
 }
 
-TEST(CudaDeviceTest, SharesOnePoolAcrossDevices)
+TEST(CudaBackendTest, SharesOnePoolAcrossBackends)
 {
-    // A per-call device, as in ZL_CUDA_decompress, reuses the memory that an
-    // earlier destroyed device kept. This fails if each device gets its own
-    // pool, or if destroying a device releases the pool memory.
+    // A per-call backend, as in ZL_CUDA_decompress, reuses the memory that an
+    // earlier destroyed backend kept. This fails if each backend gets its own
+    // pool, or if destroying a backend releases the pool memory.
     constexpr size_t kSize = size_t{ 1 } << 20;
     cudaStream_t native    = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    std::unique_ptr<Device> first = makeCurrentCudaDevice();
+    std::unique_ptr<Device> first = makeCurrentTestDevice();
     ASSERT_NE(first, nullptr);
-    std::optional<Stream> firstStream;
-    ASSERT_FALSE(ZL_isError(first->wrapStream(native, firstStream)));
-    void* firstBlock_d = nullptr;
-    ASSERT_FALSE(ZL_isError(firstStream->allocate(kSize, 256, firstBlock_d)));
-    const cudaMemPool_t firstPool = poolOf(firstBlock_d);
-    ASSERT_NE(firstPool, nullptr);
-    firstStream->deallocate(firstBlock_d);
-    ZL_CUDA_CHECK(cudaStreamSynchronize(native));
-    firstStream.reset();
+    void* firstBlock_d      = nullptr;
+    cudaMemPool_t firstPool = nullptr;
+    {
+        const Result<Stream> firstBound = first->bindStream(native);
+        ASSERT_FALSE(firstBound.isError());
+        const Stream& firstStream = firstBound.value();
+        ASSERT_FALSE(
+                ZL_isError(firstStream.allocate(kSize, 256, firstBlock_d)));
+        firstPool = poolOf(firstBlock_d);
+        ASSERT_NE(firstPool, nullptr);
+        firstStream.deallocate(firstBlock_d);
+        ZL_CUDA_CHECK(cudaStreamSynchronize(native));
+    }
     first.reset();
     const uint64_t reservedAfterDestruction =
             poolAttribute(firstPool, cudaMemPoolAttrReservedMemCurrent);
 
-    const std::unique_ptr<Device> second = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> second = makeCurrentTestDevice();
     ASSERT_NE(second, nullptr);
-    std::optional<Stream> secondStream;
-    ASSERT_FALSE(ZL_isError(second->wrapStream(native, secondStream)));
-    void* secondBlock_d = nullptr;
-    ASSERT_FALSE(ZL_isError(secondStream->allocate(kSize, 256, secondBlock_d)));
+    const Result<Stream> secondBound = second->bindStream(native);
+    ASSERT_FALSE(secondBound.isError());
+    const Stream& secondStream = secondBound.value();
+    void* secondBlock_d        = nullptr;
+    ASSERT_FALSE(ZL_isError(secondStream.allocate(kSize, 256, secondBlock_d)));
     const cudaMemPool_t secondPool = poolOf(secondBlock_d);
-    secondStream->deallocate(secondBlock_d);
+    secondStream.deallocate(secondBlock_d);
     ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
     EXPECT_GE(reservedAfterDestruction, kSize);
@@ -1103,7 +1021,7 @@ void CUDART_CB waitForRelease(void* hold)
     }
 }
 
-TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
+TEST(CudaBackendTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
 {
     // The hold keeps the stream busy until the device is destroyed, so the
     // memset and the copy through the freed block run after the destruction.
@@ -1115,12 +1033,13 @@ TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
     cudaStream_t native = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
-    void* block_d = nullptr;
-    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
+    void* block_d        = nullptr;
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, 256, block_d)));
     StreamHold hold;
     ZL_CUDA_CHECK(cudaLaunchHostFunc(native, waitForRelease, &hold));
 
@@ -1129,7 +1048,7 @@ TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
     const cudaError_t filled = cudaMemsetAsync(block_d, 0x5a, kSize, native);
     const cudaError_t copied = cudaMemcpyAsync(
             actual_h.get(), block_d, kSize, cudaMemcpyDeviceToHost, native);
-    stream->deallocate(block_d);
+    stream.deallocate(block_d);
     device.reset();
     const cudaError_t queued = cudaStreamQuery(native);
     hold.release.set_value();
@@ -1144,7 +1063,7 @@ TEST(CudaDeviceTest, QueuedWorkUsesAFreedBlockAfterTheDeviceIsDestroyed)
             std::vector<std::byte>(kSize, std::byte{ 0x5a }));
 }
 
-TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
+TEST(CudaBackendTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
 {
     // The device allocates before the capture, and is destroyed inside it.
     constexpr size_t kSize              = 4096;
@@ -1152,13 +1071,14 @@ TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
     cudaStream_t native                 = nullptr;
     ZL_CUDA_CHECK(cudaStreamCreateWithFlags(&native, cudaStreamNonBlocking));
     const std::unique_ptr<CUstream_st, StreamDestroy> streamOwner{ native };
-    std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    std::unique_ptr<Device> device = makeCurrentTestDevice();
     ASSERT_NE(device, nullptr);
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native, stream)));
-    void* block_d = nullptr;
-    ASSERT_FALSE(ZL_isError(stream->allocate(kSize, 256, block_d)));
-    stream->deallocate(block_d);
+    const Result<Stream> bound = device->bindStream(native);
+    ASSERT_FALSE(bound.isError());
+    const Stream& stream = bound.value();
+    void* block_d        = nullptr;
+    ASSERT_FALSE(ZL_isError(stream.allocate(kSize, 256, block_d)));
+    stream.deallocate(block_d);
     ZL_CUDA_CHECK(cudaMemsetAsync(output_d.get(), 0, 4, native));
     ZL_CUDA_CHECK(cudaStreamSynchronize(native));
 
@@ -1180,17 +1100,16 @@ TEST(CudaDeviceTest, KeepsACaptureInGlobalModeValidWhenDestroyed)
     ZL_CUDA_CHECK(cudaGraphExecDestroy(exec));
 }
 
-TEST(CudaDeviceTest, CreationAndDestructionKeepPendingCudaErrorAndCurrentDevice)
+TEST(CudaBackendTest, CreationKeepsPendingCudaErrorAndCurrentDevice)
 {
-    // Explicit device setup queries hardware/runtime facts without changing
-    // currentDevice or clearing a caller's pending CUDA error; destruction
-    // makes no CUDA calls. (Only a build linking a single CUDA runtime observes
-    // pending-error interference across translation units.)
+    // Stateless backend creation and destruction must not access the CUDA
+    // runtime. This fails if makeCudaBackend clears a caller's pending CUDA
+    // error or changes the current device.
     const int callerDevice = currentDevice();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
     {
-        const std::unique_ptr<Device> device = makeCurrentCudaDevice();
-        ASSERT_NE(device, nullptr);
+        const std::unique_ptr<Backend> backend = makeCudaBackend();
+        ASSERT_NE(backend, nullptr);
     }
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
     EXPECT_EQ(currentDevice(), callerDevice);

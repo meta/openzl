@@ -25,7 +25,8 @@
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
 #include "contrib/gpu/src/decompress/gpu_decompress_cuda.h"
 #include "contrib/gpu/src/decompress/tests/decompress_on_gpu.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/launch_runs.h"
@@ -159,10 +160,10 @@ ZL_Report decodeBatch(
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs)
 {
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     const ZL_Report result               = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             runs,
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -724,12 +725,12 @@ TEST(DecodeBitunpackCudaTest, IgnoresCallerPendingCudaError)
                             input.size(),
                             0,
                             0 };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = clearedFailureWord();
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
 
     const ZL_Report result = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             poly::span<const BoundCodecRun>{ &dev.run, 1 },
             testkit::withUnreadFrameStatuses(failure_d.get()));

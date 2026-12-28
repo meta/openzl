@@ -11,21 +11,12 @@
 #include <optional>
 #include <utility>
 
+#include "contrib/gpu/src/common/cuda_error_guard.hpp"
+
 namespace openzl::gpu {
 namespace {
 
 constexpr size_t kMinCapacity = size_t{ 1 } << 20;
-
-/// Clears the error that a failed call set, unless that error equals
-/// @p pending, the error that the caller left before the call. The runtime
-/// keeps one last error per thread, so a failed call with another code
-/// already replaced the caller's error, which is then lost.
-void clearErrorSince(cudaError_t pending)
-{
-    if (cudaPeekAtLastError() != pending) {
-        (void)cudaGetLastError();
-    }
-}
 
 /**
  * Relaxed stream capture mode on this thread while it exists. While another
@@ -44,7 +35,7 @@ class RelaxedCaptureMode {
         const cudaError_t pending = cudaPeekAtLastError();
         exchanged_ = cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess;
         if (!exchanged_) {
-            clearErrorSince(pending);
+            clearOwnCudaError(pending);
         }
     }
 
@@ -53,7 +44,7 @@ class RelaxedCaptureMode {
         if (exchanged_) {
             const cudaError_t pending = cudaPeekAtLastError();
             if (cudaThreadExchangeStreamCaptureMode(&mode_) != cudaSuccess) {
-                clearErrorSince(pending);
+                clearOwnCudaError(pending);
             }
         }
     }
@@ -87,7 +78,7 @@ PFN_cuCtxGetId_v12000 contextIdFunction()
                 "cuCtxGetId", &entry, 12000, cudaEnableDefault, &found)
                 != cudaSuccess
         || found != cudaDriverEntryPointSuccess || entry == nullptr) {
-        clearErrorSince(pending);
+        clearOwnCudaError(pending);
         return nullptr;
     }
     function = reinterpret_cast<PFN_cuCtxGetId_v12000>(entry);
@@ -137,7 +128,7 @@ std::optional<unsigned long long> runtimeContextId()
         const cudaError_t pending = cudaPeekAtLastError();
         const RelaxedCaptureMode relaxed;
         if (cudaFree(nullptr) != cudaSuccess) {
-            clearErrorSince(pending);
+            clearOwnCudaError(pending);
             return std::nullopt;
         }
         result = currentContextId(id);
@@ -158,7 +149,7 @@ cudaError_t pin(std::byte* buffer_h, size_t capacity)
             capacity,
             cudaHostRegisterPortable | cudaHostRegisterMapped);
     if (result != cudaSuccess) {
-        clearErrorSince(pending);
+        clearOwnCudaError(pending);
     }
     return result;
 }
@@ -176,7 +167,7 @@ PinState pinStateOf(const std::byte* buffer_h)
     const cudaError_t pending = cudaPeekAtLastError();
     cudaPointerAttributes attributes{};
     if (cudaPointerGetAttributes(&attributes, buffer_h) != cudaSuccess) {
-        clearErrorSince(pending);
+        clearOwnCudaError(pending);
         return PinState::Unknown;
     }
     switch (attributes.type) {
@@ -221,7 +212,7 @@ bool unpin(std::byte* buffer_h)
     const RelaxedCaptureMode relaxed;
     const cudaError_t result = cudaHostUnregister(buffer_h);
     if (result != cudaSuccess) {
-        clearErrorSince(pending);
+        clearOwnCudaError(pending);
     }
     return result == cudaSuccess || result == cudaErrorHostMemoryNotRegistered;
 }
@@ -247,7 +238,7 @@ bool hasCompleted(cudaEvent_t done)
     if (cudaEventQuery(done) == cudaSuccess) {
         return true;
     }
-    clearErrorSince(pending);
+    clearOwnCudaError(pending);
     return false;
 }
 
@@ -255,7 +246,7 @@ void destroyEvent(cudaEvent_t done)
 {
     const cudaError_t pending = cudaPeekAtLastError();
     if (cudaEventDestroy(done) != cudaSuccess) {
-        clearErrorSince(pending);
+        clearOwnCudaError(pending);
     }
 }
 

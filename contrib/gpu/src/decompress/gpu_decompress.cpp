@@ -16,7 +16,8 @@
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/jump_table.hpp"
 #include "contrib/gpu/src/decompress/jump_table_fetch.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
 #include "contrib/gpu/src/execution/decode_executor.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
@@ -467,8 +468,8 @@ struct StagedHeaders {
     StagedHeaders& operator=(StagedHeaders&&)      = delete;
     ~StagedHeaders()                               = default;
 
-    // TODO(maxmandina): Explore context-owned pinned staging if header-copy
-    // latency becomes worth amortizing.
+    // TODO: Explore context-owned pinned staging if header-copy latency
+    // becomes worth amortizing.
     std::vector<std::byte> storage_h;
     std::vector<poly::span<const std::byte>> frameHeaders_h;
     /// One formal chunk header per chunk, in chunk order.
@@ -2151,7 +2152,12 @@ ZL_Report decompressChunks(
     // An upload can still read its host copy after this function returns, so
     // planning must reject a corrupt frame before any upload starts.
     Result<DecompressPlan> plan = planDecompress(
-            stream.kernelTable(), frames, dsts_d, pool, executor, checksums);
+            stream.device().kernelTable(),
+            frames,
+            dsts_d,
+            pool,
+            executor,
+            checksums);
     ZL_ERR_IF_ERR(plan.report());
     bool enqueued            = false;
     const ZL_Report launched = launchPlan(
@@ -2186,7 +2192,7 @@ ZL_Report parseChunks(
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
     // The GPU decoder checks no checksum on the host. The check belongs on
-    // the device bytes that the kernels read (T297312590).
+    // the device bytes that the kernels read.
     ZL_ERR_IF_ERR(ZL_DCtx_setParameter(
             dctx.get(),
             ZL_DParam_checkCompressedChecksum,
@@ -2644,16 +2650,17 @@ ZL_Report DCtx::decompress(
             !dstSizes.empty() && dstSizes.size() != frames.size(),
             parameter_invalid,
             "One output size per frame");
-    std::optional<Stream> gpuStream;
-    ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    const Result<Stream> bound = device_->bindStream(stream);
+    ZL_ERR_IF_ERR(bound.report());
+    const Stream& gpuStream = bound.value();
     GDParams applied{};
     ZL_ERR_IF_ERR(applyParams(params_, applied));
     const ChecksumChecks checks = checksumChecksOf(applied);
     ParsedFrames parsed;
     ZL_ERR_IF_ERR(parseFrames(
-            *gpuStream, frames, parsed, dctxPool_, executor_, checks));
+            gpuStream, frames, parsed, dctxPool_, executor_, checks));
     const ZL_Report result = decompressChunks(
-            *gpuStream,
+            gpuStream,
             dsts_d,
             dstSizes,
             status,
@@ -2689,17 +2696,6 @@ std::optional<ZL_DParam> toCoreDParam(DParam param) noexcept
 
 } // namespace
 
-ZL_Report DCtx::refDevice(Device* device)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    if (prepared_ != nullptr && device != device_) {
-        ZL_ERR(parameter_invalid,
-               "Cannot change or detach device while frames are prepared");
-    }
-    device_ = device;
-    return ZL_returnSuccess();
-}
-
 ZL_Report DCtx::setParameter(DParam param, int value)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
@@ -2725,9 +2721,6 @@ void DCtx::resetParameters() noexcept
 /// A batch of frames that @c DCtx::prepareFrames parsed and planned.
 struct PreparedFrames {
     const Device* device = nullptr;
-    /// The kernels of the stream of @c DCtx::prepareFrames, which @c plan
-    /// uses. The device owns the table.
-    const DeviceKernelTable* kernels = nullptr;
     /// Points into the caller's frames, which must stay valid until the decode
     /// completes.
     ParsedFrames parsed;
@@ -2781,6 +2774,17 @@ DCtx::DCtx(DCtx&&) noexcept            = default;
 DCtx& DCtx::operator=(DCtx&&) noexcept = default;
 DCtx::~DCtx()                          = default;
 
+ZL_Report DCtx::refDevice(Device* device)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    if (prepared_ != nullptr && device != device_) {
+        ZL_ERR(parameter_invalid,
+               "Cannot change the device while frames are prepared");
+    }
+    device_ = device;
+    return ZL_returnSuccess();
+}
+
 void DCtx::dropPrepared()
 {
     // The context forgets the plan first, so a throw from releasePlan leaves
@@ -2811,24 +2815,24 @@ ZL_Report DCtx::prepareFrames(
             !frameStatuses_h.empty() && frameStatuses_h.size() != frames.size(),
             parameter_invalid,
             "One status per frame");
-    std::optional<Stream> gpuStream;
-    ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    const Result<Stream> bound = device_->bindStream(stream);
+    ZL_ERR_IF_ERR(bound.report());
+    const Stream& gpuStream = bound.value();
 
     GDParams applied{};
     ZL_ERR_IF_ERR(applyParams(params_, applied));
-    auto prepared     = std::make_unique<PreparedFrames>();
-    prepared->device  = device_;
-    prepared->kernels = &gpuStream->kernelTable();
-    prepared->checks  = checksumChecksOf(applied);
+    auto prepared    = std::make_unique<PreparedFrames>();
+    prepared->device = device_;
+    prepared->checks = checksumChecksOf(applied);
     ZL_ERR_IF_ERR(parseFrames(
-            *gpuStream,
+            gpuStream,
             frames,
             prepared->parsed,
             dctxPool_,
             executor_,
             prepared->checks));
     Result<DecompressPlan> plan = planDecompress(
-            gpuStream->kernelTable(),
+            gpuStream.device().kernelTable(),
             prepared->parsed,
             {},
             dctxPool_,
@@ -2887,8 +2891,9 @@ ZL_Report DCtx::decompressPrepared(
             parameter_invalid,
             "One output size per prepared frame");
     ZL_ERR_IF_ERR(checkFailureOutputs(failureOutputsOf(status), numFrames));
-    std::optional<Stream> gpuStream;
-    ZL_ERR_IF_ERR(device_->wrapStream(stream, gpuStream));
+    const Result<Stream> bound = device_->bindStream(stream);
+    ZL_ERR_IF_ERR(bound.report());
+    const Stream& gpuStream = bound.value();
     // As in DCtx::decompress, the sticky setting of this call decides the
     // reset after a decode.
     GDParams applied{};
@@ -2896,10 +2901,8 @@ ZL_Report DCtx::decompressPrepared(
     // An error before the launch keeps the plan, so the caller can retry with
     // other buffers. A buffer that is too small for its frame rejects the
     // frame, which needs a new plan of the frames that shared its planning
-    // task. A stream with other kernels, such as a stream of a GPU of another
-    // architecture, needs a new plan of all frames.
-    const bool sameKernels = &gpuStream->kernelTable() == prepared_->kernels;
-    bool buffersFit        = true;
+    // task.
+    bool buffersFit = true;
     for (const PlannedDecode& decode : prepared_->plan.decodes) {
         std::vector<poly::span<std::byte>> outputs;
         outputsOf(decode, dsts_d, outputs);
@@ -2918,9 +2921,9 @@ ZL_Report DCtx::decompressPrepared(
     bool enqueued = false;
     const PlanKeeper prepared{ prepared_, enqueued };
     std::optional<DecompressPlan> replacement;
-    if (!buffersFit || !sameKernels) {
+    if (!buffersFit) {
         Result<DecompressPlan> plan = planDecompress(
-                gpuStream->kernelTable(),
+                gpuStream.device().kernelTable(),
                 prepared->parsed,
                 dsts_d,
                 dctxPool_,
@@ -2930,7 +2933,7 @@ ZL_Report DCtx::decompressPrepared(
         replacement = std::move(plan).value();
     }
     const ZL_Report launched = launchPlan(
-            *gpuStream,
+            gpuStream,
             prepared->parsed,
             replacement.has_value() ? *replacement : prepared->plan,
             dsts_d,
@@ -3090,12 +3093,9 @@ extern "C" ZL_Report ZL_GPU_DCtx_refDevice(
         ZL_GPU_Device* device)
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR_IF_NULL(dctx, parameter_invalid);
-    if (device == nullptr) {
-        return dctx->dctx.refDevice(nullptr);
-    }
-    ZL_ERR_IF_NULL(device->device.get(), parameter_invalid);
-    return dctx->dctx.refDevice(device->device.get());
+    ZL_ERR_IF_NULL(dctx, parameter_invalid, "The GPU DCtx is NULL");
+    return dctx->dctx.refDevice(
+            device == nullptr ? nullptr : device->device.get());
 }
 
 extern "C" void ZL_GPU_DCtx_refExecutor(

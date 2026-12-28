@@ -43,6 +43,15 @@ namespace openzl::gpu {
 poly::span<const DecodeKernel> tokenizeCudaKernels(
         const CudaTarget& target = {});
 
+/// Distinct static kernel record for @c ZL_StandardTransformID_tokenize_fixed.
+poly::span<const DecodeKernel> tokenizeFixedCudaKernels(
+        const CudaTarget& target = {});
+
+/// Distinct static kernel record for @c
+/// ZL_StandardTransformID_tokenize_numeric.
+poly::span<const DecodeKernel> tokenizeNumericCudaKernels(
+        const CudaTarget& target = {});
+
 /// CUDA callbacks for an explicit sector-store choice.
 poly::span<const DecodeKernel> tokenizeCudaKernels(bool sectorStores);
 

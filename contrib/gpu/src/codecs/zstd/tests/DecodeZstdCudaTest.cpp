@@ -17,8 +17,10 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
 #include "contrib/gpu/src/device/cuda_kernel_table.hpp"
+#include "contrib/gpu/src/device/decode_dispatch.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/common/errors_internal.h"
 #include "openzl/common/wire_format.h"
@@ -105,11 +107,11 @@ ZL_Report decodeBatch(
         const DecodeKernel& kernel,
         poly::span<const BoundCodecRun> runs)
 {
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const DevicePtr<uint64_t> failure_d  = deviceAlloc<uint64_t>(1);
     ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
     ZL_Report const result = testkit::launchRuns(
-            device->defaultStream(),
+            device->unboundStream(),
             kernel,
             runs,
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -188,10 +190,10 @@ TEST(DecodeZstdCudaTest, EachPartTakesTheScratchOfItsOwnFrames)
         smallInfo.push_back(small.back()->run.info);
     }
     // The device's kernel for zstd runs, which lives as long as the device.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     std::vector<DecodeShard> batches;
-    ASSERT_FALSE(ZL_isError(
-            device->chooseDecodeShards({ &large.run.info, 1 }, batches)));
+    ASSERT_FALSE(ZL_isError(chooseDecodeShards(
+            device->kernelTable(), { &large.run.info, 1 }, batches)));
     const DecodeKernel& kernel = *batches.at(0).kernel;
 
     std::vector<CodecRunInfo> combined;
@@ -274,13 +276,10 @@ TEST(DecodeZstdCudaTest, PointerJumpingFromSixteenKiBIsTheDefault)
     // Protects the default match resolution: frames of at least 16 KiB
     // resolve their matches by pointer jumping, and smaller frames execute
     // serially. Serial execution stays selectable and reserves no
-    // pointer-jump state. The test fails if the default of CudaDeviceOptions
+    // pointer-jump state. The test fails if the default of cudaKernelTable
     // or of zstdCudaKernels changes, if a frame below 16 KiB takes jump
     // positions or a frame of 16 KiB takes none, or if a serial measure
     // reserves the state.
-    EXPECT_EQ(
-            CudaDeviceOptions{}.zstdMatchResolution,
-            ZstdMatchResolution::pointerJump);
     const DeviceZstdRun run{ test::makeCompressibleBytes(300000, 0), 3 };
     const auto measureOf = [](const DecodeKernel& kernel,
                               const DeviceZstdRun& r) {
@@ -291,7 +290,7 @@ TEST(DecodeZstdCudaTest, PointerJumpingFromSixteenKiBIsTheDefault)
     const auto extraBytesOf = [&](const DecodeKernel& kernel) {
         return measureOf(kernel, run).scratch.extraBytes;
     };
-    const DeviceKernelTable table = cudaKernelTable(CudaDeviceOptions{});
+    const DeviceKernelTable table = cudaKernelTable();
     const DecodeKernel& byDefaultKernel =
             table.decode[ZL_StandardTransformID_zstd].front();
     const DeviceZstdRun below{

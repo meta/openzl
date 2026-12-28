@@ -45,8 +45,9 @@ namespace openzl::gpu {
 template <typename T>
 class ZL_NODISCARD Result {
     static_assert(
-            !std::is_trivially_copyable_v<T>,
-            "Use ZL_Report or ZL_RESULT_OF for a trivially copyable type");
+            !(std::is_trivially_copyable_v<T>
+              && std::is_trivially_default_constructible_v<T>),
+            "Use ZL_Report or ZL_RESULT_OF for a trivial type");
 
    public:
     // Under C++17 rules, `return local;` moves the local only into a

@@ -15,7 +15,7 @@
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
 #include "contrib/gpu/src/decompress/jump_table.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "openzl/common/errors_internal.h"

@@ -145,6 +145,7 @@ cpp_unittest(
     deps = [
         "../../../../..:zstronglib",
         "../../../../../cpp:openzl_cpp",
+        "../../../testkit:cuda_test_device",
         "../../../testkit:launch_runs",
         "../../../testkit:testkit",
         "../../common:cuda_error",
@@ -152,7 +153,7 @@ cpp_unittest(
         "../../common:unread_frame_statuses",
         "../../decompress:decompress_cuda",
         "../../decompress:decompress_on_gpu",
-        "../../device:cuda_device",
+        "../../device:cuda_backend",
         "fbsource//third-party/googletest:gtest",
         ":bitunpack",
         ":bitunpack_test_frames",

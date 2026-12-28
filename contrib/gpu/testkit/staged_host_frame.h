@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::gpu::testkit {

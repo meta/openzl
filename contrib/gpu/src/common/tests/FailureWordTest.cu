@@ -15,8 +15,9 @@
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/failure_word.cuh"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "openzl/common/errors_internal.h"
 
 namespace openzl::gpu {
@@ -110,7 +111,7 @@ struct RankedOutputs {
               statuses_d(clearedFrameStatuses(numFrames)),
               reports_d(deviceAlloc<uint64_t>(reportsWordsOf(numFrames)))
     {
-        const ZL_Report init = device.defaultStream().initializeDecodeStatuses(
+        const ZL_Report init = device.unboundStream().initializeDecodeStatuses(
                 outputs(), {}, numFrames, planningFailure);
         EXPECT_FALSE(ZL_isError(init));
     }
@@ -138,7 +139,7 @@ struct RankedOutputs {
                 dim3((numThreads + 255) / 256),
                 dim3(256),
                 0,
-                static_cast<cudaStream_t>(device.defaultStream().native()),
+                static_cast<cudaStream_t>(device.unboundStream().native()),
                 outputs(),
                 static_cast<const Report*>(all_d.get()),
                 static_cast<uint32_t>(reports.size())));
@@ -148,7 +149,7 @@ struct RankedOutputs {
     /// Ends the call with @c Stream::finishDecodeStatuses and waits for it.
     void finish() const
     {
-        EXPECT_FALSE(ZL_isError(device.defaultStream().finishDecodeStatuses(
+        EXPECT_FALSE(ZL_isError(device.unboundStream().finishDecodeStatuses(
                 outputs(), numFrames)));
         ZL_CUDA_CHECK(cudaDeviceSynchronize());
     }
@@ -166,7 +167,7 @@ TEST(FailureWordTest, PacksTheCodeAboveTheFrameIndex)
     // gpu_decompress.h, which treat 0 as no failure. This fails if the
     // reports and the helpers disagree on the layout, or if a report of code
     // 0 leaves the word at 0.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const RankedOutputs corrupt{ *device, 0x0001ABCEu, 0 };
     const RankedOutputs noCode{ *device, 4, 0 };
@@ -196,7 +197,7 @@ TEST(FailureWordTest, KeepsTheReportOfTheLowestRankInAnyOrder)
     // report, and the second round reverses the order. This fails if the
     // first or the last report stays, or if a higher rank wins with a lower
     // code.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     std::vector<Report> reports = {
         { 0, ZL_ErrorCode_corruption, reportRankOf(1, 3) },
@@ -230,7 +231,7 @@ TEST(FailureWordTest, WordNamesTheLowestFrameThatFailed)
     // planning failure of frame 4 is in the word first. This fails if the
     // first report stays, if a higher frame replaces a lower one, or if the
     // word keeps a code that its frame does not keep.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const RankedOutputs outputs{ *device,
                                  8,
@@ -255,7 +256,7 @@ TEST(FailureWordTest, KeepsAPlanningFailureOfALowerFrame)
     // word and the statuses as initialization set them. This fails if the
     // end of a call replaces the planning failure with a higher frame, or
     // writes the statuses or the word without a report.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const uint64_t planningFailure =
             failureWordValue(ZL_ErrorCode_corruption, 1);
@@ -281,7 +282,7 @@ TEST(FailureWordTest, WritesEveryStatusWhenEveryFramePlanned)
     // and the end of the call writes every status. This fails if an entry
     // keeps a value that the caller left in the array, or if a frame without
     // a report gets another frame's code.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const RankedOutputs outputs{ *device, 4, 0 };
     ZL_CUDA_CHECK(
@@ -300,7 +301,7 @@ TEST(FailureWordTest, RankedReportsKeepTheWordOfAnEarlierCall)
     // call that failed. This fails if a call replaces a word that holds a
     // report of an earlier call, also with a lower frame, or if that word
     // blocks the frame statuses.
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const RankedOutputs outputs{ *device, 4, 0 };
     setWord(outputs.word_d.get(), failureWordValue(ZL_ErrorCode_GENERIC, 9));
@@ -351,12 +352,12 @@ TEST(FailureWordTest, CudaDeviceGivesTheKernelTheCallersFailureOutputs)
     // kernel.
     const DecodeKernel kernel{ .name   = "report.test",
                                .launch = launchReportOfFrame4 };
-    const std::unique_ptr<Device> device = makeCurrentCudaDevice();
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     ASSERT_NE(device, nullptr);
     const RankedOutputs outputs{ *device, 5, 0 };
     const std::byte descriptor{};
 
-    const ZL_Report result = device->defaultStream().launchBatch(
+    const ZL_Report result = device->unboundStream().launchBatch(
             kernel,
             BatchChoices{ .descriptorSize = 1 },
             poly::span<const std::byte>{ &descriptor, 1 },

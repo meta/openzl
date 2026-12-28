@@ -11,7 +11,7 @@
 #include "contrib/gpu/src/allocation/storage_requirements.hpp"
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/common/result.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "contrib/gpu/src/scheduling/work_schedule.hpp"

@@ -1,29 +1,30 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/common/codec_decode_execution.hpp"
+#include "contrib/gpu/src/common/jump_table_format.hpp"
+#include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/device/decode_dispatch.hpp"
+#include "contrib/gpu/src/device/platform.hpp"
+#include "openzl/common/assertion.h"
 #include "openzl/common/errors_internal.h"
+#include "openzl/cpp/poly/Span.hpp"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_errors_types.h"
 
 namespace openzl::gpu {
 
-ZL_Report Stream::copyToHostAndSynchronize(
-        poly::span<const DeviceToHostCopy> copies) const
+DeviceId Stream::deviceId() const noexcept
 {
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    for (const DeviceToHostCopy& copy : copies) {
-        if (copy.dst_h.empty()) {
-            continue;
-        }
-        ZL_ERR_IF_NULL(copy.dst_h.data(), parameter_invalid);
-        ZL_ERR_IF_NULL(copy.src_d, parameter_invalid);
-    }
-    return device().doCopyToHostAndSynchronize(copies, native_);
+    return device_->id();
 }
 
 ZL_Report Stream::launchBatch(
@@ -42,7 +43,7 @@ ZL_Report Stream::launchBatch(
     if (descriptors_h.empty()) {
         return ZL_returnSuccess();
     }
-    return device().doLaunchBatch(
+    return device_->backend_->doLaunchBatch(
             kernel,
             choices,
             descriptors_h,
@@ -60,12 +61,13 @@ ZL_Report Stream::allocate(size_t size, size_t alignment, void*& ptr_d) const
             parameter_invalid,
             "The alignment %zu is not a power of two",
             alignment);
-    return device().doAllocate(size, alignment, native_, ptr_d);
+    return device_->backend_->platform_->allocate(
+            size, alignment, native_, ptr_d);
 }
 
 void Stream::deallocate(void* ptr_d) const noexcept
 {
-    device().doDeallocate(ptr_d, native_);
+    device_->backend_->platform_->deallocate(ptr_d, native_);
 }
 
 ZL_Report Stream::copyDeviceToDevice(
@@ -79,7 +81,7 @@ ZL_Report Stream::copyDeviceToDevice(
         ZL_ERR_IF_NULL(copy.dst_d, parameter_invalid);
         ZL_ERR_IF_NULL(copy.src_d, parameter_invalid);
     }
-    return device().doCopyDeviceToDevice(copies, native_);
+    return device_->backend_->platform_->copyDeviceToDevice(copies, native_);
 }
 
 ZL_Report Stream::copyHostToDevice(
@@ -93,12 +95,12 @@ ZL_Report Stream::copyHostToDevice(
         ZL_ERR_IF_NULL(copy.dst_d, parameter_invalid);
         ZL_ERR_IF_NULL(copy.src_h.data(), parameter_invalid);
     }
-    return device().doCopyHostToDevice(copies, native_);
+    return device_->backend_->platform_->copyHostToDevice(copies, native_);
 }
 
 ZL_Report Stream::canGatherJumpTables() const
 {
-    return device().doCanGatherJumpTables();
+    return device_->backend_->doCanGatherJumpTables();
 }
 
 ZL_Report Stream::gatherJumpTables(
@@ -121,6 +123,17 @@ ZL_Report Stream::gatherJumpTables(
             !rangesMode && !ranges.empty(),
             parameter_invalid,
             "A gather of heads takes no ranges");
+    if (frames.empty()) {
+        ZL_ERR_IF_NE(
+                dataSize,
+                0,
+                parameter_invalid,
+                "An empty gather takes zero data bytes");
+        ZL_ERR_IF(
+                !ranges.empty(),
+                parameter_invalid,
+                "An empty gather takes no ranges");
+    }
     for (const jump_table::GatherFrame& frame : frames) {
         ZL_ERR_IF(
                 frame.src_d == nullptr && frame.srcSize > 0,
@@ -150,7 +163,7 @@ ZL_Report Stream::gatherJumpTables(
             size += range.size;
         }
     }
-    return device().doGatherJumpTables(
+    return device_->backend_->doGatherJumpTables(
             mode, frames, ranges, dataSize, gathered, native_);
 }
 
@@ -173,7 +186,7 @@ ZL_Report Stream::initializeDecodeStatuses(
             !hasValidStatusOutputs(failure),
             parameter_invalid,
             "Invalid failure outputs for status initialization");
-    return device().doInitializeDecodeStatuses(
+    return device_->backend_->doInitializeDecodeStatuses(
             failure, frameStatuses_h, planningFailure, native_, numFrames);
 }
 
@@ -190,22 +203,23 @@ ZL_Report Stream::finishDecodeStatuses(
             !hasValidStatusOutputs(failure),
             parameter_invalid,
             "Invalid failure outputs for status completion");
-    return device().doFinishDecodeStatuses(failure, native_, numFrames);
+    return device_->backend_->doFinishDecodeStatuses(
+            failure, native_, numFrames);
 }
 
 ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
 {
     ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    // Nothing after doFork may throw: the caller cannot join branches that it
-    // never received, so their streams would leak.
+    // Nothing after platform_->fork may throw: the caller cannot join branches
+    // that it never received, so their native streams would leak.
     std::vector<Stream> forked;
     ZL_ERR_IF_GT(count, forked.max_size(), parameter_invalid);
     forked.reserve(count);
     std::vector<void*> natives;
-    ZL_ERR_IF_ERR(device().doFork(native_, count, natives));
+    ZL_ERR_IF_ERR(device_->backend_->platform_->fork(native_, count, natives));
     ZL_ASSERT_EQ(natives.size(), count);
     for (void* const native : natives) {
-        forked.push_back(Stream{ device(), native, kernelTable() });
+        forked.push_back(Stream{ *device_, native });
     }
     branches = std::move(forked);
     return ZL_returnSuccess();
@@ -213,76 +227,47 @@ ZL_Report Stream::fork(size_t count, std::vector<Stream>& branches) const
 
 ZL_Report Stream::join(poly::span<const Stream> branches) const noexcept
 {
-    return device().doJoin(native_, branches);
+    if (branches.empty()) {
+        return ZL_returnSuccess();
+    }
+    ZL_Report firstError    = ZL_returnSuccess();
+    constexpr size_t kChunk = 64;
+    std::array<void*, kChunk> natives{};
+    size_t n         = 0;
+    const auto flush = [&]() {
+        if (n == 0) {
+            return;
+        }
+        const ZL_Report joined = device_->backend_->platform_->join(
+                native_, { natives.data(), n });
+        if (ZL_isError(joined) && !ZL_isError(firstError)) {
+            firstError = joined;
+        }
+        n = 0;
+    };
+    for (const Stream& branch : branches) {
+        if (branch.device_ != device_) {
+            if (!ZL_isError(firstError)) {
+                firstError = ZL_returnError(ZL_ErrorCode_parameter_invalid);
+            }
+            continue;
+        }
+        natives[n++] = branch.native();
+        if (n == kChunk) {
+            flush();
+        }
+    }
+    flush();
+    return firstError;
 }
 
-Device::Device(DeviceKernelTable kernels) noexcept
-        : kernels_{ std::move(kernels) }
+Backend::Backend(std::unique_ptr<Platform> platform) noexcept
+        : platform_{ std::move(platform) }
 {
+    ZL_ASSERT_NN(platform_.get());
 }
 
-ZL_Report Device::wrapStream(void* native, std::optional<Stream>& stream)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    const DeviceKernelTable* kernels = &kernelTable();
-    ZL_ERR_IF_ERR(doBindStream(native, kernels));
-    stream = Stream{ *this, native, *kernels };
-    return ZL_returnSuccess();
-}
-
-ZL_Report Device::chooseDecodeShards(
-        poly::span<const CodecRunInfo> runs,
-        std::vector<DecodeShard>& shards) const
-{
-    return openzl::gpu::chooseDecodeShards(kernelTable(), runs, shards);
-}
-
-const DecodeKernel* Device::utilityKernel(UtilityKernel kind) const
-{
-    return kernelTable().utilityKernel(kind);
-}
-
-ZL_Report Device::doCanGatherJumpTables() const
-{
-    return ZL_returnValue(0);
-}
-
-ZL_Report Device::doGatherJumpTables(
-        jump_table::GatherMode,
-        poly::span<const jump_table::GatherFrame>,
-        poly::span<const jump_table::GatherRange>,
-        uint64_t,
-        GatheredJumpTables&,
-        void*)
-{
-    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
-    ZL_ERR(temporaryLibraryLimitation,
-           "This runtime cannot gather jump tables");
-}
-
-ZL_Report Device::doCheckStream(void*)
-{
-    return ZL_returnSuccess();
-}
-
-ZL_Report Device::doBindStream(void* native, const DeviceKernelTable*&)
-{
-    return native == nullptr ? ZL_returnSuccess() : doCheckStream(native);
-}
-
-ZL_Report
-Device::doFork(void* native, size_t count, std::vector<void*>& branches)
-{
-    branches.assign(count, native);
-    return ZL_returnSuccess();
-}
-
-ZL_Report Device::doJoin(void*, poly::span<const Stream>) noexcept
-{
-    return ZL_returnSuccess();
-}
-
-ZL_Report Device::doLaunchBatch(
+ZL_Report Backend::doLaunchBatch(
         const DecodeKernel& kernel,
         const BatchChoices& choices,
         poly::span<const std::byte> descriptors_h,
@@ -299,6 +284,42 @@ ZL_Report Device::doLaunchBatch(
             scratchBytes,
             failure,
             native);
+}
+
+ZL_Report Backend::doCanGatherJumpTables() const
+{
+    return ZL_returnValue(0);
+}
+
+ZL_Report Backend::doGatherJumpTables(
+        jump_table::GatherMode,
+        poly::span<const jump_table::GatherFrame>,
+        poly::span<const jump_table::GatherRange>,
+        uint64_t,
+        GatheredJumpTables&,
+        void*)
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR(temporaryLibraryLimitation,
+           "This backend cannot gather jump tables");
+}
+
+Device::Device(
+        std::unique_ptr<Backend> backend,
+        DeviceId id,
+        DeviceKernelTable kernels) noexcept
+        : backend_{ std::move(backend) },
+          id_{ id },
+          kernels_{ std::move(kernels) }
+{
+    ZL_ASSERT_NN(backend_.get());
+}
+
+Result<Stream> Device::bindStream(void* native) const
+{
+    ZL_RESULT_DECLARE_SCOPE_REPORT(nullptr);
+    ZL_ERR_IF_ERR(backend_->platform_->bindStream(id_, native));
+    return Stream{ *this, native };
 }
 
 } // namespace openzl::gpu

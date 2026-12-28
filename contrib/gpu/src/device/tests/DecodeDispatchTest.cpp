@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "contrib/gpu/src/common/codec_decode_execution.hpp"
 #include "contrib/gpu/src/device/decode_dispatch.hpp"
 #include "openzl/common/errors_internal.h"
 
@@ -153,11 +154,13 @@ poly::span<const std::byte> descriptorsOf(poly::span<const uint32_t> runIds)
              runIds.size() * sizeof(uint32_t) };
 }
 
+constexpr DecodeKernel kTestKernels[] = { kFast, kFallback };
+
 const DecodeKernelTable& testTable()
 {
     static const DecodeKernelTable table = [] {
         DecodeKernelTable kernels{};
-        kernels[kSupportedTransform] = { kFast, kFallback };
+        kernels[kSupportedTransform] = kTestKernels;
         return kernels;
     }();
     return table;
@@ -348,11 +351,11 @@ TEST_F(DecodeDispatchTest, LaunchesNothingForAnEmptyBatch)
 
 TEST_F(DecodeDispatchTest, DispatchesAndLooksUpUtilitiesFromDeviceKernelTable)
 {
-    // Protects DeviceKernelTable dispatch and utility lookup without linking
-    // device:device. Fails if either symbol moves back to device:device or
-    // returns the wrong kernel.
+    // Protects DeviceKernelTable dispatch and utility lookup independent of
+    // Backend. Fails if either symbol requires Backend or returns the wrong
+    // kernel.
     DeviceKernelTable table{};
-    table.decode[kSupportedTransform]        = { kFast, kFallback };
+    table.decode[kSupportedTransform]        = kTestKernels;
     table[UtilityKernel::compressedChecksum] = kFast;
 
     const std::vector<CodecRunInfo> runs{

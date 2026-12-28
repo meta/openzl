@@ -23,11 +23,11 @@
 #include "contrib/gpu/src/decompress/jump_table.hpp"
 #include "contrib/gpu/src/decompress/jump_table_fetch.hpp"
 #include "contrib/gpu/src/decompress/tests/two_stream_zstd_frame.h"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/host_frame.h"
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/CParam.hpp"
 #include "openzl/cpp/poly/Span.hpp"
@@ -341,7 +341,7 @@ class JumpTableFetchTest : public ::testing::Test {
 
     Stream stream() const
     {
-        return device_->defaultStream();
+        return device_->unboundStream();
     }
 
     Result<std::vector<FetchedFrame>> fetch(

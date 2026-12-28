@@ -11,7 +11,7 @@
 #include "contrib/gpu/src/common/executor.hpp"
 #include "contrib/gpu/src/common/result.hpp"
 #include "contrib/gpu/src/decompress/gpu_decompress.h"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "contrib/gpu/src/planning/decode_planner.hpp"
 #include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/poly/Span.hpp"
@@ -269,10 +269,9 @@ struct PlanningTask {
 };
 
 /**
- * The most chunks that a planning task takes, unless one frame has more. In a
- * benchmark with 16 threads, tasks of 64 to 128 one-chunk frames planned
- * fastest: smaller tasks pay more fixed costs per chunk, and larger tasks lose
- * the CPU cache and leave too few tasks to balance across threads.
+ * The most chunks that a planning task takes, unless one frame has more.
+ * Smaller tasks pay more fixed costs per chunk, and larger tasks lose CPU
+ * cache locality and leave too few tasks to balance across threads.
  */
 inline constexpr size_t kChunksPerPlanningTask = 64;
 
@@ -472,8 +471,8 @@ struct PreparedFrames;
 /**
  * A GPU decompression context: the C++ form of @c ZL_GPU_DCtx.
  *
- * The context decodes on the device that the caller attaches. Unlike
- * @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
+ * The context decodes on the immutable @c Device that the caller attaches.
+ * Unlike @c openzl::DCtx, it returns decode errors as @c ZL_Report values. An
  * allocation failure still throws, as @c decompress documents. It keeps core
  * contexts from one call to the next.
  *
@@ -495,16 +494,20 @@ class DCtx {
     ~DCtx();
 
     /**
-     * Same as @c ZL_GPU_DCtx_refDevice. Rejects changing or detaching the
-     * device while frames are prepared, keeping the current device and plan.
+     * Attaches @p device (referenced, not owned; must outlive this context).
+     * Rejects switching to a different device while a prepared plan is pending,
+     * leaving that plan intact.
      */
-    ZL_Report refDevice(Device* device);
-
-    /// Same as @c refDevice(&device).
     ZL_Report refDevice(Device& device)
     {
         return refDevice(&device);
     }
+
+    /**
+     * Attaches @p device or detaches when @p device is null. Rejects changing
+     * the device while a prepared plan is pending, leaving that plan intact.
+     */
+    ZL_Report refDevice(Device* device);
 
     /// Same as @c ZL_GPU_DCtx_refExecutor.
     void refExecutor(const ZL_GPU_Executor* executor)

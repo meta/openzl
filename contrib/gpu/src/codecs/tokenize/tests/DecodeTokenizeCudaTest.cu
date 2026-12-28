@@ -27,7 +27,9 @@
 #include "contrib/gpu/src/common/cuda_raii.cuh"
 #include "contrib/gpu/src/common/cuda_target.hpp"
 #include "contrib/gpu/src/common/tests/unread_frame_statuses.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
+#include "contrib/gpu/src/device/decode_dispatch.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/launch_runs.h"
 #include "openzl/codecs/tokenize/decode_tokenize_kernel.h"
@@ -115,8 +117,13 @@ struct DeviceRun {
         resetOutput();
     }
 
-    void resetOutput() const
+    void resetOutput(cudaStream_t stream = nullptr) const
     {
+        if (stream != nullptr) {
+            ZL_CUDA_CHECK(cudaMemsetAsync(
+                    output_d.get(), kCanary, outputAllocationBytes(), stream));
+            return;
+        }
         ZL_CUDA_CHECK(
                 cudaMemset(output_d.get(), kCanary, outputAllocationBytes()));
     }
@@ -196,15 +203,15 @@ void expectDeviceRunsDecodeWithKernel(
     }
 
     const CudaStream stream;
-    const auto cudaDevice = makeCurrentCudaDevice();
-    ASSERT_NE(cudaDevice, nullptr);
-    std::optional<Stream> wrapped;
-    ASSERT_FALSE(ZL_isError(cudaDevice->wrapStream(stream.get(), wrapped)));
-    ASSERT_TRUE(wrapped.has_value());
+    const std::unique_ptr<Device> cudaDevice =
+            testkit::makeCurrentCudaTestDevice();
+    const Stream wrapped =
+            testkit::bindCudaTestStream(*cudaDevice, stream.get());
     const auto failure_d = deviceAlloc<uint64_t>(1);
-    ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
+    ZL_CUDA_CHECK(cudaMemsetAsync(
+            failure_d.get(), 0, sizeof(uint64_t), stream.get()));
     const ZL_Report result = testkit::launchRuns(
-            *wrapped,
+            wrapped,
             kernel,
             runs,
             testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -530,20 +537,22 @@ void expectMixedShardsDecode(
         std::optional<bool> expectLatencyTiles = std::nullopt,
         bool verifySingleCapturedLaunch        = false)
 {
-    auto device = makeCurrentCudaDevice();
-    ASSERT_NE(device, nullptr);
+    const std::unique_ptr<Device> device = testkit::makeCurrentCudaTestDevice();
     const std::array runs{
         deviceRuns[0].bound(),
         deviceRuns[1].bound(),
         deviceRuns[2].bound(),
         deviceRuns[3].bound(),
     };
+    const CudaStream native;
+    const Stream stream = testkit::bindCudaTestStream(*device, native.get());
     const DecodeKernel* kernel = nullptr;
     std::array<ShardMeasure, 2> measures;
     for (size_t i = 0; i < measures.size(); ++i) {
         const std::array info{ runs[2 * i].info, runs[2 * i + 1].info };
         std::vector<DecodeShard> shards;
-        ASSERT_FALSE(ZL_isError(device->chooseDecodeShards(info, shards)));
+        ASSERT_FALSE(ZL_isError(chooseDecodeShards(
+                stream.device().kernelTable(), info, shards)));
         ASSERT_EQ(shards.size(), 1u);
         if (kernel == nullptr) {
             kernel = shards.front().kernel;
@@ -582,17 +591,13 @@ void expectMixedShardsDecode(
     const auto word_d    = deviceAlloc<uint64_t>(1);
     const auto status_d  = deviceAlloc<uint32_t>(1);
     const auto reports_d = deviceAlloc<uint64_t>(reportsWordsOf(1));
-    const CudaStream native;
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(device->wrapStream(native.get(), stream)));
-    ASSERT_TRUE(stream.has_value());
-    const size_t bytes = count * sizeof(TokenizeRange);
+    const size_t bytes   = count * sizeof(TokenizeRange);
     if (verifySingleCapturedLaunch) {
         // Capture only to count enqueued nodes; destroy the capture and run
         // the ordinary uncaptured launch below to verify decoded bytes.
         ZL_CUDA_CHECK(cudaStreamBeginCapture(
                 native.get(), cudaStreamCaptureModeThreadLocal));
-        const auto result = stream->launchBatch(
+        const auto result = stream.launchBatch(
                 *kernel,
                 choices,
                 { reinterpret_cast<const std::byte*>(descriptors_h.data()),
@@ -631,7 +636,7 @@ void expectMixedShardsDecode(
         EXPECT_EQ(kernelNodes, 1u);
         EXPECT_EQ(memcpyNodes, 1u);
     }
-    const auto result = stream->launchBatch(
+    const auto result = stream.launchBatch(
             *kernel,
             choices,
             { reinterpret_cast<const std::byte*>(descriptors_h.data()), bytes },
@@ -924,7 +929,7 @@ void expectShortPathDecodes(
     for (const bool sectorStores : { false, true }) {
         SCOPED_TRACE(sectorStores ? "sector_stores" : "portable");
         for (const auto& run : deviceRuns) {
-            run.resetOutput();
+            run.resetOutput(stream.get());
         }
         if (sectorStores) {
             launchTokenizeRuns<true>(ranges_d.get(), count, stream.get(), path);
@@ -961,7 +966,7 @@ void expectTilePathDecodes(
     for (const bool sectorStores : { false, true }) {
         SCOPED_TRACE(sectorStores ? "sector_stores" : "portable");
         for (const auto& run : deviceRuns) {
-            run.resetOutput();
+            run.resetOutput(stream.get());
         }
         if (sectorStores) {
             launchTokenizeTiles<true>(
@@ -1115,41 +1120,45 @@ TEST(DecodeTokenizeCudaTest, RegroupsMixedFixedShardsAboveLatencyLimit)
             /*expectLatencyTiles=*/false);
 }
 
-TEST(DecodeTokenizeCudaTest, LaunchSelectsCurrentDeviceAndKeepsPendingCudaError)
+TEST(DecodeTokenizeCudaTest, DeviceSetupAndLaunchPreservePendingCudaError)
 {
-    // Protects operation-time kernel selection for the calling thread's current
-    // CUDA device without disturbing a caller's pending CUDA error, and
-    // exercises one Device across two GPU ordinals when available. Fails if
-    // device creation or tokenize launch clears a pre-existing CUDA error or
-    // fails after switching the current CUDA device.
+    // Protects immutable per-ordinal Device setup and tokenize launch without
+    // disturbing a caller's pending CUDA error, exercising separate Device
+    // handles across two GPU ordinals when available.
     int initialDevice = 0;
     int deviceCount   = 0;
     ZL_CUDA_CHECK(cudaGetDevice(&initialDevice));
     ZL_CUDA_CHECK(cudaGetDeviceCount(&deviceCount));
 
     ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
-    const auto device = makeCurrentCudaDevice();
-    ASSERT_NE(device, nullptr);
+    const Result<std::unique_ptr<Device>> setup = makeCudaDevice(initialDevice);
+    EXPECT_FALSE(setup.isError())
+            << ZL_ErrorCode_toString(ZL_errorCode(setup.report()));
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
 
     const auto data = makeIndexedRun(
             ZL_StandardTransformID_tokenize_numeric, 4, 1, 64, 513);
-    const auto decodeOnCurrentDevice = [&]() {
+    const auto decodeOnDevice = [&](int ordinal) {
+        Result<std::unique_ptr<Device>> created = makeCudaDevice(ordinal);
+        ASSERT_FALSE(created.isError())
+                << ZL_ErrorCode_toString(ZL_errorCode(created.report()));
+        const std::unique_ptr<Device> device = std::move(created).value();
         const DeviceRun run{ data, { 7, 7, 0 } };
         const BoundCodecRun bound = run.bound();
         const CudaStream native;
-        std::optional<Stream> stream;
-        ASSERT_FALSE(ZL_isError(device->wrapStream(native.get(), stream)));
-        ASSERT_TRUE(stream.has_value());
+        const Result<Stream> boundStream = device->bindStream(native.get());
+        ASSERT_FALSE(boundStream.isError());
+        const Stream& stream = boundStream.value();
         const auto& tokenizeKernels =
-                stream->kernelTable()
+                stream.device()
+                        .kernelTable()
                         .decode[ZL_StandardTransformID_tokenize_numeric];
         ASSERT_FALSE(tokenizeKernels.empty());
         const auto failure_d = deviceAlloc<uint64_t>(1);
         ZL_CUDA_CHECK(cudaMemset(failure_d.get(), 0, sizeof(uint64_t)));
         ASSERT_EQ(cudaSetDevice(-1), cudaErrorInvalidDevice);
         const ZL_Report res = testkit::launchRuns(
-                *stream,
+                stream,
                 tokenizeKernels.front(),
                 { &bound, 1 },
                 testkit::withUnreadFrameStatuses(failure_d.get()));
@@ -1160,7 +1169,7 @@ TEST(DecodeTokenizeCudaTest, LaunchSelectsCurrentDeviceAndKeepsPendingCudaError)
         run.expectOriginalBytes();
     };
 
-    ASSERT_NO_FATAL_FAILURE(decodeOnCurrentDevice());
+    ASSERT_NO_FATAL_FAILURE(decodeOnDevice(initialDevice));
     if (deviceCount >= 2) {
         const int otherDevice = (initialDevice + 1) % deviceCount;
         ZL_CUDA_CHECK(cudaSetDevice(otherDevice));
@@ -1174,7 +1183,7 @@ TEST(DecodeTokenizeCudaTest, LaunchSelectsCurrentDeviceAndKeepsPendingCudaError)
                 fn();
             }
         } guard{ restoreDevice };
-        ASSERT_NO_FATAL_FAILURE(decodeOnCurrentDevice());
+        ASSERT_NO_FATAL_FAILURE(decodeOnDevice(otherDevice));
     }
 }
 

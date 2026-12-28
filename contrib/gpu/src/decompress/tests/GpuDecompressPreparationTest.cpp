@@ -2,14 +2,17 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda_runtime_api.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "contrib/gpu/src/decompress/gpu_decompress.hpp"
-#include "contrib/gpu/src/device/cuda_device.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
 #include "contrib/gpu/testkit/frame_factory.h"
 #include "contrib/gpu/testkit/frame_verifier.h"
 #include "contrib/gpu/testkit/host_frame.h"
@@ -27,9 +30,19 @@ constexpr size_t kEltsPerChunk = 20000;
 
 gpu::Stream defaultCudaStream()
 {
-    static const std::unique_ptr<gpu::Device> device =
-            gpu::makeCurrentCudaDevice();
-    return device->defaultStream();
+    static const std::unique_ptr<gpu::Device> device = []() {
+        int ordinal = 0;
+        if (cudaGetDevice(&ordinal) != cudaSuccess) {
+            throw std::runtime_error("No current CUDA device");
+        }
+        gpu::Result<std::unique_ptr<gpu::Device>> created =
+                gpu::makeCudaDevice(ordinal);
+        if (created.isError()) {
+            throw std::runtime_error("Failed to create CUDA device");
+        }
+        return std::move(created).value();
+    }();
+    return device->unboundStream();
 }
 
 std::string makeTwoChunkFrame()

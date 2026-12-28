@@ -24,11 +24,12 @@
 #include "contrib/gpu/src/decompress/jump_table.hpp"
 #include "contrib/gpu/src/decompress/jump_table_fetch.hpp"
 #include "contrib/gpu/src/decompress/tests/two_stream_zstd_frame.h"
-#include "contrib/gpu/src/device/cuda_device.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
+#include "contrib/gpu/src/device/cuda_backend.hpp"
 #include "contrib/gpu/src/planning/decode_plan.hpp"
+#include "contrib/gpu/testkit/cuda_test_device.h"
 #include "contrib/gpu/testkit/frame_factory.h"
-#include "contrib/gpu/testkit/host_memory_device.h"
+#include "contrib/gpu/testkit/host_memory_backend.h"
 #include "contrib/gpu/testkit/multichunk_frame.h"
 #include "openzl/cpp/CParam.hpp"
 #include "openzl/openzl.hpp"
@@ -42,21 +43,19 @@ namespace {
 
 namespace jt = jump_table;
 
-/// The current CUDA device. A test without a device fails, and the other
-/// tests still run.
+/// The CUDA device. A test without a device fails, and the other tests
+/// still run.
 Device& cudaDevice()
 {
-    static const std::unique_ptr<Device> device = makeCurrentCudaDevice();
-    if (device == nullptr) {
-        throw std::runtime_error("No CUDA device");
-    }
+    static const std::unique_ptr<Device> device =
+            testkit::makeCurrentCudaTestDevice();
     return *device;
 }
 
-/// The default stream of the current CUDA device.
+/// A validated default stream bound to the CUDA device.
 Stream cudaStream()
 {
-    return cudaDevice().defaultStream();
+    return testkit::bindCudaTestStream(cudaDevice());
 }
 
 /// A frame that stores @p size bytes that start at @p value and differ from
@@ -331,7 +330,7 @@ TEST(JumpTableGatherCudaTest, FetchesFramesAtOddAddressesAsTheHostDeviceDoes)
     ASSERT_FALSE(fetched.isError())
             << ZL_ErrorCode_toString(ZL_errorCode(fetched.report()));
     Result<std::vector<FetchedFrame>> const expected =
-            fetchOn(hostDevice->defaultStream(), hostFrames, hostCounts);
+            fetchOn(hostDevice->unboundStream(), hostFrames, hostCounts);
     ASSERT_FALSE(expected.isError());
     ASSERT_EQ(fetched.value().size(), srcs.size());
     for (size_t f = 0; f < srcs.size(); ++f) {
@@ -397,14 +396,14 @@ TEST(JumpTableGatherCudaTest, GathersNothingOnAStreamThatCapturesWork)
     const DeviceFrames frames{ { withTable(frame, tableOf(frame)) } };
     const jt::GatherFrame list[] = { frames.gatherFrame(0, 0, 4096) };
     const CudaStream native;
-    std::optional<Stream> stream;
-    ASSERT_FALSE(ZL_isError(cudaDevice().wrapStream(native.get(), stream)));
+    const Result<Stream> bound = cudaDevice().bindStream(native.get());
+    ASSERT_FALSE(bound.isError());
     ASSERT_EQ(
             cudaStreamBeginCapture(native.get(), cudaStreamCaptureModeRelaxed),
             cudaSuccess);
     GatheredJumpTables gathered;
 
-    ZL_Report const result = stream->gatherJumpTables(
+    ZL_Report const result = bound.value().gatherJumpTables(
             jt::GatherMode::Heads, list, {}, 4096, gathered);
 
     // No fatal assertion comes between the start and the end of the capture.
@@ -568,7 +567,7 @@ TEST(JumpTableGatherCudaTest, GathersHeadsAgainApartFromTheStoredStreamBytes)
     ASSERT_FALSE(fetched.isError())
             << ZL_ErrorCode_toString(ZL_errorCode(fetched.report()));
     Result<std::vector<FetchedFrame>> const expected =
-            fetchOn(hostDevice->defaultStream(), hostFrames, hostCounts);
+            fetchOn(hostDevice->unboundStream(), hostFrames, hostCounts);
     ASSERT_FALSE(expected.isError());
     EXPECT_EQ(counts.regathered, 1u);
     EXPECT_EQ(counts.readsGathered, 2u);

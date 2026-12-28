@@ -26,6 +26,7 @@
 #include "contrib/gpu/src/common/cuda_error.cuh"
 #include "contrib/gpu/src/common/cuda_target.hpp"
 #include "openzl/common/errors_internal.h"
+#include "openzl/common/wire_format.h"
 #include "openzl/shared/overflow.h"
 #include "openzl/zl_errors.h"
 
@@ -351,7 +352,7 @@ ZL_Report launchRuns(
     return ZL_returnSuccess();
 }
 
-template <bool SectorStores>
+template <ZL_StandardTransformID TransformId, bool SectorStores>
 poly::span<const DecodeKernel> tokenizeCudaKernelsImpl()
 {
     static constexpr DecodeKernel kKernels[] = {
@@ -375,6 +376,30 @@ bool useSectorStores(const CudaTarget& target) noexcept
 
 } // namespace
 
+poly::span<const DecodeKernel> tokenizeFixedCudaKernels(
+        const CudaTarget& target)
+{
+    return useSectorStores(target)
+            ? tokenizeCudaKernelsImpl<
+                      ZL_StandardTransformID_tokenize_fixed,
+                      true>()
+            : tokenizeCudaKernelsImpl<
+                      ZL_StandardTransformID_tokenize_fixed,
+                      false>();
+}
+
+poly::span<const DecodeKernel> tokenizeNumericCudaKernels(
+        const CudaTarget& target)
+{
+    return useSectorStores(target)
+            ? tokenizeCudaKernelsImpl<
+                      ZL_StandardTransformID_tokenize_numeric,
+                      true>()
+            : tokenizeCudaKernelsImpl<
+                      ZL_StandardTransformID_tokenize_numeric,
+                      false>();
+}
+
 poly::span<const DecodeKernel> tokenizeCudaKernels(const CudaTarget& target)
 {
     return tokenizeCudaKernels(useSectorStores(target));
@@ -382,8 +407,12 @@ poly::span<const DecodeKernel> tokenizeCudaKernels(const CudaTarget& target)
 
 poly::span<const DecodeKernel> tokenizeCudaKernels(bool sectorStores)
 {
-    return sectorStores ? tokenizeCudaKernelsImpl<true>()
-                        : tokenizeCudaKernelsImpl<false>();
+    return sectorStores ? tokenizeCudaKernelsImpl<
+                                  ZL_StandardTransformID_tokenize_numeric,
+                                  true>()
+                        : tokenizeCudaKernelsImpl<
+                                  ZL_StandardTransformID_tokenize_numeric,
+                                  false>();
 }
 
 } // namespace openzl::gpu

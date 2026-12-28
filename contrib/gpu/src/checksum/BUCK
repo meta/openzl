@@ -93,7 +93,7 @@ cpp_unittest(
         "../../../..:zstronglib",
         "../common:cuda_error",
         "../common:cuda_raii",
-        "../device:cuda_device",
+        "../device:cuda_backend",
         "fbsource//third-party/googletest:gtest",
         ":checksum_batch",
         ":cuda_checksum",

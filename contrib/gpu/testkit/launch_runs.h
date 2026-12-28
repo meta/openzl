@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include "contrib/gpu/src/common/codec_decode_execution.hpp"
-#include "contrib/gpu/src/device/device.hpp"
+#include "contrib/gpu/src/device/backend.hpp"
 #include "openzl/cpp/poly/Span.hpp"
 #include "openzl/zl_errors.h"
 
