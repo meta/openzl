@@ -39,7 +39,7 @@ endif
 # dependencies
 ifneq (,$(filter Windows%,$(OS)))
 LIBZSTD_SO := deps/zstd/lib/dll/libzstd.dll
-LIBLZ4_SO := deps/lz4/lib/liblz4.dll
+LIBLZ4_SO := deps/lz4/lib/liblz4.dll.a
 else ifeq ($(shell uname), Darwin)
 LIBZSTD_SO := deps/zstd/lib/libzstd.dylib
 LIBLZ4_SO := deps/lz4/lib/liblz4.dylib
@@ -291,8 +291,8 @@ $(LIBZSTD_A) : $(ZSTD_HEADER) $(ZSTD_SRCS)
 	touch $@
 
 # LZ4
-LZ4_VERSION ?= 1.10.0
-LZ4_SHA256 ?= 537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
+LZ4_VERSION ?= 1.11.1
+LZ4_SHA256 ?= 683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7
 $(eval $(call fetch_dependency,lz4,lib/lz4.h,v$(LZ4_VERSION),https://github.com/lz4/lz4/releases/download/v$(LZ4_VERSION)/lz4-$(LZ4_VERSION).tar.gz,$(LZ4_SHA256)))
 
 LZ4_LIBDIR := deps/lz4/lib
