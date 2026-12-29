@@ -7,6 +7,7 @@
 #include <string.h>
 #include "openzl/common/detail/table.h"
 #include "openzl/common/set.h"
+#include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS
 

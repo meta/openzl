@@ -13,6 +13,7 @@
 
 #include "openzl/zl_errors.h"
 #include "openzl/zl_macro_helpers.h"
+#include "openzl/zl_portability.h"
 
 #include "openzl/common/debug_level.h"
 #include "openzl/common/logging.h"

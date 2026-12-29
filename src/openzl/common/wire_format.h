@@ -138,6 +138,10 @@
 #ifndef ZSTRONG_COMMON_WIRE_FORMAT_H
 #define ZSTRONG_COMMON_WIRE_FORMAT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/vector.h" // DECLARE_VECTOR_TYPE
 #include "openzl/shared/portability.h"
 #include "openzl/zl_errors.h"       // ZL_Report

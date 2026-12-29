@@ -3,11 +3,20 @@
 #ifndef ZSTRONG_COMPRESS_CCTX_H
 #define ZSTRONG_COMPRESS_CCTX_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "openzl/common/allocation.h"
 #include "openzl/compress/encode_frameheader.h" // EFH_FrameInfo, GraphInfo
 #include "openzl/compress/rtgraphs.h"           // RTNodeID
 #include "openzl/shared/portability.h"
+#include "openzl/zl_buffer.h"
 #include "openzl/zl_codec_output_cache.h" // ZL_CodecOutputCache
-#include "openzl/zl_compress.h"           // ZL_CCtx, ZL_GraphFn, ZL_Report
+#include "openzl/zl_common_types.h"
+#include "openzl/zl_compress.h" // ZL_CCtx, ZL_GraphFn, ZL_Report
+#include "openzl/zl_errors.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 
 ZL_BEGIN_C_DECLS
 
