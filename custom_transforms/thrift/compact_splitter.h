@@ -23,7 +23,7 @@ class CompactParser : public BaseParser<CompactParser> {
    private:
     // Consume at least one byte from rs_
     inline void advance(const PT::Iterator& current);
-    inline void parseTulipV2Header(const PT::Iterator& current);
+    inline bool parseTulipV2Header(const PT::Iterator& current);
 
     inline PT::Iterator parseFieldHeader(
             const PT::Iterator& struct_it,
@@ -610,7 +610,7 @@ void DCompactParser::advance(const DCompactParser::PT::Iterator& current)
     }
 }
 
-void CompactParser::parseTulipV2Header(const PT::Iterator& current)
+bool CompactParser::parseTulipV2Header(const PT::Iterator& current)
 {
     const PT::Iterator& it =
             current.child(ThriftNodeId::kMessageHeader, TType::T_STRING);
@@ -621,9 +621,19 @@ void CompactParser::parseTulipV2Header(const PT::Iterator& current)
     writeValue(it, byte0);
     headerSize++;
 
-    // Allow newline separators
-    if (byte0 == uint8_t('\n')) {
-        // Disallow newline following the final Thrift message
+    // Allow newline or null separators
+    if (byte0 == uint8_t('\n') || byte0 == 0) {
+        if (rs_.pos() == rs_.nbytes()) {
+            // A separator following the final Thrift message
+            if (formatVersion_ < kMinFormatVersionTulipV2TrailingSeparator) {
+                throw ThriftMalformedInputError(
+                        fmt::format(
+                                "Trailing TulipV2 separator requires format version >= {}",
+                                kMinFormatVersionTulipV2TrailingSeparator));
+            }
+            writeValue<uint32_t>(it.lengths(), folly::to<uint32_t>(headerSize));
+            return false;
+        }
         byte0 = rs_.readValue<uint8_t>();
         writeValue(it, byte0);
         headerSize++;
@@ -638,6 +648,7 @@ void CompactParser::parseTulipV2Header(const PT::Iterator& current)
     }
 
     writeValue<uint32_t>(it.lengths(), folly::to<uint32_t>(headerSize));
+    return true;
 }
 
 } // namespace zstrong::thrift

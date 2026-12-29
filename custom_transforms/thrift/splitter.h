@@ -44,7 +44,8 @@ class BaseParser {
               typeStream_(wss_.getStream(SingletonId::kTypes)),
               fieldDeltaStream_(wss_.getStream(SingletonId::kFieldDeltas)),
               tracker_(config, wss_, formatVersion),
-              config_(config)
+              config_(config),
+              formatVersion_(formatVersion)
     {
     }
 
@@ -54,8 +55,10 @@ class BaseParser {
             // TODO(T193417465) Plug in external header parser here
 
             try {
-                if (config_.getShouldParseTulipV2()) {
-                    derived().parseTulipV2Header(tracker_.root());
+                if (config_.getShouldParseTulipV2()
+                    && !derived().parseTulipV2Header(tracker_.root())) {
+                    // Trailing separator after the final message
+                    break;
                 }
                 derived().advance(tracker_.root());
                 if (rs_.pos() == rs_.nbytes()) {
@@ -85,6 +88,7 @@ class BaseParser {
     WriteStream& fieldDeltaStream_;
     PT tracker_;
     const EncoderConfig& config_;
+    const unsigned int formatVersion_;
 
     // Consume at least one byte from rs_
     // Derived class must implement this function
@@ -92,7 +96,9 @@ class BaseParser {
 
     // Only called if config_.getShouldParseTulipV2() is true
     // Derived class must implement this function
-    // void parseTulipV2Header(const PT::Iterator& current);
+    // Returns false if the header was a lone trailing separator at the end of
+    // the input, in which case no message follows.
+    // bool parseTulipV2Header(const PT::Iterator& current);
 
     // Protocol-independent read/write methods. Derived classes must declare and
     // implement any read/write methods not declared by the base class.
@@ -317,6 +323,10 @@ class DBaseParser {
             try {
                 if (config_.getShouldUnparseMessageHeaders()) {
                     unparseMessageHeader(tracker_.root());
+                    if (ws_.nbytes() == config_.getOriginalSize()) {
+                        // Trailing separator after the final message
+                        break;
+                    }
                 }
                 derived().advance(tracker_.root());
                 if (ws_.nbytes() == config_.getOriginalSize()) {

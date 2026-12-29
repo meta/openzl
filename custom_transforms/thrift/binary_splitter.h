@@ -23,7 +23,7 @@ class BinaryParser : public BaseParser<BinaryParser> {
    private:
     // Consume at least one byte from rs_
     inline void advance(const PT::Iterator& current);
-    inline void parseTulipV2Header(const PT::Iterator& current);
+    inline bool parseTulipV2Header(const PT::Iterator& current);
 
     inline PT::Iterator parseFieldHeader(
             const PT::Iterator& struct_it,
@@ -385,7 +385,7 @@ void DBinaryParser::advance(const DBinaryParser::PT::Iterator& current)
     }
 }
 
-void BinaryParser::parseTulipV2Header(const PT::Iterator&)
+bool BinaryParser::parseTulipV2Header(const PT::Iterator&)
 {
     throw InvalidConfigError{
         "TulipV2 mode is not compatible with binary protocol!"
