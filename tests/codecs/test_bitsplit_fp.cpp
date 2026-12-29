@@ -43,9 +43,18 @@ TEST_F(BitsplitFPTest, FP32_RoundTrip)
 {
     std::vector<float> input(1000);
     for (size_t i = 0; i < input.size(); i++) {
-        input[i] = static_cast<float>(i) * 0.1f;
+        // Alternate signs, reversing the pattern every 16 elements.
+        float signScale = ((i ^ (i >> 4)) & 1) ? -0.1f : 0.1f;
+        input[i]        = static_cast<float>(i) * signScale;
     }
     testBitsplitFPRoundTrip(input);
+
+    // Exercise SIMD block boundaries and scalar tails.
+    for (size_t n = 1; n <= 50; n++) {
+        SCOPED_TRACE(n);
+        testBitsplitFPRoundTrip(
+                std::vector<float>(input.begin(), input.begin() + n));
+    }
 }
 
 TEST_F(BitsplitFPTest, FP32_AllZero)
@@ -118,9 +127,18 @@ TEST_F(BitsplitFPTest, FP64_RoundTrip)
 {
     std::vector<double> input(1000);
     for (size_t i = 0; i < input.size(); i++) {
-        input[i] = static_cast<double>(i) * 0.1;
+        // Alternate signs, reversing the pattern every 16 elements.
+        double signScale = ((i ^ (i >> 4)) & 1) ? -0.1 : 0.1;
+        input[i]         = static_cast<double>(i) * signScale;
     }
     testBitsplitFPRoundTrip(input);
+
+    // Exercise SIMD block boundaries and scalar tails.
+    for (size_t n = 1; n <= 50; n++) {
+        SCOPED_TRACE(n);
+        testBitsplitFPRoundTrip(
+                std::vector<double>(input.begin(), input.begin() + n));
+    }
 }
 
 TEST_F(BitsplitFPTest, FP64_AllZero)
@@ -197,11 +215,21 @@ TEST_F(BitsplitFPTest, FP16_RoundTrip)
     // Sweep through a range of normal fp16 values
     std::vector<uint16_t> input(1000);
     for (size_t i = 0; i < input.size(); i++) {
-        // Range from small positive normals to larger ones
+        // Alternate signs, reversing the pattern every 16 elements.
+        uint16_t sign = static_cast<uint16_t>(((i ^ (i >> 4)) & 1) << 15);
+
+        // Range from small normals to larger ones
         // Exponent field [0x0400..0x7BFF] covers all normal fp16 values
-        input[i] = static_cast<uint16_t>(0x0400 + (i % 0x7800));
+        input[i] = static_cast<uint16_t>(sign | (0x0400 + (i % 0x7800)));
     }
     testBitsplitFPRoundTrip(input);
+
+    // Exercise SIMD block boundaries and scalar tails.
+    for (size_t n = 1; n <= 50; n++) {
+        SCOPED_TRACE(n);
+        testBitsplitFPRoundTrip(
+                std::vector<uint16_t>(input.begin(), input.begin() + n));
+    }
 }
 
 TEST_F(BitsplitFPTest, FP16_AllZero)
