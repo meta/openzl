@@ -35,7 +35,8 @@ extern "C" {
 // Result : chunks the serial input using default chunk size,
 // then converts each chunk to numeric of specified width
 // and compresses using a default successor graph.
-// Can be overridden via ZL_Compressor_buildNumFromSerialSegmenter.
+// Can be overridden via ZL_Compressor_buildNumFromSerialSegmenter,
+// which also describes inputs that are not a whole number of elements.
 #define ZL_SEGMENT_NUM8_FROM_SERIAL \
     ZL_MAKE_GRAPH_ID(ZL_StandardGraphID_segment_num8_from_serial)
 #define ZL_SEGMENT_NUM16_FROM_SERIAL \
@@ -67,6 +68,13 @@ extern "C" {
  * Creates a parameterized segmenter that accepts serial input, chunks it
  * by @p chunkByteSize (aligned to @p eltByteWidth), and forwards each chunk
  * to @p successorGraph.
+ *
+ * If the input is not a whole number of elements, permissive mode (see
+ * ZL_CParam_permissiveCompression) stores the bytes after the last whole
+ * element in a chunk of their own, and records a warning. In strict mode, these
+ * bytes are part of the last chunk, which the default successor rejects. The
+ * same goes for format versions below ZL_CHUNK_VERSION_MIN, which have only one
+ * chunk.
  *
  * @param compressor The compressor to register with
  * @param eltByteWidth Element width in bytes (1, 2, 4, or 8)

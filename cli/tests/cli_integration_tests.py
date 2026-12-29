@@ -683,7 +683,8 @@ class StrictModeTest(_CompressDecompressBaseTest):
 
     The test uses the le-u64 profile (64-bit little-endian unsigned integers)
     to compress data whose size is NOT a multiple of 8 bytes. This should:
-    - Succeed in permissive mode (default) by falling back to generic compression
+    - Succeed in permissive mode (default) by storing the bytes after the last
+      whole element separately
     - Fail in strict mode because the input size doesn't match 64-bit alignment
     """
 
@@ -701,7 +702,8 @@ class StrictModeTest(_CompressDecompressBaseTest):
         Test that compression succeeds in permissive mode (default).
 
         This verifies that when using a mismatched profile (le-u64 on non-aligned data),
-        the compression falls back to generic compression and succeeds.
+        the compression stores the bytes after the last whole element separately
+        and succeeds.
         """
         self.compress_and_decompress_samples()
 

@@ -2,7 +2,9 @@
 
 #include "openzl/compress/segmenters/segmenter_numeric.h"
 #include "openzl/codecs/zl_segmenters.h" // ZL_SEGMENT_NUM*_FROM_SERIAL
+#include "openzl/codecs/zl_store.h"      // ZL_GRAPH_STORE
 #include "openzl/common/assertion.h"
+#include "openzl/common/errors_internal.h" // ZL_RES_convertToWarning
 #include "openzl/compress/private_nodes.h"
 #include "openzl/zl_compress.h" // ZL_MIN_CHUNK_SIZE
 #include "openzl/zl_compressor.h"
@@ -96,6 +98,17 @@ ZL_Report SEGM_numFromSerial(ZL_Segmenter* sctx)
         return ZL_returnSuccess();
     }
 
+    /* Bytes after the last whole element can't be converted to numeric, which
+     * makes the successor fail. In permissive mode, keep them out of the last
+     * chunk: otherwise all of it goes to the generic backup graph. */
+    size_t tailBytes = 0;
+    if (ZL_Segmenter_getCParam(sctx, ZL_CParam_permissiveCompression)
+                == ZL_TernaryParam_enable
+        && totalBytes > width) {
+        tailBytes = totalBytes % width;
+        totalBytes -= tailBytes;
+    }
+
     while (totalBytes > chunkByteSizeAligned) {
         ZL_ERR_IF_ERR(ZL_Segmenter_processChunk(
                 sctx, &chunkByteSizeAligned, 1, headGraph, NULL));
@@ -104,6 +117,20 @@ ZL_Report SEGM_numFromSerial(ZL_Segmenter* sctx)
     ZL_ASSERT_LE(totalBytes, chunkByteSizeAligned);
     ZL_ERR_IF_ERR(
             ZL_Segmenter_processChunk(sctx, &totalBytes, 1, headGraph, NULL));
+
+    if (tailBytes > 0) {
+        ZL_RES_convertToWarning(
+                sctx,
+                ZL_REPORT_ERROR(
+                        streamParameter_invalid,
+                        "Input of %zu bytes is not a whole number of elements "
+                        "of width %zu: its last %zu bytes are stored",
+                        ZL_Input_contentSize(input),
+                        width,
+                        tailBytes));
+        ZL_ERR_IF_ERR(ZL_Segmenter_processChunk(
+                sctx, &tailBytes, 1, ZL_GRAPH_STORE, NULL));
+    }
 
     return ZL_returnSuccess();
 }

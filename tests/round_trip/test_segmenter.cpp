@@ -6,6 +6,9 @@
 #include <limits.h> // INT_MAX
 #include <stdio.h>  // printf
 
+// standard C++
+#include <string>
+
 // OpenZL
 #include "openzl/codecs/zl_conversion.h"
 #include "openzl/codecs/zl_generic.h"
@@ -14,7 +17,9 @@
 #include "openzl/cpp/CCtx.hpp"
 #include "openzl/cpp/CompressIntrospectionHooks.hpp"
 #include "openzl/cpp/Compressor.hpp"
+#include "openzl/cpp/DCtx.hpp"
 #include "openzl/cpp/DecompressIntrospectionHooks.hpp"
+#include "openzl/cpp/Exception.hpp"
 #include "openzl/zl_compress.h" // ZL_CCtx_compress, ZL_MIN_CHUNK_SIZE
 #include "openzl/zl_compressor.h"
 #include "openzl/zl_config.h" // ZL_ALLOW_INTROSPECTION
@@ -1568,6 +1573,71 @@ TEST(Segmenter, numFromSerial_large_u64)
     numFromSerial_largeRoundTrip(64);
 }
 
+/* --- Input that is not a whole number of elements --- */
+
+static openzl::Compressor makeNumFromSerialCompressor(
+        size_t eltByteWidth,
+        ZL_TernaryParam permissive)
+{
+    openzl::Compressor compressor;
+    compressor.setParameter(openzl::CParam::FormatVersion, g_testVersion);
+    compressor.setParameter(openzl::CParam::PermissiveCompression, permissive);
+    compressor.selectStartingGraph(ZL_Compressor_buildNumFromSerialSegmenter(
+            compressor.get(),
+            eltByteWidth,
+            ZL_MIN_CHUNK_SIZE,
+            ZL_SEGMENTER_DEFAULT_SUCCESSOR));
+    return compressor;
+}
+
+TEST(Segmenter, numFromSerial_tailBytes_permissive)
+{
+    // Requires actual chunking support
+    if (g_testVersion < ZL_CHUNK_VERSION_MIN)
+        return;
+
+    for (size_t const eltByteWidth : { 2, 4, 8 }) {
+        openzl::Compressor const compressor = makeNumFromSerialCompressor(
+                eltByteWidth, ZL_TernaryParam_enable);
+        auto const compressedSize = [&](std::string const& input,
+                                        size_t expectedWarnings) {
+            openzl::CCtx cctx;
+            cctx.refCompressor(compressor);
+            std::string const compressed = cctx.compressSerial(input);
+            EXPECT_EQ(ZL_CCtx_getWarnings(cctx.get()).size, expectedWarnings);
+            EXPECT_EQ(openzl::DCtx().decompressSerial(compressed), input);
+            return compressed.size();
+        };
+
+        /* Multiples of 3, which numeric compression shrinks to almost nothing:
+         * a full chunk, then half a chunk */
+        std::string input;
+        for (uint64_t n = 0; input.size() < 3 * ZL_MIN_CHUNK_SIZE / 2; ++n) {
+            for (size_t byte = 0; byte < eltByteWidth; ++byte)
+                input.push_back((char)((3 * n) >> (8 * byte)));
+        }
+        size_t const sizeWithoutTail = compressedSize(input, 0);
+
+        /* The last chunk must still use numeric compression */
+        for (size_t tail = 1; tail < eltByteWidth; ++tail) {
+            input.push_back('t');
+            EXPECT_LE(
+                    compressedSize(input, 1),
+                    sizeWithoutTail + tail + ZL_CHUNK_OVERHEAD_MAX);
+        }
+    }
+}
+
+TEST(Segmenter, numFromSerial_tailBytes_strict)
+{
+    openzl::Compressor const compressor =
+            makeNumFromSerialCompressor(8, ZL_TernaryParam_disable);
+    openzl::CCtx cctx;
+    cctx.refCompressor(compressor);
+    EXPECT_THROW(
+            cctx.compressSerial(std::string(1001, 't')), openzl::Exception);
+}
+
 /* ============================================================ */
 /* ===  Bare ZL_SEGMENT_NUM*_FROM_SERIAL macros (no param)  === */
 /* ============================================================ */
@@ -1670,7 +1740,8 @@ static void verifyChunkCount(
         size_t bitWidth,
         size_t chunkByteSize,
         size_t inputSize,
-        size_t expectedChunks)
+        size_t expectedChunks,
+        ZL_TernaryParam permissive = ZL_TernaryParam_disable)
 {
     size_t const eltByteWidth = bitWidth / 8;
 
@@ -1683,6 +1754,7 @@ static void verifyChunkCount(
     /* Build compressor */
     openzl::Compressor compressor;
     compressor.setParameter(openzl::CParam::FormatVersion, g_testVersion);
+    compressor.setParameter(openzl::CParam::PermissiveCompression, permissive);
     ZL_GraphID graph     = makeNumericGraph(compressor.get(), bitWidth);
     ZL_GraphID segmenter = ZL_Compressor_buildNumFromSerialSegmenter(
             compressor.get(), eltByteWidth, chunkByteSize, graph);
@@ -1793,6 +1865,26 @@ TEST(Segmenter, numFromSerial_chunkCount_manyChunks)
         return;
     /* 16x ZL_MIN_CHUNK_SIZE bytes of u16 data → 16 chunks */
     verifyChunkCount(16, ZL_MIN_CHUNK_SIZE, 16 * ZL_MIN_CHUNK_SIZE, 16);
+}
+
+TEST(Segmenter, numFromSerial_chunkCount_tailBytes)
+{
+    // Chunk count verification requires actual chunking support
+    if (g_testVersion < ZL_CHUNK_VERSION_MIN)
+        return;
+    ZL_TernaryParam const permissive = ZL_TernaryParam_enable;
+    /* 2x ZL_MIN_CHUNK_SIZE + 7 bytes of u64 data → 2 full + 7-byte tail */
+    verifyChunkCount(
+            64, ZL_MIN_CHUNK_SIZE, 2 * ZL_MIN_CHUNK_SIZE + 7, 3, permissive);
+    /* 96 more bytes, i.e. 12 elements → 2 full + 96-byte remainder + tail */
+    verifyChunkCount(
+            64,
+            ZL_MIN_CHUNK_SIZE,
+            2 * ZL_MIN_CHUNK_SIZE + 96 + 7,
+            4,
+            permissive);
+    /* Less than one element → nothing to separate the tail from */
+    verifyChunkCount(64, ZL_MIN_CHUNK_SIZE, 7, 1, permissive);
 }
 
 #endif // ZL_ALLOW_INTROSPECTION
