@@ -309,6 +309,55 @@ TEST(ParquetGraphParamTest, RoundTripsThroughTheRegisteredGraph)
 }
 
 /**
+ * A chunk size of 1 byte puts each token in its own segment, including
+ * segments that hold only a data page. The graph's metadata arrays need
+ * nbTokens + 1 entries for those segments: index 0 is the header stream
+ * and each data page takes the next index.
+ */
+TEST(ParquetGraphParamTest, RoundTripsWithDataPageOnlySegments)
+{
+    const auto input = to_canonical_parquet(generate_table(), 3);
+
+    ZL_Compressor* const compressor = ZL_Compressor_create();
+    ASSERT_NE(compressor, nullptr);
+    const ZL_GraphID graph = ZL_Parquet_registerGraph_withChunkSize(
+            compressor, ZL_GRAPH_STORE, 1);
+    ASSERT_NE(graph.gid, ZL_GRAPH_ILLEGAL.gid);
+    ASSERT_FALSE(
+            ZL_isError(ZL_Compressor_selectStartingGraphID(compressor, graph)));
+    ASSERT_FALSE(ZL_isError(ZL_Compressor_setParameter(
+            compressor, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+
+    std::string compressed(ZL_compressBound(input.size()) + 4096, '\0');
+    ZL_CCtx* const cctx = ZL_CCtx_create();
+    ASSERT_NE(cctx, nullptr);
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_refCompressor(cctx, compressor)));
+    ASSERT_FALSE(ZL_isError(ZL_CCtx_setParameter(
+            cctx, ZL_CParam_formatVersion, ZL_MAX_FORMAT_VERSION)));
+    const ZL_Report cReport = ZL_CCtx_compress(
+            cctx,
+            compressed.data(),
+            compressed.size(),
+            input.data(),
+            input.size());
+    ASSERT_FALSE(ZL_isError(cReport)) << "compression through the graph failed";
+    compressed.resize(ZL_validResult(cReport));
+
+    std::string decompressed(input.size(), '\0');
+    const ZL_Report dReport = ZL_decompress(
+            decompressed.data(),
+            decompressed.size(),
+            compressed.data(),
+            compressed.size());
+    ASSERT_FALSE(ZL_isError(dReport));
+    EXPECT_EQ(ZL_validResult(dReport), input.size());
+    EXPECT_EQ(decompressed, input);
+
+    ZL_CCtx_free(cctx);
+    ZL_Compressor_free(compressor);
+}
+
+/**
  * The parquet graph's token list points into the input buffer, so only a
  * reference parameter can supply it. A copy parameter's payload is bytes
  * from whoever built the compressor, including one rebuilt from a blob.
