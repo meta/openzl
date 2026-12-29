@@ -29,9 +29,14 @@
 #ifndef PDQSORT_H
 #define PDQSORT_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/shared/bits.h"
 #include "openzl/shared/portability.h"
 #include "openzl/shared/utils.h"
+#include "openzl/zl_portability.h"
 
 // We'd use `uint64_t` as the default to avoid linter issues
 // But T should be defined by the user as the desired type.

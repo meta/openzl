@@ -16,6 +16,7 @@
 #ifndef HIST_H
 #define HIST_H
 
+#include <stddef.h>
 #if defined(__cplusplus)
 extern "C" {
 #endif
