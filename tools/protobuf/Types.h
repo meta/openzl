@@ -199,7 +199,7 @@ struct InputTraits<InputType::ENUM> {
 template <>
 struct InputTraits<InputType::STRING> {
     using type                          = std::string;
-    static constexpr ZL_Type zl_type    = ZL_Type_serial;
+    static constexpr ZL_Type zl_type    = ZL_Type_string;
     static constexpr uint16_t elm_width = 1;
     static constexpr GetFn<type> Get    = &Reflection::GetString;
     static constexpr SetFn<type> Set    = &Reflection::SetString;
