@@ -1,8 +1,11 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include <stddef.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -561,6 +564,90 @@ TEST(TransformerDecisionTest, FastNum64PathMatchesFullDecision)
                         bytes(values), sizeof(values), &scratch),
                 TRS_generic_numeric_decide64_v2_fast(
                         bytes(values), sizeof(values), &scratch));
+    }
+}
+
+/* Declinations of evenly spread points on a sphere, as doubles. */
+std::vector<uint64_t> makeDeclinations(size_t count)
+{
+    std::vector<uint64_t> values(count);
+    uint64_t state = 1;
+    for (uint64_t& value : values) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const double unit        = static_cast<double>(state >> 11) * 0x1p-53;
+        const double declination = std::asin(2.0 * unit - 1.0);
+        std::memcpy(&value, &declination, sizeof(value));
+    }
+    return values;
+}
+
+TRS_GenericNumericDecision64V2 decideNum64(const std::vector<uint64_t>& values)
+{
+    std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
+    std::array<uint64_t, TRS_NUMERIC_SORTED_GAP_BUFFER_ENTRIES>
+            sortedGapBuffer = {};
+    const TRS_NumericExtractWorkspace workspace =
+            makeNum64Workspace(matchTable, sortedGapBuffer);
+    return TRS_generic_numeric_decide64_v2_fast(
+            bytes(values), values.size() * sizeof(uint64_t), &workspace);
+}
+
+TEST(TransformerDecisionTest, IsolatedExtremesDoNotChangeNum64Decision)
+{
+    constexpr uint64_t max             = std::numeric_limits<uint64_t>::max();
+    const std::vector<uint64_t> values = makeDeclinations(32768);
+    const TRS_GenericNumericDecision64V2 expected = decideNum64(values);
+
+    const std::vector<std::vector<uint64_t>> testCases = {
+        { 0 },   { 1 },      { 258997 },
+        { max }, { 1, max }, { 1, 2, 3, 4, 5, 6, 7, 8 },
+    };
+    for (const std::vector<uint64_t>& extremes : testCases) {
+        for (const size_t position : { size_t{ 0 }, values.size() / 2 }) {
+            SCOPED_TRACE(testing::PrintToString(extremes));
+            SCOPED_TRACE(position);
+            std::vector<uint64_t> input = values;
+            input.insert(
+                    input.begin() + static_cast<std::ptrdiff_t>(position),
+                    extremes.begin(),
+                    extremes.end());
+            const TRS_GenericNumericDecision64V2 decision = decideNum64(input);
+
+            EXPECT_EQ(decision.core.best_op, expected.core.best_op);
+            /* The score guards and callers still see the exact extremes. */
+            EXPECT_EQ(
+                    decision.features.min_u,
+                    *std::min_element(input.begin(), input.end()));
+            EXPECT_EQ(
+                    decision.features.max_u,
+                    *std::max_element(input.begin(), input.end()));
+        }
+    }
+}
+
+TEST(TransformerDecisionTest, OtherNum64StreamsAreScoredOnExactFeatures)
+{
+    const std::vector<uint64_t> clean = makeDeclinations(32768);
+
+    /* More low values than may be ignored. */
+    std::vector<uint64_t> manyLow = clean;
+    for (uint64_t value = 1; value <= 17; ++value) {
+        manyLow.push_back(value);
+    }
+    /* Too few values to call any of them isolated. */
+    std::vector<uint64_t> tooShort(clean.begin(), clean.begin() + 1000);
+    tooShort.push_back(1);
+
+    for (const std::vector<uint64_t>& input : { clean, manyLow, tooShort }) {
+        SCOPED_TRACE(input.size());
+        const TRS_GenericNumericDecision64V2 decision = decideNum64(input);
+        std::array<float, TRS_SCORE_NUM64_N_OPERATIONS> scores = {};
+        std::array<float, TRS_SCORE_NUM64_N_OPERATIONS> logits = {};
+        TRS_score_num64_operations_with_logits(
+                &decision.features, scores.data(), logits.data());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            EXPECT_FLOAT_EQ(decision.core.logits[i], logits[i]);
+        }
     }
 }
 
