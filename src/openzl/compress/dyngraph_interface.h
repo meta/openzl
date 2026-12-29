@@ -3,10 +3,13 @@
 #ifndef ZSTRONG_COMPRESS_DYNGRAPH_INTERFACE_H
 #define ZSTRONG_COMPRESS_DYNGRAPH_INTERFACE_H
 
+#include <stddef.h>
+
 #include "openzl/common/allocation.h" // Arena
 #include "openzl/common/vector.h"     // VECTOR_*
 #include "openzl/compress/rtgraphs.h" // RTStreamID
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h" // ZL_Graph
 #include "openzl/zl_localParams.h"
 #include "openzl/zl_opaque_types.h" // ZL_IDType

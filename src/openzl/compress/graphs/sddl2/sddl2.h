@@ -3,9 +3,15 @@
 #ifndef OPENZL_GRAPHS_SDDL_V2_H
 #define OPENZL_GRAPHS_SDDL_V2_H
 
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "openzl/codecs/zl_sddl2.h"
 #include "openzl/compress/graphs/sddl2/sddl2_vm.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"
+#include "openzl/zl_opaque_types.h"
+#include "openzl/zl_portability.h"
 #include "openzl/zl_segmenter.h"
 
 #if defined(__cplusplus)

@@ -2,9 +2,16 @@
 #ifndef OPENZL_COMPRESS_CNODE_H
 #define OPENZL_COMPRESS_CNODE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "openzl/common/wire_format.h" // TransformType_e
 #include "openzl/compress/compress_types.h" // InternalTransform_Desc, NodeType_e, FormatLimits
 #include "openzl/compress/name.h"
+#include "openzl/zl_data.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 
 typedef struct {
     NodeType_e nodetype;

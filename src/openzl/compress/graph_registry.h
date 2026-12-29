@@ -3,9 +3,12 @@
 #ifndef ZSTRONG_COMPRESS_GRAPH_REGISTRY_H
 #define ZSTRONG_COMPRESS_GRAPH_REGISTRY_H
 
+#include <stddef.h>
+
 #include "openzl/compress/name.h"
 #include "openzl/compress/private_nodes.h" // ZL_PrivateStandardGraphID_end
 #include "openzl/shared/portability.h"
+#include "openzl/zl_errors.h"
 #include "openzl/zl_graph_api.h"    // ZL_FunctionGraphDesc
 #include "openzl/zl_opaque_types.h" // ZL_NodeID, ZL_GraphID, ZL_GraphIDList
 #include "openzl/zl_reflection.h"
