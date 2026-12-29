@@ -1,6 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #pragma once
+#include <stddef.h>
+#include <stdint.h>
 #include <vector>
 #include "openzl/compress/selectors/ml/gbt.h"
 

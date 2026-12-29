@@ -1,6 +1,9 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "tests/registry/OpenZLComponents.h"
+
+#include <vector>
+
 #include "openzl/cpp/poly/Span.hpp"
 
 namespace openzl::tests {

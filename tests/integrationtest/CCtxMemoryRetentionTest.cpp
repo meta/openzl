@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <stddef.h>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,8 @@
 #include "openzl/codecs/zl_generic.h"
 #include "openzl/zl_compress.h"
 #include "openzl/zl_compressor.h"
+#include "openzl/zl_errors.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_version.h"
 
 #include "openzl/common/limits.h" // ZL_ENCODER_INPUT_LIMIT (internal)

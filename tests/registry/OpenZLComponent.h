@@ -2,14 +2,24 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include "openzl/cpp/Compressor.hpp"
 #include "openzl/cpp/DCtx.hpp"
+#include "openzl/cpp/Input.hpp"
+#include "openzl/cpp/Type.hpp"
+#include "openzl/zl_ctransform.h"
+#include "openzl/zl_localParams.h"
+#include "openzl/zl_opaque_types.h"
 #include "openzl/zl_reflection.h"
 #include "openzl/zl_version.h"
 #include "tests/datagen/DataGen.h"
