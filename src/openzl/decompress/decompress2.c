@@ -856,8 +856,10 @@ static ZL_Report fillStoredStreams(
         }
 
         // Codec fusion
-        const bool fused =
-                DCtx_getAppliedGParam(dctx, ZL_DParam_enableCodecFusion)
+        // Fusion never materializes the intermediate streams, so it is
+        // disabled when streams must be preserved (e.g. for reflection).
+        const bool fused = !dctx->preserveStreams
+                && DCtx_getAppliedGParam(dctx, ZL_DParam_enableCodecFusion)
                         == ZL_TernaryParam_enable
                 && ZL_DecoderFusionState_maybeFuse(
                         &dctx->fusion, nodeInfo, dataInfo, transformIdx);
