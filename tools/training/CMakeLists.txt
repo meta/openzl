@@ -1,20 +1,26 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 if (OPENZL_BUILD_TRAINING_TOOLS)
+  # Glob relative to this directory so that the tests/ filter cannot match
+  # a parent directory of the source tree (e.g. /build/foo-tests/openzl).
   file(
       GLOB_RECURSE training_sources
+      RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
       CONFIGURE_DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
-  list(FILTER training_sources EXCLUDE REGEX "tests/.*\\.cpp$")
+  list(FILTER training_sources EXCLUDE REGEX "(^|/)tests/.*\\.cpp$")
+  list(TRANSFORM training_sources PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 
   file(
       GLOB_RECURSE training_headers
+      RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
       CONFIGURE_DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
   )
 
-  list(FILTER training_headers EXCLUDE REGEX "tests/.*\\.h$")
+  list(FILTER training_headers EXCLUDE REGEX "(^|/)tests/.*\\.h$")
+  list(TRANSFORM training_headers PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 
   add_library(tools_training
     ${training_sources}
