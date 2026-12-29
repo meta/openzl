@@ -29,6 +29,10 @@ std::vector<std::string> decompress(DCtx& dctx, const std::string& compressed)
     // Collect Frame info
     auto fi      = FrameInfo(compressed);
     auto numOuts = fi.numOutputs();
+    if (numOuts != kNumInputs) {
+        throw std::runtime_error(
+                "Unexpected number of streams in protobuf frame");
+    }
 
     // Allocate output buffers
     std::vector<std::string> bufs(numOuts);
@@ -118,16 +122,13 @@ size_t readMessage(
     const auto desc = message.GetDescriptor();
 
     uint32_t total = 0;
-    // Read the message fields
-    while (!readers.at((int)InputType::FIELD_ID)->atEnd()) {
-        uint32_t field_type;
-        total += read<InputType::FIELD_TYPE>(field_type, readers);
-        if (field_type == kStop) {
-            return total;
-        }
-
+    // Read the message fields until the kStop sentinel in FIELD_ID.
+    while (true) {
         uint32_t field_id;
         total += read<InputType::FIELD_ID>(field_id, readers);
+        if (field_id == kStop) {
+            return total;
+        }
 
         auto field = desc->FindFieldByNumber(field_id);
         if (field == nullptr) {
@@ -136,18 +137,7 @@ size_t readMessage(
             throw std::runtime_error(msg.str());
         }
 
-        auto expected_type = field->cpp_type();
-        if (field_type != expected_type) {
-            std::ostringstream msg;
-            msg << "Field type mismatch for field_id " << field_id << " name "
-                << field->name() << " in " << desc->name() << ": expected "
-                << static_cast<uint32_t>(expected_type) << "("
-                << field->CppTypeName(
-                           static_cast<FieldDescriptor::CppType>(
-                                   expected_type));
-            throw std::runtime_error(msg.str());
-        }
-
+        auto field_type = field->cpp_type();
         if (field_type != FieldDescriptor::CPPTYPE_MESSAGE) {
             total +=
                     call(CPPTypeToInputType[field_type],
