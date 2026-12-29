@@ -25,10 +25,21 @@ namespace openzl::training {
 namespace {
 
 /// Build the list of all registered DictTrainer instances.
-std::vector<std::unique_ptr<DictTrainer>> createAllTrainers()
+std::vector<std::unique_ptr<DictTrainer>> createAllTrainers(
+        const TrainParams& trainParams)
 {
     std::vector<std::unique_ptr<DictTrainer>> trainers;
-    trainers.push_back(std::make_unique<ZstdDictTrainer>());
+    ZstdDictTrainerConfig zstdConfig{};
+    if (trainParams.maxDictSize.has_value()) {
+        zstdConfig.maxDictSize = *trainParams.maxDictSize;
+    }
+    if (trainParams.dictSampleToDictRatio.has_value()) {
+        zstdConfig.sampleToDictRatio = *trainParams.dictSampleToDictRatio;
+    }
+    if (trainParams.threads.has_value() && *trainParams.threads > 0) {
+        zstdConfig.nbThreads = *trainParams.threads;
+    }
+    trainers.push_back(std::make_unique<ZstdDictTrainer>(zstdConfig));
     return trainers;
 }
 
@@ -49,7 +60,7 @@ TrainedCandidate trainDictsForCandidate(
         Compressor& compressor,
         const TrainParams& trainParams)
 {
-    auto trainers = createAllTrainers();
+    auto trainers = createAllTrainers(trainParams);
     return trainDictsForCandidate(inputs, compressor, trainParams, trainers);
 }
 

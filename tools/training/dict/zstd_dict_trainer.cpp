@@ -17,6 +17,17 @@ using namespace openzl::tools::logger;
 
 namespace openzl::training {
 
+ZstdDictTrainer::ZstdDictTrainer(ZstdDictTrainerConfig config) : config_(config)
+{
+    if (config_.minDictSize < ZDICT_DICTSIZE_MIN) {
+        throw Exception(
+                "ZstdDictTrainer: minDictSize must be >= ZDICT_DICTSIZE_MIN");
+    }
+    if (config_.maxDictSize < config_.minDictSize) {
+        throw Exception("ZstdDictTrainer: maxDictSize must be >= minDictSize");
+    }
+}
+
 std::vector<DictNodeInfo> ZstdDictTrainer::findDictNodes(
         const Compressor& compressor)
 {
@@ -67,7 +78,10 @@ poly::optional<std::string> ZstdDictTrainer::trainDict(
         }
     }
 
-    std::string rawDict = trainRawDict(samples);
+    auto rawDict = trainRawDict(samples);
+    if (!rawDict.has_value()) {
+        return poly::nullopt;
+    }
 
     int32_t clevel = compressor.getParameter(CParam::CompressionLevel);
     for (size_t i = 0; i < localParams.intParams.nbIntParams; ++i) {
@@ -78,14 +92,15 @@ poly::optional<std::string> ZstdDictTrainer::trainDict(
         }
     }
 
-    size_t const contentSize = ZL_TrainedZstdContent_packedSize(rawDict.size());
+    size_t const contentSize =
+            ZL_TrainedZstdContent_packedSize(rawDict->size());
     std::string packed(contentSize, '\0');
     size_t const written = ZL_TrainedZstdContent_pack(
             packed.data(),
             packed.size(),
             clevel,
-            rawDict.data(),
-            rawDict.size());
+            rawDict->data(),
+            rawDict->size());
     if (written == 0) {
         throw Exception("ZL_TrainedZstdContent_pack failed");
     }
@@ -93,11 +108,13 @@ poly::optional<std::string> ZstdDictTrainer::trainDict(
     return packed;
 }
 
-std::string ZstdDictTrainer::trainRawDict(
+poly::optional<std::string> ZstdDictTrainer::trainRawDict(
         const std::vector<poly::span<const uint8_t>>& samples)
 {
     if (samples.empty()) {
-        throw Exception("trainRawDict: no samples provided");
+        Logger::log_c(
+                VERBOSE1, "ZstdDictTrainer: no samples provided, skipping");
+        return poly::nullopt;
     }
 
     std::vector<size_t> sampleSizes;
@@ -108,14 +125,28 @@ std::string ZstdDictTrainer::trainRawDict(
         totalSize += sample.size();
     }
 
+    if (totalSize < config_.minDictSize) {
+        Logger::log_c(
+                VERBOSE1,
+                "ZstdDictTrainer: insufficient sample data (%zu bytes < %zu "
+                "min dict size), skipping",
+                totalSize,
+                config_.minDictSize);
+        return poly::nullopt;
+    }
+
     std::vector<uint8_t> concatenated;
     concatenated.reserve(totalSize);
     for (const auto& sample : samples) {
         concatenated.insert(concatenated.end(), sample.begin(), sample.end());
     }
 
-    size_t const effectiveDictSize =
-            std::min(maxDictSize_, std::max(totalSize / 100, minDictSize_));
+    size_t const scaledSize        = config_.sampleToDictRatio == 0
+            ? config_.maxDictSize
+            : std::max(
+                      totalSize / config_.sampleToDictRatio,
+                      config_.minDictSize);
+    size_t const effectiveDictSize = std::min(config_.maxDictSize, scaledSize);
     std::string dictBuffer(effectiveDictSize, '\0');
 
     Logger::log_c(
@@ -127,8 +158,9 @@ std::string ZstdDictTrainer::trainRawDict(
             effectiveDictSize);
 
     // the train command mutates the cover params, so we need to create a copy
-    auto myCoverParams    = coverParams_;
-    size_t const dictSize = ZDICT_optimizeTrainFromBuffer_cover(
+    auto myCoverParams      = coverParams_;
+    myCoverParams.nbThreads = config_.nbThreads;
+    size_t dictSize         = ZDICT_optimizeTrainFromBuffer_cover(
             dictBuffer.data(),
             dictBuffer.size(),
             concatenated.data(),
@@ -137,12 +169,27 @@ std::string ZstdDictTrainer::trainRawDict(
             &myCoverParams);
 
     if (ZDICT_isError(dictSize)) {
-        throw Exception(
-                std::string("ZDICT_optimizeTrainFromBuffer_cover failed: ")
-                + ZDICT_getErrorName(dictSize));
-    } else {
-        dictBuffer.resize(dictSize);
+        Logger::log_c(
+                VERBOSE1,
+                "ZDICT_optimizeTrainFromBuffer_cover failed (%s), "
+                "falling back to ZDICT_trainFromBuffer",
+                ZDICT_getErrorName(dictSize));
+        dictSize = ZDICT_trainFromBuffer(
+                dictBuffer.data(),
+                dictBuffer.size(),
+                concatenated.data(),
+                sampleSizes.data(),
+                static_cast<unsigned>(sampleSizes.size()));
+        if (ZDICT_isError(dictSize)) {
+            Logger::log_c(
+                    VERBOSE1,
+                    "ZDICT_trainFromBuffer failed (%s), declining to train dict",
+                    ZDICT_getErrorName(dictSize));
+            return poly::nullopt;
+        }
     }
+
+    dictBuffer.resize(dictSize);
 
     Logger::log_c(
             VERBOSE1,
