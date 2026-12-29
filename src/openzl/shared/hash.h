@@ -2,9 +2,14 @@
 #ifndef ZS_COMMON_HASH_H
 #define ZS_COMMON_HASH_H
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include "openzl/common/assertion.h"
 #include "openzl/common/debug.h"
 #include "openzl/shared/mem.h"
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 

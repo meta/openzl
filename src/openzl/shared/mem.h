@@ -3,11 +3,14 @@
 #define ZS_COMMON_MEM_H
 
 #include <stdalign.h> // alignof
-#include <string.h>   // memcpy
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h> // memcpy
 
 #include "openzl/common/assertion.h"
 #include "openzl/shared/bits.h" // ZL_isLittleEndian
 #include "openzl/shared/portability.h"
+#include "openzl/zl_portability.h"
 
 ZL_BEGIN_C_DECLS
 
