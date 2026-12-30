@@ -98,75 +98,10 @@ static double decode_u64_fp(uint64_t x)
     return (double)x / (double)TRS_NUMERIC_Q32_SCALE;
 }
 
-static double decode_i64_fp(int64_t x)
-{
-    return (double)x / (double)TRS_NUMERIC_Q32_SCALE;
-}
-
-static void numeric_features_to_v2_exact_fields(
-        const TRS_NumericFeatures* src,
-        TRS_NumericFeaturesV2* dst)
-{
-    dst->max_run_length   = (uint64_t)src->max_run_length;
-    dst->zero_count       = (uint64_t)src->zero_count;
-    dst->delta_up_count   = (uint64_t)src->delta_up_count;
-    dst->delta_down_count = (uint64_t)src->delta_down_count;
-
-    dst->min_u = src->min_u;
-    dst->max_u = src->max_u;
-    dst->min_s = src->min_s;
-    dst->max_s = src->max_s;
-
-    dst->max_abs_delta_u = src->max_abs_delta_u;
-    dst->max_abs_delta_s = src->max_abs_delta_s;
-    dst->range_u         = src->range_u;
-    dst->range_s         = src->range_s;
-
-    dst->cardinality_est      = src->cardinality_est;
-    dst->pair_cardinality_est = src->pair_cardinality_est;
-    dst->d8_cardinality_est   = src->d8_cardinality_est;
-    dst->min_lb0              = src->min_lb0;
-    dst->match4               = src->match4;
-}
-
-static TRS_NumericFeaturesV2 numeric_features_to_v2_sub64(
-        const TRS_NumericFeatures* src,
-        double sorted_gap_mode)
-{
-    TRS_NumericFeaturesV2 dst =
-            init_numeric_features_v2(src->count, src->elt_width);
-    numeric_features_to_v2_exact_fields(src, &dst);
-
-    dst.sum_u             = (double)src->sum_u;
-    dst.sum_s             = (double)src->sum_s;
-    dst.delta_min_s       = (double)src->delta_min_s;
-    dst.delta_max_s       = (double)src->delta_max_s;
-    dst.mean_u            = decode_u64_fp(src->mean_u_fp);
-    dst.mean_s            = decode_i64_fp(src->mean_s_fp);
-    dst.mean_abs_dev_u    = decode_u64_fp(src->mean_abs_dev_u_fp);
-    dst.mean_abs_dev_s    = decode_u64_fp(src->mean_abs_dev_s_fp);
-    dst.mean_abs_delta_u  = decode_u64_fp(src->mean_abs_delta_u_fp);
-    dst.zero_ratio        = decode_u64_fp(src->zero_ratio_fp);
-    dst.delta_up_ratio    = decode_u64_fp(src->delta_up_ratio_fp);
-    dst.delta_down_ratio  = decode_u64_fp(src->delta_down_ratio_fp);
-    dst.sorted_gap_nmad   = decode_u64_fp(src->sorted_gap_cv_fp);
-    dst.sorted_gap_mode   = sorted_gap_mode;
-    dst.transition_gap_cv = decode_u64_fp(src->transition_gap_cv_fp);
-
-    return dst;
-}
-
 /*
- * The specialized extraction scans below intentionally remain separate. Their
- * arithmetic is part of the trained feature contract: legacy paths produce Q32
- * fields and preserve specific wrapping and saturation behavior, V2 paths use
- * wide accumulators and doubles, and decision paths omit unconsumed fields.
- * Legacy signed delta extrema are zero-anchored; the num64 V2 path instead
- * initializes them from the first delta.
- * Width-specific paths also use different exact or estimated cardinality
- * strategies. Any consolidation must preserve operation order, intermediate
- * types, overflow behavior, and computed fields bit-for-bit. Perform that work
- * in the training repository, validate it there, then synchronize it here.
+ * The model consumes real-valued V2 means, ratios and deviations. Retain
+ * the separate Q32 scans for the legacy feature API. The KMV statistic is
+ * quantized in both contracts.
  */
 static TRS_NumericFeaturesV2 NumericFeaturesV2_extract_num64(
         const uint64_t* data,
@@ -1429,6 +1364,523 @@ int TRS_numericFeatures_extract_sub64_decision_from_bytes(
     return 1;
 }
 
+static TRS_NumericFeaturesV2 NumericFeaturesV2_extract_num8_full(
+        const uint8_t* data,
+        size_t n_bytes,
+        const TRS_NumericExtractWorkspace* workspace)
+{
+    ZL_ASSERT_LE(n_bytes, UINT32_MAX);
+    TRS_NumericFeaturesV2 dst = init_numeric_features_v2(n_bytes, 1);
+    if (n_bytes == 0) {
+        return dst;
+    }
+    ZL_ASSERT_NN(data);
+
+    uint64_t min_u                   = (uint64_t)data[0];
+    uint64_t max_u                   = min_u;
+    uint64_t sum_u                   = min_u;
+    int64_t min_s                    = (int64_t)(int8_t)data[0];
+    int64_t max_s                    = min_s;
+    int64_t sum_s                    = min_s;
+    uint64_t max_abs_delta_u         = 0;
+    uint64_t max_abs_delta_s         = 0;
+    TRS_WideU128 sum_abs_delta_u     = TRS_wide_u128_from_u64(0);
+    uint64_t zero_count              = (data[0] == 0) ? 1 : 0;
+    uint64_t current_run_length      = 1;
+    uint64_t max_run_length          = 1;
+    uint64_t delta_up_count          = 0;
+    uint64_t delta_down_count        = 0;
+    int64_t delta_min_s              = INT64_MAX;
+    int64_t delta_max_s              = INT64_MIN;
+    uint64_t min_lb0                 = 64;
+    uint64_t nonzero_count           = (data[0] != 0) ? 1 : 0;
+    uint64_t prev_u                  = (uint64_t)data[0];
+    int64_t prev_s                   = min_s;
+    int have_transition_pos          = 0;
+    size_t last_transition_pos       = 0;
+    size_t transition_gap_count      = 0;
+    double transition_gap_sum        = 0.0;
+    double transition_gap_square_sum = 0.0;
+    ZL_ASSERT(has_kmv_workspace(workspace));
+    ZL_ASSERT(has_cardinality_workspace(
+            workspace, TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS));
+    TRS_NumericKmvEntry* const kmv_heap = workspace->kmv_entries;
+    size_t kmv_n                        = 0;
+    uint64_t* const seen_values         = workspace->cardinality_bitmap;
+    uint64_t* const seen_pairs = seen_values + TRS_CARDINALITY_U8_BITMAP_WORDS;
+    memset(seen_values,
+           0,
+           sizeof(*seen_values) * TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS);
+
+    if (data[0] != 0) {
+        min_lb0 = (uint64_t)ZL_ctz32((uint32_t)data[0]);
+    }
+    seen_bitmap_set(seen_values, TRS_CARDINALITY_U8_BITMAP_WORDS, data[0]);
+    TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, (uint64_t)data[0]);
+
+    for (size_t i = 1; i < n_bytes; i++) {
+        uint64_t val_u       = (uint64_t)data[i];
+        int64_t val_s        = (int64_t)(int8_t)data[i];
+        uint32_t pair_key    = ((uint32_t)prev_u << 8) | (uint32_t)val_u;
+        uint64_t abs_delta_u = TRS_numeric_abs_diff_u64(val_u, prev_u);
+        int64_t delta_s      = val_s - prev_s;
+        uint64_t abs_delta_s = TRS_wide_abs_i64_to_u64(delta_s);
+
+        seen_bitmap_set(seen_values, TRS_CARDINALITY_U8_BITMAP_WORDS, data[i]);
+        seen_bitmap_set(
+                seen_pairs, TRS_CARDINALITY_U8_PAIR_BITMAP_WORDS, pair_key);
+
+        if (val_u < min_u)
+            min_u = val_u;
+        if (val_u > max_u)
+            max_u = val_u;
+        if (val_s < min_s)
+            min_s = val_s;
+        if (val_s > max_s)
+            max_s = val_s;
+
+        sum_u += val_u;
+        sum_s += val_s;
+
+        if (val_u == 0) {
+            zero_count++;
+        } else {
+            nonzero_count++;
+            uint64_t ctz = (uint64_t)ZL_ctz32(data[i]);
+            if (ctz < min_lb0)
+                min_lb0 = ctz;
+        }
+
+        if (abs_delta_u > max_abs_delta_u)
+            max_abs_delta_u = abs_delta_u;
+        if (abs_delta_s > max_abs_delta_s)
+            max_abs_delta_s = abs_delta_s;
+        sum_abs_delta_u = TRS_wide_u128_add_u64(sum_abs_delta_u, abs_delta_u);
+        if (delta_s < delta_min_s)
+            delta_min_s = delta_s;
+        if (delta_s > delta_max_s)
+            delta_max_s = delta_s;
+
+        if (val_u != prev_u) {
+            if (val_u > prev_u) {
+                delta_up_count++;
+            } else {
+                delta_down_count++;
+            }
+            if (have_transition_pos) {
+                double gap = (double)(i - last_transition_pos);
+                transition_gap_sum += gap;
+                transition_gap_square_sum += gap * gap;
+                transition_gap_count++;
+            }
+            last_transition_pos = i;
+            have_transition_pos = 1;
+        }
+
+        if (val_u == prev_u) {
+            current_run_length++;
+            if (current_run_length > max_run_length) {
+                max_run_length = current_run_length;
+            }
+        } else {
+            current_run_length = 1;
+        }
+
+        TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, val_u);
+        prev_u = val_u;
+        prev_s = val_s;
+    }
+
+    dst.zero_count       = zero_count;
+    dst.max_run_length   = max_run_length;
+    dst.delta_up_count   = delta_up_count;
+    dst.delta_down_count = delta_down_count;
+    dst.min_u            = min_u;
+    dst.max_u            = max_u;
+    dst.min_s            = min_s;
+    dst.max_s            = max_s;
+    dst.max_abs_delta_u  = max_abs_delta_u;
+    dst.max_abs_delta_s  = max_abs_delta_s;
+    dst.range_u          = max_u - min_u;
+    dst.range_s          = TRS_wide_i64_abs_diff_to_u64(max_s, min_s);
+    /* V2 u8 uses exact bitmap popcount for both value and pair cardinalities.
+     */
+    dst.cardinality_est = TRS_exact_cardinality_bitmap(
+            seen_values, TRS_CARDINALITY_U8_BITMAP_WORDS);
+    dst.pair_cardinality_est = TRS_exact_cardinality_bitmap(
+            seen_pairs, TRS_CARDINALITY_U8_PAIR_BITMAP_WORDS);
+    dst.min_lb0 = (nonzero_count == 0) ? 0 : min_lb0;
+    dst.sorted_gap_nmad =
+            decode_u64_fp(TRS_numeric_kmv_compute_gap_nmad_fp(kmv_heap, kmv_n));
+    dst.transition_gap_cv = TRS_numeric_compute_transition_gap_cv(
+            transition_gap_sum,
+            transition_gap_square_sum,
+            transition_gap_count);
+
+    dst.sum_u = (double)sum_u;
+    dst.sum_s = (double)sum_s;
+    if (n_bytes > 1) {
+        dst.delta_min_s = (double)delta_min_s;
+        dst.delta_max_s = (double)delta_max_s;
+    }
+    dst.mean_u     = dst.sum_u / (double)n_bytes;
+    dst.mean_s     = dst.sum_s / (double)n_bytes;
+    dst.zero_ratio = (double)zero_count / (double)n_bytes;
+
+    if (n_bytes > 1) {
+        size_t n_transitions = n_bytes - 1;
+        dst.mean_abs_delta_u = TRS_wide_u128_to_double(sum_abs_delta_u)
+                / (double)n_transitions;
+        dst.delta_up_ratio   = (double)delta_up_count / (double)n_transitions;
+        dst.delta_down_ratio = (double)delta_down_count / (double)n_transitions;
+    }
+
+    {
+        double sum_abs_dev_u = 0.0;
+        double sum_abs_dev_s = 0.0;
+        for (size_t i = 0; i < n_bytes; i++) {
+            sum_abs_dev_u += fabs((double)data[i] - dst.mean_u);
+            sum_abs_dev_s += fabs((double)(int8_t)data[i] - dst.mean_s);
+        }
+        dst.mean_abs_dev_u = sum_abs_dev_u / (double)n_bytes;
+        dst.mean_abs_dev_s = sum_abs_dev_s / (double)n_bytes;
+    }
+
+    return dst;
+}
+
+static TRS_NumericFeaturesV2 NumericFeaturesV2_extract_sub64_full(
+        const uint32_t* data,
+        size_t n_elements,
+        size_t elt_width,
+        const TRS_NumericExtractWorkspace* workspace)
+{
+    ZL_ASSERT_LE(n_elements, UINT32_MAX);
+    TRS_NumericFeaturesV2 dst = init_numeric_features_v2(n_elements, elt_width);
+    if (n_elements == 0) {
+        return dst;
+    }
+    ZL_ASSERT_NN(data);
+
+    uint64_t min_u                   = (uint64_t)data[0];
+    uint64_t max_u                   = min_u;
+    TRS_WideU128 sum_u_safe          = TRS_wide_u128_from_u64(min_u);
+    int64_t min_s                    = to_signed((uint64_t)data[0], elt_width);
+    int64_t max_s                    = min_s;
+    TRS_WideI128 sum_s_safe          = TRS_wide_i128_from_i64(min_s);
+    uint64_t max_abs_delta_u         = 0;
+    uint64_t max_abs_delta_s         = 0;
+    TRS_WideU128 sum_abs_delta_u     = TRS_wide_u128_from_u64(0);
+    uint64_t zero_count              = (data[0] == 0) ? 1 : 0;
+    uint64_t current_run_length      = 1;
+    uint64_t max_run_length          = 1;
+    uint64_t delta_up_count          = 0;
+    uint64_t delta_down_count        = 0;
+    int64_t delta_min_s              = INT64_MAX;
+    int64_t delta_max_s              = INT64_MIN;
+    uint64_t min_lb0                 = 64;
+    uint64_t nonzero_count           = (data[0] != 0) ? 1 : 0;
+    uint64_t prev_u                  = (uint64_t)data[0];
+    int64_t prev_s                   = min_s;
+    int have_transition_pos          = 0;
+    size_t last_transition_pos       = 0;
+    size_t transition_gap_count      = 0;
+    double transition_gap_sum        = 0.0;
+    double transition_gap_square_sum = 0.0;
+    ZL_ASSERT(has_kmv_workspace(workspace));
+    ZL_ASSERT(
+            elt_width != 2
+            || has_cardinality_workspace(
+                    workspace, TRS_CARDINALITY_U16_BITMAP_WORDS));
+    TRS_NumericKmvEntry* const kmv_heap = workspace->kmv_entries;
+    size_t kmv_n                        = 0;
+    uint64_t* const seen_u16            = workspace->cardinality_bitmap;
+    int use_seen_u16 = (elt_width == 2 && data[0] <= UINT16_MAX);
+
+    if (data[0] != 0) {
+        min_lb0 = (uint64_t)ZL_ctz32((uint32_t)data[0]);
+    }
+    if (use_seen_u16) {
+        memset(seen_u16,
+               0,
+               sizeof(*seen_u16) * TRS_CARDINALITY_U16_BITMAP_WORDS);
+        seen_bitmap_set(seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS, data[0]);
+    }
+    TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, (uint64_t)data[0]);
+
+    for (size_t i = 1; i < n_elements; i++) {
+        uint64_t val_u = (uint64_t)data[i];
+        int64_t val_s  = to_signed(data[i], elt_width);
+
+        if (use_seen_u16) {
+            if (val_u <= UINT16_MAX) {
+                seen_bitmap_set(
+                        seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS, data[i]);
+            } else {
+                use_seen_u16 = 0;
+            }
+        }
+
+        if (val_u < min_u)
+            min_u = val_u;
+        if (val_u > max_u)
+            max_u = val_u;
+        if (val_s < min_s)
+            min_s = val_s;
+        if (val_s > max_s)
+            max_s = val_s;
+
+        sum_u_safe = TRS_wide_u128_add_u64(sum_u_safe, val_u);
+        sum_s_safe = TRS_wide_i128_add_i64(sum_s_safe, val_s);
+
+        if (val_u == 0) {
+            zero_count++;
+        } else {
+            nonzero_count++;
+            uint64_t ctz = (uint64_t)ZL_ctz32(data[i]);
+            if (ctz < min_lb0)
+                min_lb0 = ctz;
+        }
+
+        uint64_t abs_delta_u = TRS_numeric_abs_diff_u64(val_u, prev_u);
+        int64_t delta_s      = val_s - prev_s;
+        uint64_t abs_delta_s = TRS_wide_abs_i64_to_u64(delta_s);
+
+        if (abs_delta_u > max_abs_delta_u)
+            max_abs_delta_u = abs_delta_u;
+        if (abs_delta_s > max_abs_delta_s)
+            max_abs_delta_s = abs_delta_s;
+        sum_abs_delta_u = TRS_wide_u128_add_u64(sum_abs_delta_u, abs_delta_u);
+        if (delta_s < delta_min_s)
+            delta_min_s = delta_s;
+        if (delta_s > delta_max_s)
+            delta_max_s = delta_s;
+
+        if (val_u != prev_u) {
+            if (val_u > prev_u) {
+                delta_up_count++;
+            } else {
+                delta_down_count++;
+            }
+            if (have_transition_pos) {
+                double gap = (double)(i - last_transition_pos);
+                transition_gap_sum += gap;
+                transition_gap_square_sum += gap * gap;
+                transition_gap_count++;
+            }
+            last_transition_pos = i;
+            have_transition_pos = 1;
+        }
+
+        if (val_u == prev_u) {
+            current_run_length++;
+            if (current_run_length > max_run_length) {
+                max_run_length = current_run_length;
+            }
+        } else {
+            current_run_length = 1;
+        }
+
+        TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, val_u);
+        prev_u = val_u;
+        prev_s = val_s;
+    }
+
+    dst.zero_count       = zero_count;
+    dst.max_run_length   = max_run_length;
+    dst.delta_up_count   = delta_up_count;
+    dst.delta_down_count = delta_down_count;
+    dst.min_u            = min_u;
+    dst.max_u            = max_u;
+    dst.min_s            = min_s;
+    dst.max_s            = max_s;
+    dst.max_abs_delta_u  = max_abs_delta_u;
+    dst.max_abs_delta_s  = max_abs_delta_s;
+    dst.range_u          = max_u - min_u;
+    dst.range_s          = TRS_wide_i64_abs_diff_to_u64(max_s, min_s);
+    /* V2 u16 uses exact bitmap popcount; u32 keeps the hash estimator. */
+    dst.cardinality_est = use_seen_u16
+            ? TRS_exact_cardinality_bitmap(
+                      seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS)
+            : TRS_estimate_cardinality_u32(data, n_elements);
+    dst.pair_cardinality_est =
+            TRS_estimate_pair_cardinality_u32(data, n_elements);
+    dst.min_lb0 = (nonzero_count == 0) ? 0 : min_lb0;
+    dst.sorted_gap_nmad =
+            decode_u64_fp(TRS_numeric_kmv_compute_gap_nmad_fp(kmv_heap, kmv_n));
+    dst.transition_gap_cv = TRS_numeric_compute_transition_gap_cv(
+            transition_gap_sum,
+            transition_gap_square_sum,
+            transition_gap_count);
+
+    dst.sum_u = TRS_wide_u128_to_double(sum_u_safe);
+    dst.sum_s = TRS_wide_i128_to_double(sum_s_safe);
+    if (n_elements > 1) {
+        dst.delta_min_s = (double)delta_min_s;
+        dst.delta_max_s = (double)delta_max_s;
+    }
+    dst.mean_u     = dst.sum_u / (double)n_elements;
+    dst.mean_s     = dst.sum_s / (double)n_elements;
+    dst.zero_ratio = (double)zero_count / (double)n_elements;
+
+    if (n_elements > 1) {
+        size_t n_transitions = n_elements - 1;
+        dst.mean_abs_delta_u = TRS_wide_u128_to_double(sum_abs_delta_u)
+                / (double)n_transitions;
+        dst.delta_up_ratio   = (double)delta_up_count / (double)n_transitions;
+        dst.delta_down_ratio = (double)delta_down_count / (double)n_transitions;
+    }
+
+    {
+        double sum_abs_dev_u = 0.0;
+        double sum_abs_dev_s = 0.0;
+        for (size_t i = 0; i < n_elements; i++) {
+            sum_abs_dev_u += fabs((double)data[i] - dst.mean_u);
+            sum_abs_dev_s +=
+                    fabs((double)to_signed(data[i], elt_width) - dst.mean_s);
+        }
+        dst.mean_abs_dev_u = sum_abs_dev_u / (double)n_elements;
+        dst.mean_abs_dev_s = sum_abs_dev_s / (double)n_elements;
+    }
+
+    return dst;
+}
+
+static TRS_NumericFeaturesV2 NumericFeaturesV2_extract_sub64_decision(
+        const uint32_t* data,
+        size_t n_elements,
+        size_t elt_width,
+        const TRS_NumericExtractWorkspace* workspace)
+{
+    ZL_ASSERT_LE(n_elements, UINT32_MAX);
+    TRS_NumericFeaturesV2 dst = init_numeric_features_v2(n_elements, elt_width);
+    if (n_elements == 0) {
+        return dst;
+    }
+    ZL_ASSERT_NN(data);
+
+    uint64_t min_u               = (uint64_t)data[0];
+    uint64_t max_u               = min_u;
+    int64_t min_s                = to_signed((uint64_t)data[0], elt_width);
+    int64_t max_s                = min_s;
+    TRS_WideU128 sum_abs_delta_u = TRS_wide_u128_from_u64(0);
+    uint64_t zero_count          = (data[0] == 0) ? 1 : 0;
+    uint64_t delta_up_count      = 0;
+    uint64_t delta_down_count    = 0;
+    int64_t delta_min_s          = INT64_MAX;
+    int64_t delta_max_s          = INT64_MIN;
+    uint64_t min_lb0             = 64;
+    uint64_t nonzero_count       = (data[0] != 0) ? 1 : 0;
+    uint64_t prev_u              = (uint64_t)data[0];
+    int64_t prev_s               = min_s;
+    ZL_ASSERT(has_kmv_workspace(workspace));
+    ZL_ASSERT(
+            elt_width != 2
+            || has_cardinality_workspace(
+                    workspace, TRS_CARDINALITY_U16_BITMAP_WORDS));
+    TRS_NumericKmvEntry* const kmv_heap = workspace->kmv_entries;
+    size_t kmv_n                        = 0;
+    uint64_t* const seen_u16            = workspace->cardinality_bitmap;
+    int use_seen_u16 = (elt_width == 2 && data[0] <= UINT16_MAX);
+
+    if (data[0] != 0) {
+        min_lb0 = (uint64_t)ZL_ctz32((uint32_t)data[0]);
+    }
+    if (use_seen_u16) {
+        memset(seen_u16,
+               0,
+               sizeof(*seen_u16) * TRS_CARDINALITY_U16_BITMAP_WORDS);
+        seen_bitmap_set(seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS, data[0]);
+    }
+    TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, (uint64_t)data[0]);
+
+    for (size_t i = 1; i < n_elements; i++) {
+        uint64_t val_u  = (uint64_t)data[i];
+        int64_t val_s   = to_signed(data[i], elt_width);
+        int64_t delta_s = val_s - prev_s;
+
+        if (use_seen_u16) {
+            if (val_u <= UINT16_MAX) {
+                seen_bitmap_set(
+                        seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS, data[i]);
+            } else {
+                use_seen_u16 = 0;
+            }
+        }
+
+        if (val_u < min_u)
+            min_u = val_u;
+        if (val_u > max_u)
+            max_u = val_u;
+        if (val_s < min_s)
+            min_s = val_s;
+        if (val_s > max_s)
+            max_s = val_s;
+
+        if (val_u == 0) {
+            zero_count++;
+        } else {
+            nonzero_count++;
+            uint64_t ctz = (uint64_t)ZL_ctz32(data[i]);
+            if (ctz < min_lb0)
+                min_lb0 = ctz;
+        }
+
+        if (delta_s < delta_min_s)
+            delta_min_s = delta_s;
+        if (delta_s > delta_max_s)
+            delta_max_s = delta_s;
+
+        if (val_u != prev_u) {
+            if (val_u > prev_u) {
+                delta_up_count++;
+            } else {
+                delta_down_count++;
+            }
+        }
+
+        uint64_t abs_delta_u = TRS_numeric_abs_diff_u64(val_u, prev_u);
+        sum_abs_delta_u = TRS_wide_u128_add_u64(sum_abs_delta_u, abs_delta_u);
+        TRS_numeric_kmv_track_value(kmv_heap, &kmv_n, val_u);
+        prev_u = val_u;
+        prev_s = val_s;
+    }
+
+    dst.zero_count       = zero_count;
+    dst.delta_up_count   = delta_up_count;
+    dst.delta_down_count = delta_down_count;
+    dst.min_u            = min_u;
+    dst.max_u            = max_u;
+    dst.min_s            = min_s;
+    dst.max_s            = max_s;
+    dst.range_u          = max_u - min_u;
+    dst.range_s          = TRS_wide_i64_abs_diff_to_u64(max_s, min_s);
+    if (n_elements > 1) {
+        dst.delta_min_s = (double)delta_min_s;
+        dst.delta_max_s = (double)delta_max_s;
+    }
+    dst.min_lb0    = (nonzero_count == 0) ? 0 : min_lb0;
+    dst.zero_ratio = (double)zero_count / (double)n_elements;
+
+    if (n_elements > 1) {
+        size_t n_transitions = n_elements - 1;
+        dst.mean_abs_delta_u = TRS_wide_u128_to_double(sum_abs_delta_u)
+                / (double)n_transitions;
+        dst.delta_up_ratio   = (double)delta_up_count / (double)n_transitions;
+        dst.delta_down_ratio = (double)delta_down_count / (double)n_transitions;
+    }
+
+    dst.cardinality_est = use_seen_u16
+            ? TRS_exact_cardinality_bitmap(
+                      seen_u16, TRS_CARDINALITY_U16_BITMAP_WORDS)
+            : TRS_estimate_cardinality_u32(data, n_elements);
+    dst.pair_cardinality_est =
+            TRS_estimate_pair_cardinality_u32(data, n_elements);
+    dst.sorted_gap_nmad =
+            decode_u64_fp(TRS_numeric_kmv_compute_gap_nmad_fp(kmv_heap, kmv_n));
+    return dst;
+}
+
 int TRS_numericFeaturesV2_extract(
         TRS_NumericFeaturesV2* result,
         const uint64_t* data,
@@ -1436,103 +1888,186 @@ int TRS_numericFeaturesV2_extract(
         size_t elt_width,
         const TRS_NumericExtractWorkspace* workspace)
 {
-    ZL_ASSERT_NN(result);
-    ZL_ASSERT(
-            elt_width == 1 || elt_width == 2 || elt_width == 4
-            || elt_width == 8);
     if (result == NULL
         || (elt_width != 1 && elt_width != 2 && elt_width != 4
             && elt_width != 8)) {
         return 0;
     }
-    if (n_elements != 0 && !has_sorted_gap_workspace(workspace)) {
+    if (n_elements == 0) {
+        *result = init_numeric_features_v2(0, elt_width);
+        return 1;
+    }
+    if (data == NULL || !has_sorted_gap_workspace(workspace)) {
         return 0;
     }
     if (elt_width == 8) {
-        if (n_elements != 0 && data == NULL) {
-            return 0;
-        }
         *result = NumericFeaturesV2_extract_num64(data, n_elements, workspace);
         return 1;
     }
-    TRS_NumericFeatures legacy;
-    if (!TRS_numericFeatures_extract(
-                &legacy, data, n_elements, elt_width, workspace)) {
+    if (n_elements > UINT32_MAX || workspace->values == NULL
+        || workspace->capacity < n_elements || !has_kmv_workspace(workspace)) {
         return 0;
     }
-    double sorted_gap_mode = 0.0;
-    if (n_elements != 0) {
-        sorted_gap_mode = TRS_numeric_compute_sorted_gap_mode(
-                data,
-                n_elements,
-                workspace->sorted_gap_buffer,
-                workspace->sorted_gap_capacity);
+    if (elt_width == 1) {
+        if (!has_cardinality_workspace(
+                    workspace, TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS)) {
+            return 0;
+        }
+        uint8_t* const bytes = (uint8_t*)workspace->values;
+        for (size_t i = 0; i < n_elements; ++i) {
+            ZL_ASSERT_LE(data[i], UINT8_MAX);
+            bytes[i] = (uint8_t)data[i];
+        }
+        *result = NumericFeaturesV2_extract_num8_full(
+                bytes, n_elements, workspace);
+    } else {
+        if (elt_width == 2
+            && !has_cardinality_workspace(
+                    workspace, TRS_CARDINALITY_U16_BITMAP_WORDS)) {
+            return 0;
+        }
+        for (size_t i = 0; i < n_elements; ++i) {
+            ZL_ASSERT_LE(data[i], elt_width == 2 ? UINT16_MAX : UINT32_MAX);
+            workspace->values[i] = (uint32_t)data[i];
+        }
+        *result = NumericFeaturesV2_extract_sub64_full(
+                workspace->values, n_elements, elt_width, workspace);
     }
-    *result = numeric_features_to_v2_sub64(&legacy, sorted_gap_mode);
+    result->sorted_gap_mode = TRS_numeric_compute_sorted_gap_mode(
+            data,
+            n_elements,
+            workspace->sorted_gap_buffer,
+            workspace->sorted_gap_capacity);
+    return 1;
+}
+
+static int extract_v2_sub64_from_bytes(
+        TRS_NumericFeaturesV2* result,
+        const uint8_t* data,
+        size_t n,
+        size_t width,
+        const TRS_NumericExtractWorkspace* workspace,
+        int full)
+{
+    if (n > UINT32_MAX || !has_kmv_workspace(workspace)) {
+        return 0;
+    }
+    if (width == 1) {
+        if (!has_cardinality_workspace(
+                    workspace, TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS)) {
+            return 0;
+        }
+        *result = NumericFeaturesV2_extract_num8_full(data, n, workspace);
+        return 1;
+    }
+
+    const uint32_t* values;
+    if (width == 2) {
+        if (!has_cardinality_workspace(
+                    workspace, TRS_CARDINALITY_U16_BITMAP_WORDS)
+            || workspace->values == NULL || workspace->capacity < n) {
+            return 0;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t value;
+            memcpy(&value, data + i * sizeof(value), sizeof(value));
+            workspace->values[i] = value;
+        }
+        values = workspace->values;
+    } else {
+        ZL_ASSERT_EQ(width, 4);
+        ZL_ASSERT_EQ((uintptr_t)data % sizeof(uint32_t), (uintptr_t)0);
+        values = (const uint32_t*)(const void*)data;
+    }
+    *result = full
+            ? NumericFeaturesV2_extract_sub64_full(values, n, width, workspace)
+            : NumericFeaturesV2_extract_sub64_decision(
+                      values, n, width, workspace);
+    return 1;
+}
+
+static int extract_v2_from_bytes(
+        TRS_NumericFeaturesV2* result,
+        const uint8_t* data,
+        size_t n_bytes,
+        size_t width,
+        const TRS_NumericExtractWorkspace* workspace,
+        int full)
+{
+    if (result == NULL || (width != 1 && width != 2 && width != 4 && width != 8)
+        || n_bytes % width != 0) {
+        return 0;
+    }
+    if (n_bytes == 0) {
+        *result = init_numeric_features_v2(0, width);
+        return 1;
+    }
+    if (data == NULL
+        || ((full || width == 1) && !has_match4_workspace(workspace))
+        || ((full || width == 8) && !has_sorted_gap_workspace(workspace))) {
+        return 0;
+    }
+    size_t const n = n_bytes / width;
+    if (width == 8) {
+        ZL_ASSERT_EQ((uintptr_t)data % sizeof(uint64_t), (uintptr_t)0);
+        const uint64_t* values = (const uint64_t*)(const void*)data;
+        *result = full ? NumericFeaturesV2_extract_num64(values, n, workspace)
+                       : TRS_numericFeaturesV2_extract_num64_decision(
+                                 values, n, workspace);
+    } else {
+        if (!extract_v2_sub64_from_bytes(
+                    result, data, n, width, workspace, full)) {
+            return 0;
+        }
+        if (full) {
+            result->sorted_gap_mode =
+                    TRS_numeric_compute_sorted_gap_mode_from_bytes(
+                            data,
+                            n,
+                            width,
+                            workspace->sorted_gap_buffer,
+                            workspace->sorted_gap_capacity);
+        }
+    }
+    if (full || width == 1) {
+        result->match4 = TRS_numeric_compute_lz_matches_with_table(
+                data,
+                n_bytes,
+                width,
+                workspace->match4_table,
+                workspace->match4_capacity);
+    }
+    if (full || width <= 2) {
+        result->d8_cardinality_est =
+                TRS_estimate_d8_cardinality(data, n_bytes, width);
+    }
     return 1;
 }
 
 int TRS_numericFeaturesV2_extract_from_bytes(
         TRS_NumericFeaturesV2* result,
-        const uint8_t* data_bytes,
+        const uint8_t* data,
         size_t n_bytes,
-        size_t elt_width,
+        size_t width,
         const TRS_NumericExtractWorkspace* workspace)
 {
-    ZL_ASSERT_NN(result);
-    ZL_ASSERT(
-            elt_width == 1 || elt_width == 2 || elt_width == 4
-            || elt_width == 8);
-    if (result == NULL
-        || (elt_width != 1 && elt_width != 2 && elt_width != 4
-            && elt_width != 8)) {
-        return 0;
-    }
-    ZL_ASSERT_EQ(n_bytes % elt_width, 0);
-    if (n_bytes % elt_width != 0 || (n_bytes != 0 && data_bytes == NULL)) {
-        return 0;
-    }
+    return extract_v2_from_bytes(result, data, n_bytes, width, workspace, 1);
+}
 
-    size_t n_elements = n_bytes / elt_width;
-    TRS_NumericFeaturesV2 dst;
-    if (n_elements != 0
-        && (!has_match4_workspace(workspace)
-            || !has_sorted_gap_workspace(workspace))) {
-        return 0;
+int TRS_numericFeaturesV2_extract_decision_from_bytes(
+        TRS_NumericFeaturesV2* result,
+        const uint8_t* data,
+        size_t n_bytes,
+        size_t width,
+        const TRS_NumericExtractWorkspace* workspace)
+{
+    if (width == 4) {
+        TRS_NumericKmvEntry kmv[TRS_NUMERIC_KMV_K];
+        const TRS_NumericExtractWorkspace local = {
+            .kmv_entries  = kmv,
+            .kmv_capacity = TRS_NUMERIC_KMV_K,
+        };
+        return extract_v2_from_bytes(result, data, n_bytes, width, &local, 0);
     }
-
-    if (elt_width == 8) {
-        ZL_ASSERT_EQ((uintptr_t)data_bytes % sizeof(uint64_t), (uintptr_t)0);
-        const uint64_t* data64 = (const uint64_t*)(const void*)data_bytes;
-        dst = NumericFeaturesV2_extract_num64(data64, n_elements, workspace);
-        if (n_elements != 0) {
-            dst.match4 = TRS_numeric_compute_lz_matches_with_table(
-                    data_bytes,
-                    n_bytes,
-                    elt_width,
-                    workspace->match4_table,
-                    workspace->match4_capacity);
-        }
-        dst.d8_cardinality_est =
-                TRS_estimate_d8_cardinality(data_bytes, n_bytes, elt_width);
-    } else {
-        TRS_NumericFeatures legacy;
-        if (!TRS_numericFeatures_extract_from_bytes(
-                    &legacy, data_bytes, n_bytes, elt_width, workspace)) {
-            return 0;
-        }
-        double sorted_gap_mode = 0.0;
-        if (n_elements != 0) {
-            sorted_gap_mode = TRS_numeric_compute_sorted_gap_mode_from_bytes(
-                    data_bytes,
-                    n_elements,
-                    elt_width,
-                    workspace->sorted_gap_buffer,
-                    workspace->sorted_gap_capacity);
-        }
-        dst = numeric_features_to_v2_sub64(&legacy, sorted_gap_mode);
-    }
-
-    *result = dst;
-    return 1;
+    return extract_v2_from_bytes(result, data, n_bytes, width, workspace, 0);
 }

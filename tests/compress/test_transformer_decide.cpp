@@ -12,6 +12,7 @@
 
 #include "openzl/codecs/zl_constant.h"
 #include "openzl/codecs/zl_zstd.h"
+#include "openzl/compress/graph_registry.h"
 #include "openzl/compress/private_nodes.h"
 #include "openzl/compress/selectors/selector_numeric.h"
 #include "openzl/compress/selectors/transformer/generated/score_numeric16.h"
@@ -21,7 +22,6 @@
 #include "openzl/compress/selectors/transformer/generic_numeric_decide.h"
 #include "openzl/compress/selectors/transformer/generic_numeric_ops.h"
 #include "openzl/compress/selectors/transformer/numeric_extract.h"
-#include "openzl/compress/selectors/transformer/numeric_features.h"
 #include "openzl/compress/selectors/transformer/numeric_features_v2.h"
 #include "openzl/compress/selectors/transformer/numeric_stats.h"
 #include "openzl/compress/selectors/transformer/score_guard.h"
@@ -43,8 +43,9 @@ const uint8_t* bytes(const std::vector<T>& values)
     return reinterpret_cast<const uint8_t*>(values.data());
 }
 
-struct LegacyExtractScratch {
-    std::array<TRS_NumericKmvEntry, TRS_NUMERIC_KMV_K> kmvEntries = {};
+struct ExtractScratch {
+    std::array<uint64_t, TRS_NUMERIC_SORTED_GAP_BUFFER_ENTRIES> sortedGap = {};
+    std::array<TRS_NumericKmvEntry, TRS_NUMERIC_KMV_K> kmvEntries         = {};
     std::array<uint64_t, TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS>
             cardinalityBitmap = {};
 };
@@ -53,7 +54,7 @@ TRS_NumericExtractWorkspace makeWorkspace(
         uint32_t* values,
         size_t capacity,
         std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES>& matchTable,
-        LegacyExtractScratch& extractScratch)
+        ExtractScratch& extractScratch)
 {
     return {
         .values                      = values,
@@ -64,6 +65,8 @@ TRS_NumericExtractWorkspace makeWorkspace(
         .kmv_capacity                = extractScratch.kmvEntries.size(),
         .cardinality_bitmap          = extractScratch.cardinalityBitmap.data(),
         .cardinality_bitmap_capacity = extractScratch.cardinalityBitmap.size(),
+        .sorted_gap_buffer           = extractScratch.sortedGap.data(),
+        .sorted_gap_capacity         = extractScratch.sortedGap.size(),
     };
 }
 
@@ -99,8 +102,9 @@ generateNumericValues(DataGen& gen, size_t size, NumericDataShape shape)
             }
             break;
         case NumericDataShape::STRIDED: {
-            T value        = gen.randVal<T>("strided_start");
-            T const stride = gen.randVal<T>("stride", 1, 1024);
+            T value = gen.randVal<T>("strided_start");
+            T const stride =
+                    gen.randVal<T>("stride", 1, sizeof(T) == 1 ? 255 : 1024);
             for (T& element : values) {
                 element = value;
                 value   = static_cast<T>(value + stride);
@@ -124,9 +128,9 @@ generateNumericValues(DataGen& gen, size_t size, NumericDataShape shape)
     return values;
 }
 
-void expectSameSub64ConsumedFeatures(
-        const TRS_NumericFeatures& full,
-        const TRS_NumericFeatures& fast,
+void expectSameConsumedFeatures(
+        const TRS_NumericFeaturesV2& full,
+        const TRS_NumericFeaturesV2& fast,
         int eltWidth)
 {
     EXPECT_EQ(full.count, fast.count);
@@ -137,46 +141,31 @@ void expectSameSub64ConsumedFeatures(
     EXPECT_EQ(full.zero_count, fast.zero_count);
     EXPECT_EQ(full.delta_up_count, fast.delta_up_count);
     EXPECT_EQ(full.delta_down_count, fast.delta_down_count);
-    EXPECT_EQ(full.delta_min_s, fast.delta_min_s);
-    EXPECT_EQ(full.delta_max_s, fast.delta_max_s);
-    EXPECT_EQ(full.range_u, fast.range_u);
-    EXPECT_EQ(full.range_s, fast.range_s);
-    EXPECT_EQ(full.zero_ratio_fp, fast.zero_ratio_fp);
-    EXPECT_EQ(full.delta_up_ratio_fp, fast.delta_up_ratio_fp);
-    EXPECT_EQ(full.delta_down_ratio_fp, fast.delta_down_ratio_fp);
-    EXPECT_EQ(full.mean_abs_delta_u_fp, fast.mean_abs_delta_u_fp);
-    EXPECT_EQ(full.cardinality_est, fast.cardinality_est);
-    EXPECT_EQ(full.pair_cardinality_est, fast.pair_cardinality_est);
-    EXPECT_EQ(full.sorted_gap_cv_fp, fast.sorted_gap_cv_fp);
-    EXPECT_EQ(full.min_lb0, fast.min_lb0);
-    if (eltWidth == 2) {
-        EXPECT_EQ(full.d8_cardinality_est, fast.d8_cardinality_est);
+    if (eltWidth == 8) {
+        EXPECT_DOUBLE_EQ(full.sorted_gap_mode, fast.sorted_gap_mode);
+    } else {
+        EXPECT_DOUBLE_EQ(full.delta_min_s, fast.delta_min_s);
+        EXPECT_DOUBLE_EQ(full.delta_max_s, fast.delta_max_s);
     }
-}
-
-void expectSameNum64ConsumedFeatures(
-        const TRS_NumericFeaturesV2& full,
-        const TRS_NumericFeaturesV2& fast)
-{
-    EXPECT_EQ(full.count, fast.count);
-    EXPECT_EQ(full.min_u, fast.min_u);
-    EXPECT_EQ(full.max_u, fast.max_u);
-    EXPECT_EQ(full.min_s, fast.min_s);
-    EXPECT_EQ(full.max_s, fast.max_s);
-    EXPECT_EQ(full.zero_count, fast.zero_count);
-    EXPECT_EQ(full.delta_up_count, fast.delta_up_count);
-    EXPECT_EQ(full.delta_down_count, fast.delta_down_count);
     EXPECT_EQ(full.range_u, fast.range_u);
     EXPECT_EQ(full.range_s, fast.range_s);
-    EXPECT_EQ(full.cardinality_est, fast.cardinality_est);
-    EXPECT_EQ(full.pair_cardinality_est, fast.pair_cardinality_est);
-    EXPECT_EQ(full.min_lb0, fast.min_lb0);
     EXPECT_DOUBLE_EQ(full.zero_ratio, fast.zero_ratio);
     EXPECT_DOUBLE_EQ(full.delta_up_ratio, fast.delta_up_ratio);
     EXPECT_DOUBLE_EQ(full.delta_down_ratio, fast.delta_down_ratio);
     EXPECT_DOUBLE_EQ(full.mean_abs_delta_u, fast.mean_abs_delta_u);
+    EXPECT_EQ(full.cardinality_est, fast.cardinality_est);
+    EXPECT_EQ(full.pair_cardinality_est, fast.pair_cardinality_est);
     EXPECT_DOUBLE_EQ(full.sorted_gap_nmad, fast.sorted_gap_nmad);
-    EXPECT_DOUBLE_EQ(full.sorted_gap_mode, fast.sorted_gap_mode);
+    EXPECT_EQ(full.min_lb0, fast.min_lb0);
+    if (eltWidth == 1) {
+        EXPECT_EQ(full.max_run_length, fast.max_run_length);
+        EXPECT_DOUBLE_EQ(full.mean_abs_dev_u, fast.mean_abs_dev_u);
+        EXPECT_EQ(full.match4, fast.match4);
+        EXPECT_DOUBLE_EQ(full.transition_gap_cv, fast.transition_gap_cv);
+    }
+    if (eltWidth <= 2) {
+        EXPECT_EQ(full.d8_cardinality_est, fast.d8_cardinality_est);
+    }
 }
 
 void expectSameDecisionCore(
@@ -198,64 +187,39 @@ void expectSameDecision(
         const TRS_GenericNumericDecision& fast,
         int eltWidth)
 {
-    expectSameSub64ConsumedFeatures(full.features, fast.features, eltWidth);
+    expectSameConsumedFeatures(full.features, fast.features, eltWidth);
     expectSameDecisionCore(full.core, fast.core);
 }
 
-void expectSameDecision(
-        const TRS_GenericNumericDecision64V2& full,
-        const TRS_GenericNumericDecision64V2& fast)
+template <typename Values, typename Decide>
+void expectFastPathMatchesFull(const Values& values, Decide decide)
 {
-    expectSameNum64ConsumedFeatures(full.features, fast.features);
-    expectSameDecisionCore(full.core, fast.core);
-}
-
-void expectFastPathMatchesFull(const std::vector<uint16_t>& values)
-{
-    std::vector<uint32_t> scratchValues(values.size());
+    constexpr size_t width = sizeof(values[0]);
+    std::vector<uint32_t> scratchValues(width == 2 ? values.size() : 0);
     std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-    LegacyExtractScratch extractScratch;
+    ExtractScratch extractScratch;
     TRS_NumericExtractWorkspace scratch = makeWorkspace(
             scratchValues.data(),
             scratchValues.size(),
             matchTable,
             extractScratch);
-    expectSameDecision(
-            TRS_generic_numeric_decide16(
-                    bytes(values), values.size() * sizeof(values[0]), &scratch),
-            TRS_generic_numeric_decide16_fast(
-                    bytes(values), values.size() * sizeof(values[0]), &scratch),
-            sizeof(values[0]));
-}
-
-void expectFastPathMatchesFull(const std::vector<uint32_t>& values)
-{
-    std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-    LegacyExtractScratch extractScratch;
-    TRS_NumericExtractWorkspace scratch =
-            makeWorkspace(nullptr, 0, matchTable, extractScratch);
-    expectSameDecision(
-            TRS_generic_numeric_decide32(
-                    bytes(values), values.size() * sizeof(values[0]), &scratch),
-            TRS_generic_numeric_decide32_fast(
-                    bytes(values), values.size() * sizeof(values[0])),
-            sizeof(values[0]));
-}
-
-void expectFastPathMatchesFull(const std::vector<uint64_t>& values)
-{
-    std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-    std::array<uint64_t, TRS_NUMERIC_SORTED_GAP_BUFFER_ENTRIES>
-            sortedGapBuffer = {};
-    TRS_NumericExtractWorkspace scratch =
-            makeNum64Workspace(matchTable, sortedGapBuffer);
-    expectSameDecision(
-            TRS_generic_numeric_decide64_v2(
-                    bytes(values), values.size() * sizeof(values[0]), &scratch),
-            TRS_generic_numeric_decide64_v2_fast(
-                    bytes(values),
-                    values.size() * sizeof(values[0]),
-                    &scratch));
+    size_t const size = values.size() * width;
+    auto const full =
+            decide(bytes(values), size, &scratch, TRS_EXTRACT_FULL, 0);
+    ASSERT_NE(full.core.best_op, TRS_GENERIC_NUMERIC_OP_INVALID);
+    if (width != 8) {
+        scratch.sorted_gap_buffer = nullptr;
+    }
+    if (width != 1) {
+        scratch.match4_table = nullptr;
+    }
+    auto const fast =
+            decide(bytes(values),
+                   size,
+                   width == 4 ? nullptr : &scratch,
+                   TRS_EXTRACT_DECISION,
+                   0);
+    expectSameDecision(full, fast, width);
 }
 
 void expectValidOperationIds(
@@ -286,7 +250,7 @@ TEST(TransformerDecisionTest, ConstantInputsBypassScoring)
     std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
     std::array<uint64_t, TRS_NUMERIC_SORTED_GAP_BUFFER_ENTRIES>
             sortedGapBuffer = {};
-    LegacyExtractScratch extractScratch;
+    ExtractScratch extractScratch;
     TRS_NumericExtractWorkspace scratch16 = makeWorkspace(
             scratch16Values.data(),
             scratch16Values.size(),
@@ -298,14 +262,13 @@ TEST(TransformerDecisionTest, ConstantInputsBypassScoring)
             makeNum64Workspace(matchTable, sortedGapBuffer);
 
     const TRS_GenericNumericDecision decision8 = TRS_generic_numeric_decide8(
-            bytes(values8), sizeof(values8), &scratch);
+            bytes(values8), sizeof(values8), &scratch, TRS_EXTRACT_FULL, 0);
     const TRS_GenericNumericDecision decision16 = TRS_generic_numeric_decide16(
-            bytes(values16), sizeof(values16), &scratch16);
+            bytes(values16), sizeof(values16), &scratch16, TRS_EXTRACT_FULL, 0);
     const TRS_GenericNumericDecision decision32 = TRS_generic_numeric_decide32(
-            bytes(values32), sizeof(values32), &scratch);
-    const TRS_GenericNumericDecision64V2 decision64 =
-            TRS_generic_numeric_decide64_v2(
-                    bytes(values64), sizeof(values64), &scratch64);
+            bytes(values32), sizeof(values32), &scratch, TRS_EXTRACT_FULL, 0);
+    const TRS_GenericNumericDecision decision64 = TRS_generic_numeric_decide64(
+            bytes(values64), sizeof(values64), &scratch64, TRS_EXTRACT_FULL, 0);
 
     for (const TRS_GenericNumericDecisionCore* decision :
          { &decision8.core,
@@ -320,14 +283,14 @@ TEST(TransformerDecisionTest, ConstantInputsBypassScoring)
 
 TEST(TransformerDecisionTest, EmptyInputsBypassScoring)
 {
-    const TRS_GenericNumericDecision decision8 =
-            TRS_generic_numeric_decide8(nullptr, 0, nullptr);
-    const TRS_GenericNumericDecision decision16 =
-            TRS_generic_numeric_decide16_fast(nullptr, 0, nullptr);
-    const TRS_GenericNumericDecision decision32 =
-            TRS_generic_numeric_decide32_fast(nullptr, 0);
-    const TRS_GenericNumericDecision64V2 decision64 =
-            TRS_generic_numeric_decide64_v2_fast(nullptr, 0, nullptr);
+    const TRS_GenericNumericDecision decision8 = TRS_generic_numeric_decide8(
+            nullptr, 0, nullptr, TRS_EXTRACT_DECISION, 0);
+    const TRS_GenericNumericDecision decision16 = TRS_generic_numeric_decide16(
+            nullptr, 0, nullptr, TRS_EXTRACT_DECISION, 0);
+    const TRS_GenericNumericDecision decision32 = TRS_generic_numeric_decide32(
+            nullptr, 0, nullptr, TRS_EXTRACT_DECISION, 0);
+    const TRS_GenericNumericDecision decision64 = TRS_generic_numeric_decide64(
+            nullptr, 0, nullptr, TRS_EXTRACT_DECISION, 0);
 
     for (const TRS_GenericNumericDecisionCore* decision :
          { &decision8.core,
@@ -348,11 +311,11 @@ TEST(TransformerDecisionTest, NonConstantInputsProduceValidMetadata)
     };
 
     std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-    LegacyExtractScratch extractScratch;
+    ExtractScratch extractScratch;
     TRS_NumericExtractWorkspace workspace =
             makeWorkspace(nullptr, 0, matchTable, extractScratch);
     const TRS_GenericNumericDecision decision = TRS_generic_numeric_decide8(
-            bytes(values), sizeof(values), &workspace);
+            bytes(values), sizeof(values), &workspace, TRS_EXTRACT_FULL, 0);
     EXPECT_EQ(decision.core.score_count, TRS_SCORE_NUM8_N_OPERATIONS);
     EXPECT_GE(decision.core.best_index, 0);
     EXPECT_LT(decision.core.best_index, decision.core.score_count);
@@ -365,8 +328,8 @@ TEST(TransformerDecisionTest, MissingNum8WorkspaceLeavesDecisionInvalid)
         0,  1,  2,  3,  0,  1,  2,  3,  8,  9,  10, 11, 8,  9,  10, 11,
         16, 17, 18, 19, 16, 17, 18, 19, 24, 25, 26, 27, 24, 25, 26, 27,
     };
-    const TRS_GenericNumericDecision decision =
-            TRS_generic_numeric_decide8(bytes(values), sizeof(values), nullptr);
+    const TRS_GenericNumericDecision decision = TRS_generic_numeric_decide8(
+            bytes(values), sizeof(values), nullptr, TRS_EXTRACT_DECISION, 0);
     EXPECT_EQ(decision.core.best_op, TRS_GENERIC_NUMERIC_OP_INVALID);
     EXPECT_EQ(decision.core.best_index, -1);
     EXPECT_EQ(decision.core.score_count, 0);
@@ -390,19 +353,20 @@ TEST(TransformerDecisionTest, GcdGuardMasksKnownUnitGcd)
         TRS_GENERIC_NUMERIC_OP_DIVIDE_BY_GCD,
         TRS_GENERIC_NUMERIC_OP_STORE,
     };
-    TRS_NumericFeatures features = {};
-    features.cardinality_est     = 2;
-    features.range_u             = 8;
-    features.min_lb0             = 1;
-    features.min_u               = 1;
-    features.max_u               = 9;
+    TRS_NumericFeaturesV2 features = {};
+    features.elt_width             = 2;
+    features.cardinality_est       = 2;
+    features.range_u               = 8;
+    features.min_lb0               = 1;
+    features.min_u                 = 1;
+    features.max_u                 = 9;
 
     TRS_apply_score_guards(
             scores.data(),
             static_cast<int>(scores.size()),
             operationIds.data(),
             &features,
-            TRS_numeric_half_width_threshold(2));
+            0);
 
     EXPECT_FLOAT_EQ(scores[0], 0.0f);
     EXPECT_FLOAT_EQ(scores[1], 0.5f);
@@ -428,20 +392,21 @@ TEST(TransformerDecisionTest, RangePackGuardRequiresNoOffsetAndNoNarrowing)
     for (const TestCase& testCase : testCases) {
         SCOPED_TRACE(testCase.min);
         SCOPED_TRACE(testCase.max);
-        std::array<float, 1> scores  = { 1.0f };
-        TRS_NumericFeatures features = {};
-        features.cardinality_est     = 1;
-        features.range_u             = testCase.max - testCase.min;
-        features.min_lb0             = 1;
-        features.min_u               = testCase.min;
-        features.max_u               = testCase.max;
+        std::array<float, 1> scores    = { 1.0f };
+        TRS_NumericFeaturesV2 features = {};
+        features.cardinality_est       = 1;
+        features.elt_width             = 2;
+        features.range_u               = testCase.max - testCase.min;
+        features.min_lb0               = 1;
+        features.min_u                 = testCase.min;
+        features.max_u                 = testCase.max;
 
         TRS_apply_score_guards(
                 scores.data(),
                 static_cast<int>(scores.size()),
                 operationIds.data(),
                 &features,
-                threshold);
+                0);
 
         EXPECT_FLOAT_EQ(scores[0], testCase.masked ? 0.0f : 1.0f);
     }
@@ -454,22 +419,112 @@ TEST(TransformerDecisionTest, FullWidthRangeDoesNotLookDense)
         TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC,
         TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC_SORTED,
     };
-    TRS_NumericFeatures features = {};
-    features.cardinality_est     = 1;
-    features.range_u             = UINT64_MAX;
-    features.min_lb0             = 1;
-    features.min_u               = 0;
-    features.max_u               = UINT64_MAX;
+    TRS_NumericFeaturesV2 features = {};
+    features.cardinality_est       = 1;
+    features.elt_width             = 8;
+    features.range_u               = UINT64_MAX;
+    features.min_lb0               = 1;
+    features.min_u                 = 0;
+    features.max_u                 = UINT64_MAX;
 
     TRS_apply_score_guards(
             scores.data(),
             static_cast<int>(scores.size()),
             operationIds.data(),
             &features,
-            TRS_numeric_half_width_threshold(8));
+            0);
 
     EXPECT_FLOAT_EQ(scores[0], 1.0f);
     EXPECT_FLOAT_EQ(scores[1], 0.5f);
+}
+
+TEST(TransformerDecisionTest, TokenizeAndSparseGuards)
+{
+    constexpr std::array<TRS_GenericNumericOpId, 3> ops = {
+        TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC,
+        TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC_SORTED,
+        TRS_GENERIC_NUMERIC_OP_SPARSE_NUM,
+    };
+    for (size_t width : { 1, 2, 4, 8 }) {
+        SCOPED_TRACE(width);
+        TRS_NumericFeaturesV2 f     = {};
+        f.elt_width                 = width;
+        f.range_u                   = 99;
+        f.max_u                     = 100;
+        f.min_u                     = 1;
+        f.cardinality_est           = 100;
+        std::array<float, 3> scores = { 1, 1, 1 };
+        TRS_apply_score_guards(scores.data(), 3, ops.data(), &f, 0);
+        EXPECT_FLOAT_EQ(scores[0], 1.0f);
+        EXPECT_FLOAT_EQ(scores[1], width <= 2 ? 0.0f : 1.0f);
+        EXPECT_FLOAT_EQ(scores[2], 0.0f);
+
+        f.min_u      = 0;
+        f.range_u    = 100;
+        f.zero_count = 1;
+        scores.fill(1);
+        TRS_apply_score_guards(scores.data(), 3, ops.data(), &f, 0);
+        EXPECT_FLOAT_EQ(scores[0], 1.0f);
+        EXPECT_FLOAT_EQ(scores[1], 1.0f);
+        EXPECT_FLOAT_EQ(scores[2], 1.0f);
+    }
+}
+
+TEST(TransformerDecisionTest, RecursiveMasksAreSpecificToEachOutput)
+{
+    auto check = [](ZL_GraphID parent, size_t output, uint32_t expected) {
+        const auto& graph = GR_standardGraphs[parent.gid].gdi.migd;
+        ASSERT_LT(output, graph.nbCustomGraphs);
+        const auto child = graph.customGraphs[output];
+        ASSERT_LT(
+                child.gid,
+                static_cast<unsigned>(ZL_PrivateStandardGraphID_end));
+        const auto& selector = GR_standardGraphs[child.gid].gdi.migd;
+        EXPECT_EQ(selector.localParams.intParams.nbIntParams, 0);
+        const auto* params = static_cast<const SI_TransformerSelectorParams*>(
+                selector.opaque.ptr);
+        EXPECT_EQ(params ? params->disallowed : 0, expected);
+    };
+    constexpr int range = 1 << TRS_GENERIC_NUMERIC_OP_RANGE_PACK;
+    constexpr int gcd   = 1 << TRS_GENERIC_NUMERIC_OP_DIVIDE_BY_GCD;
+    constexpr int plain = 1 << TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC;
+    constexpr int both =
+            plain | (1 << TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC_SORTED);
+    check(ZL_GRAPH_TRANSFORMER_DELTA_INT, 0, 0);
+    check(ZL_GRAPH_TRANSFORMER_RANGE_PACK, 0, range);
+    check(ZL_GRAPH_TRANSFORMER_DIVIDE_BY_GCD, 0, gcd);
+    check(ZL_GRAPH_TRANSFORMER_TOKENIZE_NUMERIC, 0, plain);
+    check(ZL_GRAPH_TRANSFORMER_TOKENIZE_NUMERIC_SORTED, 0, both);
+    check(ZL_GRAPH_TRANSFORMER_TOKENIZE_NUMERIC, 1, both | range | gcd);
+    check(ZL_GRAPH_TRANSFORMER_TOKENIZE_NUMERIC_SORTED, 1, both | range | gcd);
+    check(ZL_GRAPH_TRANSFORMER_SPARSE_NUM, 0, 0);
+    check(ZL_GRAPH_TRANSFORMER_SPARSE_NUM,
+          1,
+          1 << TRS_GENERIC_NUMERIC_OP_SPARSE_NUM);
+}
+
+TEST(TransformerDecisionTest, ParentMaskReranksWithoutChangingLogits)
+{
+    const std::array<uint8_t, 16> values = { 1, 0, 0, 0, 0, 0, 0, 0, 1 };
+    std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
+    ExtractScratch scratch;
+    auto workspace   = makeWorkspace(nullptr, 0, matchTable, scratch);
+    const auto first = TRS_generic_numeric_decide8(
+            bytes(values), values.size(), &workspace, TRS_EXTRACT_DECISION, 0);
+    ASSERT_EQ(first.core.best_op, TRS_GENERIC_NUMERIC_OP_BITPACK);
+    ASSERT_GE(first.core.best_index, 0);
+    const auto second = TRS_generic_numeric_decide8(
+            bytes(values),
+            values.size(),
+            &workspace,
+            TRS_EXTRACT_DECISION,
+            1u << TRS_GENERIC_NUMERIC_OP_BITPACK);
+    EXPECT_EQ(second.core.best_op, TRS_GENERIC_NUMERIC_OP_STORE);
+    EXPECT_FLOAT_EQ(second.core.scores[first.core.best_index], 0.0f);
+    for (int i = 0; i < first.core.score_count; ++i) {
+        EXPECT_FLOAT_EQ(first.core.logits[i], second.core.logits[i]);
+        EXPECT_FLOAT_EQ(first.core.raw_scores[i], second.core.raw_scores[i]);
+    }
 }
 
 TEST(TransformerDecisionTest, FastSub64PathsMatchFullDecisions)
@@ -492,41 +547,18 @@ TEST(TransformerDecisionTest, FastSub64PathsMatchFullDecisions)
     };
 
     for (const auto& values : cases16) {
-        std::array<uint32_t, 8> scratchValues                             = {};
-        std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-        LegacyExtractScratch extractScratch;
-        TRS_NumericExtractWorkspace scratch = makeWorkspace(
-                scratchValues.data(),
-                scratchValues.size(),
-                matchTable,
-                extractScratch);
-        const TRS_GenericNumericDecision full = TRS_generic_numeric_decide16(
-                bytes(values), sizeof(values), &scratch);
-        const TRS_GenericNumericDecision fast =
-                TRS_generic_numeric_decide16_fast(
-                        bytes(values), sizeof(values), &scratch);
-        expectSameDecision(full, fast, 2);
+        expectFastPathMatchesFull(values, TRS_generic_numeric_decide16);
     }
     for (const auto& values : cases32) {
-        std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-        LegacyExtractScratch extractScratch;
-        TRS_NumericExtractWorkspace scratch =
-                makeWorkspace(nullptr, 0, matchTable, extractScratch);
-        const TRS_GenericNumericDecision full = TRS_generic_numeric_decide32(
-                bytes(values), sizeof(values), &scratch);
-        const TRS_GenericNumericDecision fast =
-                TRS_generic_numeric_decide32_fast(
-                        bytes(values), sizeof(values));
-        expectSameDecision(full, fast, 4);
+        expectFastPathMatchesFull(values, TRS_generic_numeric_decide32);
     }
 }
 
 TEST(TransformerDecisionTest, MissingWorkspaceLeavesDecisionInvalid)
 {
-    const std::array<uint16_t, 4> values = { 1, 2, 3, 4 };
-    const TRS_GenericNumericDecision decision =
-            TRS_generic_numeric_decide16_fast(
-                    bytes(values), sizeof(values), nullptr);
+    const std::array<uint16_t, 4> values      = { 1, 2, 3, 4 };
+    const TRS_GenericNumericDecision decision = TRS_generic_numeric_decide16(
+            bytes(values), sizeof(values), nullptr, TRS_EXTRACT_DECISION, 0);
 
     EXPECT_EQ(decision.core.best_op, TRS_GENERIC_NUMERIC_OP_INVALID);
     EXPECT_EQ(decision.core.best_index, -1);
@@ -551,16 +583,7 @@ TEST(TransformerDecisionTest, FastNum64PathMatchesFullDecision)
     };
 
     for (const auto& values : cases) {
-        std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> matchTable = {};
-        std::array<uint64_t, TRS_NUMERIC_SORTED_GAP_BUFFER_ENTRIES>
-                sortedGapBuffer = {};
-        TRS_NumericExtractWorkspace scratch =
-                makeNum64Workspace(matchTable, sortedGapBuffer);
-        expectSameDecision(
-                TRS_generic_numeric_decide64_v2(
-                        bytes(values), sizeof(values), &scratch),
-                TRS_generic_numeric_decide64_v2_fast(
-                        bytes(values), sizeof(values), &scratch));
+        expectFastPathMatchesFull(values, TRS_generic_numeric_decide64);
     }
 }
 
@@ -584,17 +607,25 @@ TEST(TransformerDecisionTest, FastPathsMatchFullDecisionsForGeneratedInputs)
             uint32_t const seed = 0x51F00D00u ^ static_cast<uint32_t>(size)
                     ^ (static_cast<uint32_t>(shape) << 24);
 
+            DataGen gen8(seed ^ 8);
+            expectFastPathMatchesFull(
+                    generateNumericValues<uint8_t>(gen8, size, shape),
+                    TRS_generic_numeric_decide8);
+
             DataGen gen16(seed ^ 16);
             expectFastPathMatchesFull(
-                    generateNumericValues<uint16_t>(gen16, size, shape));
+                    generateNumericValues<uint16_t>(gen16, size, shape),
+                    TRS_generic_numeric_decide16);
 
             DataGen gen32(seed ^ 32);
             expectFastPathMatchesFull(
-                    generateNumericValues<uint32_t>(gen32, size, shape));
+                    generateNumericValues<uint32_t>(gen32, size, shape),
+                    TRS_generic_numeric_decide32);
 
             DataGen gen64(seed ^ 64);
             expectFastPathMatchesFull(
-                    generateNumericValues<uint64_t>(gen64, size, shape));
+                    generateNumericValues<uint64_t>(gen64, size, shape),
+                    TRS_generic_numeric_decide64);
         }
     }
 }

@@ -250,6 +250,12 @@ typedef enum {
     ZL_PrivateStandardGraphID_transformer_static_delta_tok_mono_lz,
     ZL_PrivateStandardGraphID_transformer_static_fallback,
     ZL_PrivateStandardGraphID_transformer_numeric1,
+    ZL_PrivateStandardGraphID_transformer_after_range_pack,
+    ZL_PrivateStandardGraphID_transformer_after_gcd,
+    ZL_PrivateStandardGraphID_transformer_token_dict,
+    ZL_PrivateStandardGraphID_transformer_sorted_token_dict,
+    ZL_PrivateStandardGraphID_transformer_token_indices,
+    ZL_PrivateStandardGraphID_transformer_after_sparse,
 
     ZL_PrivateStandardGraphID_end // last id, used to detect out-of-bound enum
                                   // values

@@ -68,12 +68,14 @@
         },                                                                   \
     }
 
-#define REGISTER_SELECTOR(id, _sname, _selectF, _intypes, _reqLibVersion) \
+#define REGISTER_SELECTOR_WITH_OPAQUE(                           \
+        id, _sname, _selectF, _intypes, _reqLibVersion, _opaque) \
     [id] = {                                                           \
         .type = GR_dynamicGraph,                                       \
         .gdi  = {                                                      \
             .migd = {                                                  \
                 .name             = _sname,                            \
+                .opaque.ptr       = _opaque,                            \
                 .graph_f          = GR_selectorWrapper,                \
                 .inputTypeMasks   = (const ZL_Type[]) { _intypes },    \
                 .nbInputs         = 1,                                 \
@@ -83,6 +85,19 @@
             .minLibraryVersion = (_reqLibVersion),                      \
         },                                                             \
     }
+
+#define REGISTER_SELECTOR(id, _sname, _selectF, _intypes, _reqLibVersion) \
+    REGISTER_SELECTOR_WITH_OPAQUE(                                        \
+            id, _sname, _selectF, _intypes, _reqLibVersion, NULL)
+
+#define REGISTER_TRANSFORMER_SELECTOR(suffix, mask)         \
+    REGISTER_SELECTOR_WITH_OPAQUE(                          \
+            ZL_PrivateStandardGraphID_transformer_##suffix, \
+            "!zl.private.transformer_" #suffix,             \
+            SI_transformer_numeric_select,                  \
+            ZL_Type_numeric,                                \
+            300,                                            \
+            &(SI_TransformerSelectorParams){ .disallowed = (mask) })
 
 #define REGISTER_DYNAMIC_GRAPH(id, _gname, _intype, _graph_f, _reqLibVersion) \
     [id] = {                                                                \
@@ -155,6 +170,15 @@
 
 /* First library version recognizing the Transformer graphs. */
 #define TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION 205
+
+enum {
+    noRangePack     = 1 << TRS_GENERIC_NUMERIC_OP_RANGE_PACK,
+    noGcd           = 1 << TRS_GENERIC_NUMERIC_OP_DIVIDE_BY_GCD,
+    noSparse        = 1 << TRS_GENERIC_NUMERIC_OP_SPARSE_NUM,
+    noPlainTokenize = 1 << TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC,
+    noTokenize      = noPlainTokenize
+            | (1 << TRS_GENERIC_NUMERIC_OP_TOKENIZE_NUMERIC_SORTED),
+};
 
 // clang-format off
 const InternalGraphDesc GR_standardGraphs[ZL_PrivateStandardGraphID_end] = {
@@ -255,11 +279,19 @@ const InternalGraphDesc GR_standardGraphs[ZL_PrivateStandardGraphID_end] = {
      * graphs rather than parameterized graph descriptors.
      */
     REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_delta_int, "!zl.private.transformer_delta_int", ZL_Type_numeric, ZL_StandardNodeID_delta_int, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
-    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_range_pack, "!zl.private.transformer_range_pack", ZL_Type_numeric, ZL_StandardNodeID_range_pack, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
-    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_divide_by_gcd, "!zl.private.transformer_divide_by_gcd", ZL_Type_numeric, ZL_StandardNodeID_divide_by, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
-    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_tokenize_numeric, "!zl.private.transformer_tokenize_numeric", ZL_Type_numeric, ZL_StandardNodeID_tokenize_numeric, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_numeric1, ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
-    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_tokenize_numeric_sorted, "!zl.private.transformer_tokenize_numeric_sorted", ZL_Type_numeric, ZL_PrivateStandardNodeID_tokenize_sorted, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_numeric1, ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
-    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_sparse_num, "!zl.private.transformer_sparse_num", ZL_Type_numeric, ZL_StandardNodeID_sparse_num, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_numeric1, ZL_PrivateStandardGraphID_transformer_numeric1), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_range_pack, "!zl.private.transformer_range_pack", ZL_Type_numeric, ZL_StandardNodeID_range_pack, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_after_range_pack), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_divide_by_gcd, "!zl.private.transformer_divide_by_gcd", ZL_Type_numeric, ZL_StandardNodeID_divide_by, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_after_gcd), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_tokenize_numeric, "!zl.private.transformer_tokenize_numeric", ZL_Type_numeric, ZL_StandardNodeID_tokenize_numeric, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_token_dict, ZL_PrivateStandardGraphID_transformer_token_indices), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_tokenize_numeric_sorted, "!zl.private.transformer_tokenize_numeric_sorted", ZL_Type_numeric, ZL_PrivateStandardNodeID_tokenize_sorted, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_sorted_token_dict, ZL_PrivateStandardGraphID_transformer_token_indices), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+    REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_sparse_num, "!zl.private.transformer_sparse_num", ZL_Type_numeric, ZL_StandardNodeID_sparse_num, _2_SUCCESSORS(ZL_PrivateStandardGraphID_transformer_numeric1, ZL_PrivateStandardGraphID_transformer_after_sparse), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
+
+    /* An unsorted dictionary can still benefit from sorted tokenization. */
+    REGISTER_TRANSFORMER_SELECTOR(after_range_pack, noRangePack),
+    REGISTER_TRANSFORMER_SELECTOR(after_gcd, noGcd),
+    REGISTER_TRANSFORMER_SELECTOR(token_dict, noPlainTokenize),
+    REGISTER_TRANSFORMER_SELECTOR(sorted_token_dict, noTokenize),
+    REGISTER_TRANSFORMER_SELECTOR(token_indices, noTokenize | noRangePack | noGcd),
+    REGISTER_TRANSFORMER_SELECTOR(after_sparse, noSparse),
 
     REGISTER_SELECTOR(ZL_PrivateStandardGraphID_transformer_static_core, "!zl.private.transformer_static_core", SI_transformer_static_core_select, ZL_Type_numeric, TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),
     REGISTER_STATIC_GRAPH(ZL_PrivateStandardGraphID_transformer_static_delta, "!zl.private.transformer_static_delta", ZL_Type_numeric, ZL_StandardNodeID_delta_int, _1_SUCCESSOR(ZL_PrivateStandardGraphID_transformer_static_core), TRANSFORMER_NUMERIC_MIN_LIBRARY_VERSION),

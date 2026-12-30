@@ -44,17 +44,12 @@ uint64_t TRS_estimate_pair_cardinality_u32(
         const uint32_t* data,
         size_t n_elements);
 
+/** Count distinct values or pairs in a presence bitmap. */
+size_t TRS_exact_cardinality_bitmap(const uint64_t* words, size_t word_count);
+
 /**
- * Reproduce the current Transformer model's byte or 16-bit cardinality
- * feature from an exact presence bitmap.
- *
- * Although the bitmap contains enough information to return an exact count,
- * these functions deliberately feed its distinct values through the
- * historical cardinality estimator. The resulting bias, hashing, estimator
- * selection, and capping are part of the current model's feature contract and
- * must remain stable for the lifetime of that model version. This is not a
- * temporary migration step; a future model may instead define an exact count
- * as a separately versioned feature.
+ * Legacy features hash distinct bitmap entries to reproduce the estimator
+ * used during training.
  *
  * The byte bitmap must contain `TRS_CARDINALITY_U8_BITMAP_WORDS` words. The
  * 16-bit bitmap must contain `TRS_CARDINALITY_U16_BITMAP_WORDS` words.
@@ -67,7 +62,7 @@ uint64_t TRS_estimate_cardinality_u16_bitmap(
         size_t n_elements);
 
 /**
- * Reproduce the current model's byte-pair cardinality feature from an exact
+ * Reproduce the legacy byte-pair cardinality feature from an exact
  * 65536-entry presence bitmap, with the same compatibility contract above.
  * A pair `(first, second)` is represented by bit index
  * `((uint16_t)first << 8) | second`; for adjacent input bytes, `first` is the

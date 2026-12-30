@@ -182,7 +182,7 @@ static SI_TransformerSupportedOperations transformer_supported_operations(
     };
 }
 
-static int transformer_numeric_init_legacy_scratch(
+static int transformer_numeric_init_sub64_scratch(
         const ZL_Selector* selCtx,
         size_t cardinalityBitmapWords,
         TRS_NumericExtractWorkspace* workspace)
@@ -227,7 +227,7 @@ static int transformer_numeric_init_workspace(
             return 0;
         }
         workspace->match4_capacity = TRS_NUMERIC_MATCH4_TABLE_ENTRIES;
-        return transformer_numeric_init_legacy_scratch(
+        return transformer_numeric_init_sub64_scratch(
                 selCtx, TRS_NUMERIC_CARDINALITY_SCRATCH_WORDS, workspace);
     }
 
@@ -258,7 +258,7 @@ static int transformer_numeric_init_workspace(
         return 0;
     }
     workspace->capacity = nElements;
-    return transformer_numeric_init_legacy_scratch(
+    return transformer_numeric_init_sub64_scratch(
             selCtx, TRS_CARDINALITY_U16_BITMAP_WORDS, workspace);
 }
 
@@ -302,25 +302,29 @@ ZL_GraphID SI_transformer_numeric_select(
         return ZL_GRAPH_TRANSFORMER_STATIC_FALLBACK;
     }
 
+    const SI_TransformerSelectorParams* const params =
+            ZL_Selector_getOpaquePtr(selCtx);
+    uint32_t const disallowed = params != NULL ? params->disallowed : 0;
+
     if (eltWidth == 1) {
-        TRS_GenericNumericDecision decision =
-                TRS_generic_numeric_decide8(data, size, &workspace);
+        TRS_GenericNumericDecision decision = TRS_generic_numeric_decide8(
+                data, size, &workspace, TRS_EXTRACT_DECISION, disallowed);
         return transformer_graph_for_decision(
                 &decision.core,
                 TRS_score_num8_operation_ids,
                 supportedOperations);
     }
     if (eltWidth == 2) {
-        TRS_GenericNumericDecision decision =
-                TRS_generic_numeric_decide16_fast(data, size, &workspace);
+        TRS_GenericNumericDecision decision = TRS_generic_numeric_decide16(
+                data, size, &workspace, TRS_EXTRACT_DECISION, disallowed);
         return transformer_graph_for_decision(
                 &decision.core,
                 TRS_score_num16_operation_ids,
                 supportedOperations);
     }
     if (eltWidth == 4) {
-        TRS_GenericNumericDecision decision =
-                TRS_generic_numeric_decide32_fast(data, size);
+        TRS_GenericNumericDecision decision = TRS_generic_numeric_decide32(
+                data, size, &workspace, TRS_EXTRACT_DECISION, disallowed);
         return transformer_graph_for_decision(
                 &decision.core,
                 TRS_score_num32_operation_ids,
@@ -328,8 +332,8 @@ ZL_GraphID SI_transformer_numeric_select(
     }
 
     ZL_ASSERT_EQ(eltWidth, 8);
-    TRS_GenericNumericDecision64V2 decision =
-            TRS_generic_numeric_decide64_v2_fast(data, size, &workspace);
+    TRS_GenericNumericDecision decision = TRS_generic_numeric_decide64(
+            data, size, &workspace, TRS_EXTRACT_DECISION, disallowed);
     return transformer_graph_for_decision(
             &decision.core, TRS_score_num64_operation_ids, supportedOperations);
 }
