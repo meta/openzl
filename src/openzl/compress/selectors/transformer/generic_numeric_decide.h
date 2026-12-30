@@ -5,12 +5,13 @@
 
 #include <stddef.h> /* size_t */
 #include <stdint.h> /* uint8_t */
+#include <string.h>
 
 #include "generic_numeric_ops.h"
 #include "numeric_extract.h"
-#include "numeric_features.h"
 #include "numeric_features_v2.h"
 #include "openzl/shared/portability.h"
+#include "score_guard.h"
 
 ZL_BEGIN_C_DECLS
 
@@ -29,70 +30,95 @@ typedef struct {
 } TRS_GenericNumericDecisionCore;
 
 typedef struct {
-    TRS_NumericFeatures features;
+    TRS_NumericFeaturesV2 features;
     TRS_GenericNumericDecisionCore core;
 } TRS_GenericNumericDecision;
 
-/*
- * Width-correct num64 decision payload.
- *
- * Sub-64 routes still use TRS_GenericNumericDecision; num64 uses the V2 raw
- * contract directly.
- */
-typedef struct {
-    TRS_NumericFeaturesV2 features;
-    TRS_GenericNumericDecisionCore core;
-} TRS_GenericNumericDecision64V2;
+typedef enum {
+    TRS_EXTRACT_DECISION,
+    TRS_EXTRACT_FULL,
+} TRS_ExtractionMode;
 
 /*
- * Num8 extraction requires the match4, KMV, and cardinality workspace buffers
- * documented by `TRS_numericFeatures_extract_from_bytes()`.
+ * Production uses TRS_EXTRACT_DECISION. TRS_EXTRACT_FULL also computes
+ * diagnostic features and requires the full byte extractor's workspace.
+ * Missing scratch yields an invalid decision. Each bit of disallowed
+ * excludes the operation with that ID for this decision only.
  */
 TRS_GenericNumericDecision TRS_generic_numeric_decide8(
         const uint8_t* data_bytes,
         size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
+        const TRS_NumericExtractWorkspace* workspace,
+        TRS_ExtractionMode mode,
+        uint32_t disallowed);
 
-/*
- * Full decisions require the workspace documented by the corresponding full
- * extractor. The num16 fast path requires its widening, KMV, and cardinality
- * buffers. Num32 fast extraction retains its small local KMV sample and needs
- * no workspace. Num64 full and fast decisions require a sorted-gap buffer; for
- * the fast path this is a programming precondition. Insufficient workspace
- * produces an INVALID decision where extraction exposes a recoverable error.
- * Byte counts must contain complete elements. Num32 and num64 inputs must be
- * naturally aligned, as guaranteed for OpenZL numeric streams. Non-empty
- * inputs must have a non-null data pointer. Violating these input-shape
- * requirements is a programming error.
- */
 TRS_GenericNumericDecision TRS_generic_numeric_decide16(
         const uint8_t* data_bytes,
         size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
-
-TRS_GenericNumericDecision TRS_generic_numeric_decide16_fast(
-        const uint8_t* data_bytes,
-        size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
+        const TRS_NumericExtractWorkspace* workspace,
+        TRS_ExtractionMode mode,
+        uint32_t disallowed);
 
 TRS_GenericNumericDecision TRS_generic_numeric_decide32(
         const uint8_t* data_bytes,
         size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
+        const TRS_NumericExtractWorkspace* workspace,
+        TRS_ExtractionMode mode,
+        uint32_t disallowed);
 
-TRS_GenericNumericDecision TRS_generic_numeric_decide32_fast(
-        const uint8_t* data_bytes,
-        size_t n_bytes);
-
-TRS_GenericNumericDecision64V2 TRS_generic_numeric_decide64_v2(
+TRS_GenericNumericDecision TRS_generic_numeric_decide64(
         const uint8_t* data_bytes,
         size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
+        const TRS_NumericExtractWorkspace* workspace,
+        TRS_ExtractionMode mode,
+        uint32_t disallowed);
 
-TRS_GenericNumericDecision64V2 TRS_generic_numeric_decide64_v2_fast(
-        const uint8_t* data_bytes,
-        size_t n_bytes,
-        const TRS_NumericExtractWorkspace* workspace);
+typedef int (*TRS_NumericScorer)(
+        const TRS_NumericFeaturesV2* features,
+        float* scores,
+        float* logits);
+
+static inline TRS_GenericNumericDecision TRS_generic_numeric_decide(
+        const uint8_t* data,
+        size_t size,
+        const TRS_NumericExtractWorkspace* workspace,
+        TRS_ExtractionMode mode,
+        uint32_t disallowed,
+        size_t width,
+        int count,
+        const TRS_GenericNumericOpId* ops,
+        TRS_NumericScorer score)
+{
+    TRS_GenericNumericDecision decision;
+    memset(&decision, 0, sizeof(decision));
+    TRS_GenericNumericDecisionCore* const core = &decision.core;
+    core->best_op                              = TRS_GENERIC_NUMERIC_OP_INVALID;
+    core->best_index                           = -1;
+    int const ok                               = mode == TRS_EXTRACT_FULL
+                                          ? TRS_numericFeaturesV2_extract_from_bytes(
+                      &decision.features, data, size, width, workspace)
+                                          : TRS_numericFeaturesV2_extract_decision_from_bytes(
+                      &decision.features, data, size, width, workspace);
+    if (!ok) {
+        return decision;
+    }
+    if (decision.features.range_s == 0) {
+        core->best_op = TRS_GENERIC_NUMERIC_OP_CONSTANT;
+        return decision;
+    }
+
+    core->score_count = count;
+    score(&decision.features, core->raw_scores, core->logits);
+    memcpy(core->scores, core->raw_scores, sizeof(float) * (size_t)count);
+    TRS_apply_score_guards(
+            core->scores, count, ops, &decision.features, disallowed);
+    core->best_index =
+            TRS_score_guard_argmax_masked(core->logits, core->scores, count);
+    if (core->best_index >= 0) {
+        core->best_op = ops[core->best_index];
+    }
+    return decision;
+}
 
 ZL_END_C_DECLS
 

@@ -7,7 +7,7 @@
 #define OPENZL_COMPRESS_SELECTORS_TRANSFORMER_SCORE_NUMERIC16_H
 
 #include "openzl/compress/selectors/transformer/generic_numeric_ops.h"
-#include "openzl/compress/selectors/transformer/numeric_features.h"
+#include "openzl/compress/selectors/transformer/numeric_features_v2.h"
 #include "openzl/shared/portability.h"
 
 ZL_BEGIN_C_DECLS
@@ -23,7 +23,7 @@ extern const TRS_GenericNumericOpId TRS_score_num16_operation_ids[];
  * Returns index of highest-scoring operation.
  */
 int TRS_score_num16_operations(
-        const TRS_NumericFeatures* f,
+        const TRS_NumericFeaturesV2* f,
         float scores_out[TRS_SCORE_NUM16_N_OPERATIONS]);
 
 /*
@@ -33,7 +33,7 @@ int TRS_score_num16_operations(
  * Returns index of highest-scoring operation.
  */
 int TRS_score_num16_operations_with_logits(
-        const TRS_NumericFeatures* f,
+        const TRS_NumericFeaturesV2* f,
         float scores_out[TRS_SCORE_NUM16_N_OPERATIONS],
         float logits_out[TRS_SCORE_NUM16_N_OPERATIONS]);
 

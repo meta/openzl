@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "openzl/compress/selectors/transformer/generic_numeric_ops.h"
 #include "openzl/shared/portability.h"
@@ -45,6 +46,12 @@ typedef struct {
 ZL_GraphID SI_transformer_select_supported_graph(
         SI_TransformerDecisionView decision,
         SI_TransformerSupportedOperations supportedOperations);
+
+/* Static opaque data of a recursive selector. Standard graphs must have
+ * empty local parameters. The root selector has no opaque data. */
+typedef struct {
+    uint32_t disallowed;
+} SI_TransformerSelectorParams;
 
 // Direct entry point for the pretrained numeric Transformer.
 // .selector_f   = SI_transformer_numeric_select,

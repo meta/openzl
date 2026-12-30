@@ -90,22 +90,10 @@ int TRS_numericFeatures_extract_from_bytes(
         const TRS_NumericExtractWorkspace* workspace);
 
 /*
- * Runtime-only num16/num32 extraction for routing decisions.
- *
- * Computes exactly the legacy fields consumed by the current num16/num32
- * scorers and score guards. Other fields remain zero and must not be consumed.
- * Changes to scorer or guard feature dependencies must update this extractor
- * and the fast/full parity tests together.
- * Use the full byte extractor when feature logging or complete features are
- * needed. The element count must not exceed UINT32_MAX. Num32 input must be
- * naturally aligned and uses a small fixed local KMV sample. Num16 requires
- * `TRS_NUMERIC_KMV_K` KMV entries,
- * `TRS_CARDINALITY_U16_BITMAP_WORDS` bitmap words, and one workspace element
- * per input element to widen its values to uint32. `d8_cardinality_est` is
- * computed for num16 and remains zero for num32 because only the num16 scorer
- * consumes it.
- *
- * Returns 1 on success and 0 if the arguments or workspace are invalid.
+ * Legacy num16/num32 decision fields for Q32 extraction parity tests.
+ * Other fields remain zero. The element count must not exceed UINT32_MAX.
+ * Num32 input must be naturally aligned and uses a small fixed local KMV
+ * sample. Num16 requires KMV, bitmap and widening scratch.
  */
 int TRS_numericFeatures_extract_sub64_decision_from_bytes(
         TRS_NumericFeatures* result,
@@ -115,13 +103,10 @@ int TRS_numericFeatures_extract_sub64_decision_from_bytes(
         const TRS_NumericExtractWorkspace* workspace);
 
 /*
- * Extract element-domain V2 features from widened numeric values. Sub-64
- * widths decode the stable legacy contract; num64 uses the width-correct V2
- * path directly. Byte-domain features (`match4` and `d8_cardinality_est`)
- * remain zero. Non-empty inputs require a sorted-gap workspace. Sub-64-bit
- * inputs additionally require the legacy workspace described above.
- *
- * Returns 1 on success and 0 if the arguments or workspace are invalid.
+ * Widened V2 input requires sorted-gap scratch. Sub-64 widths additionally
+ * require at most UINT32_MAX elements, one values slot per element and KMV
+ * scratch. Widths 1 and 2 use the same bitmap sizes as the byte extractor.
+ * Byte-domain features remain zero.
  */
 int TRS_numericFeaturesV2_extract(
         TRS_NumericFeaturesV2* result,
@@ -133,13 +118,27 @@ int TRS_numericFeaturesV2_extract(
 /*
  * Extract the complete V2 feature set, including byte-domain features.
  * Non-empty inputs require both the match4 and sorted-gap workspace buffers.
- * Num16 additionally requires the widening buffer described above.
+ * Sub-64 widths require the same count limit, KMV, bitmap and widening
+ * buffers as TRS_numericFeatures_extract_from_bytes().
  */
 int TRS_numericFeaturesV2_extract_from_bytes(
         TRS_NumericFeaturesV2* result,
         const uint8_t* data_bytes,
         size_t n_bytes,
         size_t elt_width,
+        const TRS_NumericExtractWorkspace* workspace);
+
+/*
+ * Only fields consumed by the scorers and guards are guaranteed.
+ * Num8 needs match4, KMV and bitmap scratch. Num16 needs values, KMV and
+ * bitmap scratch. Num32 uses a local KMV sample. Num64 needs sorted-gap
+ * scratch. Invalid inputs or insufficient workspace return zero.
+ */
+int TRS_numericFeaturesV2_extract_decision_from_bytes(
+        TRS_NumericFeaturesV2* result,
+        const uint8_t* data,
+        size_t n_bytes,
+        size_t width,
         const TRS_NumericExtractWorkspace* workspace);
 
 /*

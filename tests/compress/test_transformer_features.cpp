@@ -685,6 +685,56 @@ TEST(TransformerFeaturesTest, Sub64V2IncludesSortedGapMode)
     expectSub64V2SortedGapMode<uint32_t>();
 }
 
+TEST(TransformerFeaturesTest, V2UsesExactBitmapsAndRealMeans)
+{
+    std::array<uint8_t, 4096> bytes8;
+    std::array<uint16_t, 4096> words;
+    for (size_t i = 0; i < bytes8.size(); ++i) {
+        bytes8[i] = static_cast<uint8_t>(i);
+        words[i]  = bytes8[i];
+    }
+    std::array<uint32_t, 4096> widened;
+    std::array<uint32_t, TRS_NUMERIC_MATCH4_TABLE_ENTRIES> match;
+    LegacyExtractScratch scratch;
+    TRS_NumericExtractWorkspace ws = {
+        .values          = widened.data(),
+        .capacity        = widened.size(),
+        .match4_table    = match.data(),
+        .match4_capacity = match.size(),
+    };
+    scratch.attach(ws);
+    TRS_NumericFeaturesV2 f;
+    ASSERT_TRUE(TRS_numericFeaturesV2_extract_decision_from_bytes(
+            &f, bytes(bytes8), sizeof(bytes8), 1, &ws));
+    EXPECT_EQ(f.cardinality_est, 256);
+    EXPECT_EQ(f.pair_cardinality_est, 256);
+    ASSERT_TRUE(TRS_numericFeaturesV2_extract_decision_from_bytes(
+            &f, bytes(words), sizeof(words), 2, &ws));
+    EXPECT_EQ(f.cardinality_est, 256);
+
+    const std::array<uint8_t, 3> values = { 0, 1, 1 };
+    ASSERT_TRUE(TRS_numericFeaturesV2_extract_decision_from_bytes(
+            &f, bytes(values), values.size(), 1, &ws));
+    EXPECT_DOUBLE_EQ(f.mean_u, 2.0 / 3);
+    EXPECT_DOUBLE_EQ(f.mean_abs_dev_u, 4.0 / 9);
+    EXPECT_DOUBLE_EQ(f.zero_ratio, 1.0 / 3);
+    --ws.cardinality_bitmap_capacity;
+    EXPECT_FALSE(TRS_numericFeaturesV2_extract_decision_from_bytes(
+            &f, bytes(values), values.size(), 1, &ws));
+}
+
+TEST(TransformerFeaturesTest, V2UsesActualSignedDeltaExtrema)
+{
+    for (const auto& values : { std::array<uint32_t, 3>{ 1, 2, 3 },
+                                std::array<uint32_t, 3>{ 3, 2, 1 } }) {
+        TRS_NumericFeaturesV2 f;
+        ASSERT_TRUE(TRS_numericFeaturesV2_extract_decision_from_bytes(
+                &f, bytes(values), sizeof(values), 4, nullptr));
+        EXPECT_DOUBLE_EQ(f.delta_min_s, values[0] == 1 ? 1.0 : -1.0);
+        EXPECT_DOUBLE_EQ(f.delta_max_s, f.delta_min_s);
+    }
+}
+
 TEST(TransformerFeaturesTest, CardinalityCountsSmallDistinctSet)
 {
     const std::array<uint64_t, 8> values = { 1, 2, 3, 4, 1, 2, 3, 4 };

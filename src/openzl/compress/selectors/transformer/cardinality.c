@@ -113,7 +113,7 @@ static uint64_t d8_hash_big_endian(void* state, size_t index)
     return XXH3_64bits(window, sizeof(window));
 }
 
-static size_t bitmap_cardinality(const uint64_t* words, size_t word_count)
+size_t TRS_exact_cardinality_bitmap(const uint64_t* words, size_t word_count)
 {
     size_t cardinality = 0;
     for (size_t word = 0; word < word_count; ++word) {
@@ -169,7 +169,7 @@ static uint64_t estimate_bitmap_cardinality(
         ZL_CardinalityHashFn linear_hash,
         ZL_CardinalityHashFn hll_hash)
 {
-    size_t const distinct = bitmap_cardinality(words, word_count);
+    size_t const distinct = TRS_exact_cardinality_bitmap(words, word_count);
     BitmapHashState state = {
         .words      = words,
         .word_count = word_count,
